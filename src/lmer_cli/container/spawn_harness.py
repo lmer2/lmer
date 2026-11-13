@@ -25,8 +25,9 @@ disabled. Children run with their harness's permission checks bypassed
 Child environment: parent env, overlaid with the agent's preset ``env``,
 overlaid with ``--env KEY=VAL`` pairs (last wins). Both fan-out pairs — the
 scoped ``LMER_SPAWN_AGENTS`` / ``LMER_SPAWN_AGENTS_CONFIG`` and the host-input
-``LMER_AGENTS`` / ``LMER_AGENTS_CONFIG`` — are stripped from the child so
-children cannot fan out further (no grandchildren, structurally), and
+``LMER_AGENTS`` / ``LMER_AGENTS_CONFIG`` — are stripped from the child, and
+spawn-harness refuses to run inside a child at all
+(:func:`refuse_nested_fanout`, #676), so there are no grandchildren, and
 ``LMER_NONINTERACTIVE=1`` is set on every child. The rule the marker stands
 for is delivered in-band, at the head of the child's prompt
 (:data:`NONINTERACTIVE_NOTICE`), so a child reports a gate-worthy problem
@@ -107,6 +108,7 @@ from lmer_cli.presets import (
 from lmer_cli.model_aliases import expand_model_alias, load_model_aliases
 from lmer_cli.mounts import CONTAINER_HOME
 from lmer_cli.user_harnesses import CONTAINER_HARNESS_CACHE_DIR
+from lmer_cli.util import get_bool_env
 from lmer_usage import children as child_usage
 
 #: Exit code for a child killed by ``--timeout`` (the coreutils convention).
@@ -1330,6 +1332,79 @@ def run_child(
                 print(f"⚠️  child session-end failed: {exc}", file=sys.stderr)
 
 
+#: The module spawn-harness runs as, in every launch form (``bin/spawn-harness``
+#: runs it with ``-c``; ``-m`` also works).
+SPAWN_HARNESS_MODULE = "lmer_cli.container.spawn_harness"
+SPAWN_HARNESS_COMMAND = "spawn-harness"
+
+
+def _is_spawn_harness(argv: list) -> bool:
+    """Whether a process's *argv* is a spawn-harness invocation.
+
+    Only the command and the interpreter's own arguments are compared: a
+    harness child's argv ends in its prompt, which may name spawn-harness.
+    """
+    if not argv:
+        return False
+    if os.path.basename(argv[0]) == SPAWN_HARNESS_COMMAND:
+        return True
+    if len(argv) >= 2 and os.path.basename(argv[1]) == SPAWN_HARNESS_COMMAND:
+        return True  # a script run by its interpreter: `bash /…/spawn-harness`
+    if len(argv) >= 3 and argv[1] == "-m" and argv[2] == SPAWN_HARNESS_MODULE:
+        return True
+    return len(argv) >= 3 and argv[1] == "-c" and SPAWN_HARNESS_MODULE in argv[2]
+
+
+def _parent_pid(pid: int) -> Optional[int]:
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def spawn_harness_ancestor(pid: Optional[int] = None) -> Optional[int]:
+    """The pid of the nearest spawn-harness process above *pid* (default:
+    this process's parent), or ``None``. A fan-out parent waits for its child,
+    so it is alive for as long as anything the child starts."""
+    current = os.getppid() if pid is None else pid
+    seen = set()
+    while current and current > 1 and current not in seen:
+        seen.add(current)
+        try:
+            raw = Path(f"/proc/{current}/cmdline").read_bytes()
+        except OSError:
+            return None
+        if _is_spawn_harness([part.decode(errors="replace") for part in raw.split(b"\0") if part]):
+            return current
+        current = _parent_pid(current)
+    return None
+
+
+def refuse_nested_fanout(environ: Dict[str, str]) -> None:
+    """Fail when this spawn-harness runs inside a fan-out child (#676).
+
+    A child's usage is counted only for the session that spawned it, so a
+    grandchild would go uncounted; the operator wants nested fan-out off.
+    The env strip in :func:`build_child_env` already leaves a child no agents
+    to run, but only by accident of configuration, and a child can set an env
+    var back. The marker is checked first, then the process tree, which a
+    child cannot rewrite.
+    """
+    if get_bool_env(FANOUT_CHILD_ENV, env=environ):
+        why = f"{FANOUT_CHILD_ENV} is set"
+    else:
+        ancestor = spawn_harness_ancestor()
+        if ancestor is None:
+            return
+        why = f"process {ancestor} above it is spawn-harness"
+    raise _fail(
+        f"nested fan-out is disabled: this spawn-harness runs inside a fan-out "
+        f"child ({why}). Only the session that was launched with --agents "
+        "can start children; report what you would have delegated instead."
+    )
+
+
 def _list_agents(config: Dict[str, dict]) -> None:
     if not config:
         print("No agents configured (launch with --agents <name,...>)")
@@ -1389,6 +1464,7 @@ def main(argv: Optional[list] = None) -> None:
     )
     ns = parser.parse_args(argv)
 
+    refuse_nested_fanout(dict(os.environ))
     config = load_agents_config(os.environ)
 
     if ns.list:

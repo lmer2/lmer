@@ -1409,6 +1409,71 @@ class TestBinWrapper:
         assert "opus-review" in result.stdout
 
 
+class TestNestedFanout:
+    """A fan-out child cannot run children of its own (#676)."""
+
+    def test_the_marker_refuses_even_with_agents_configured(self, tmp_path, capsys):
+        code, argv_file, _ = _run_main(
+            tmp_path, ["opus-review", "--prompt", "p"], extra_env={"LMER_FANOUT_CHILD": "1"},
+        )
+        assert code == 2
+        err = capsys.readouterr().err
+        assert "nested fan-out is disabled" in err and "LMER_FANOUT_CHILD is set" in err
+        assert "No agents configured" not in err
+        assert not argv_file.exists(), "a child ran"
+
+    def test_a_falsy_marker_alone_does_not_refuse(self, tmp_path):
+        code, argv_file, _ = _run_main(
+            tmp_path, ["opus-review", "--prompt", "p"], extra_env={"LMER_FANOUT_CHILD": "0"},
+        )
+        assert code == 0 and argv_file.exists()
+
+    def test_a_child_that_clears_the_marker_is_refused_by_its_ancestry(self, tmp_path):
+        # The real door: the wrapper runs a stub child, which unsets the
+        # marker, re-adds a config and runs the wrapper again.
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        inner = tmp_path / "inner.txt"
+        stub = fake_bin / "claude"
+        stub.write_text(
+            "#!/bin/bash\n"
+            f"env -u LMER_FANOUT_CHILD {shlex.quote(str(BIN_WRAPPER))} opus-review --prompt q "
+            f"> /dev/null 2> {shlex.quote(str(inner))}\n"
+            f'echo "inner exit $?" >> {shlex.quote(str(inner))}\n'
+            "echo outer answer, long enough\n"
+        )
+        stub.chmod(stub.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+        result = subprocess.run(
+            [str(BIN_WRAPPER), "opus-review", "--prompt", "p"],
+            capture_output=True, text=True, timeout=120,
+            env={
+                "PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path),
+                "LMER_PYTHON": sys.executable, "CLAUDE_CODE_OAUTH_TOKEN": FAKE_OAUTH_TOKEN,
+                **_config_env(),
+            },
+        )
+        assert result.returncode == 0, result.stderr
+        text = inner.read_text()
+        assert "inner exit 2" in text, text
+        assert "nested fan-out is disabled" in text and "above it is spawn-harness" in text, text
+        assert "No agents configured" not in text
+
+    def test_outside_a_child_there_is_no_spawn_harness_ancestor(self):
+        assert spawn_harness.spawn_harness_ancestor() is None
+
+    @pytest.mark.parametrize("argv, expected", [
+        (["/Agents/global/bin/spawn-harness", "x"], True),
+        (["/bin/bash", "/workspace/bin/spawn-harness", "x"], True),
+        (["python3", "-m", "lmer_cli.container.spawn_harness", "x"], True),
+        (["python3", "-c", "from lmer_cli.container.spawn_harness import main; main()", "x"], True),
+        (["claude", "-p", "--", "never run /Agents/global/bin/spawn-harness"], False),
+        (["python3", "-m", "pytest", "tests/test_spawn_harness.py"], False),
+        ([], False),
+    ])
+    def test_only_the_command_and_interpreter_arguments_are_compared(self, argv, expected):
+        assert spawn_harness._is_spawn_harness(argv) is expected
+
+
 class TestStdoutTally:
     """The streaming half of the classifier's inputs (issue #152): same answer,
     same verdict, captured or streamed."""

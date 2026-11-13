@@ -1,3 +1,5 @@
 fixed:
 - "Time tracking asks the homeserver about a hanging room alias once per backoff window, counted from when the request ended (#644)."
 - "A deleted room alias on a thread's matched root event now credits nobody, instead of starting another project's timer (#644)."
+changed:
+- "`spawn-harness` refuses to run inside a fan-out child (marker set, or a `spawn-harness` above it), so a child cannot start uncounted grandchildren (#676)."
