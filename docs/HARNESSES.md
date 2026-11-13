@@ -544,11 +544,14 @@ from fanning out further: `spawn-harness` strips both fan-out pairs — the
 container-side `LMER_SPAWN_AGENTS` / `LMER_SPAWN_AGENTS_CONFIG` it reads and
 the host-input `LMER_AGENTS` / `LMER_AGENTS_CONFIG` — from the child
 environment, and `spawn-harness` refuses to run inside a child (#676): it
-exits 2 with `nested fan-out is disabled` when `LMER_FANOUT_CHILD` is set, or
-when a process above it is `spawn-harness`. The second check catches a child
-that unsets the marker, supplies its own config and runs `spawn-harness`. It
-does not catch a launch the child detaches first (`setsid -f`, a double fork),
-which is reparented away from the fan-out parent. A child's usage is counted
+exits 2 with `nested fan-out is disabled` when `LMER_FANOUT_CHILD` is set in
+its own environment, or in the environment a process above it was started
+with (`/proc/<pid>/environ`, which the child cannot rewrite). The second check
+catches a child that unsets the marker, supplies its own config and runs
+`spawn-harness`; how any process's command line is phrased plays no part. Two
+launches escape it: one the child detaches first (`setsid -f`, a double fork),
+which is reparented away from the child, and a child that replaces its own
+process (`exec`) with one that lacks the marker. A child's usage is counted
 only for the session that spawned it, so a grandchild would go uncounted.
 
 Children equally cannot answer *approval* questions, which is a prompt-level

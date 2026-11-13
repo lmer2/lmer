@@ -27,7 +27,7 @@ overlaid with ``--env KEY=VAL`` pairs (last wins). Both fan-out pairs — the
 scoped ``LMER_SPAWN_AGENTS`` / ``LMER_SPAWN_AGENTS_CONFIG`` and the host-input
 ``LMER_AGENTS`` / ``LMER_AGENTS_CONFIG`` — are stripped from the child, and
 spawn-harness started from a child refuses to run
-(:func:`refuse_nested_fanout`, #676), and
+(:func:`refuse_nested_fanout`), and
 ``LMER_NONINTERACTIVE=1`` is set on every child. The rule the marker stands
 for is delivered in-band, at the head of the child's prompt
 (:data:`NONINTERACTIVE_NOTICE`), so a child reports a gate-worthy problem
@@ -116,6 +116,9 @@ TIMEOUT_EXIT_CODE = 124
 
 #: Default seconds between "still running" heartbeat lines on stderr.
 DEFAULT_HEARTBEAT_SECONDS = 60.0
+
+#: How many of a child's messages ``--read`` prints unless told otherwise.
+DEFAULT_READ_MESSAGES = 3
 
 #: How many trailing stderr lines the failure footer preserves.
 STDERR_TAIL_LINES = 40
@@ -825,7 +828,7 @@ def _degenerate_footer(handle, reason: str) -> None:
 
 
 def _recovery(reader: Optional[str]) -> str:
-    """What the parent can do about a missing result (#672): the child's
+    """What the parent can do about a missing result: the child's
     earlier messages may hold it, so reading them comes before a re-run."""
     if reader:
         return (f"its earlier messages may hold the findings: read them with "
@@ -1352,29 +1355,6 @@ def run_child(
                 print(f"⚠️  child session-end failed: {exc}", file=sys.stderr)
 
 
-#: The module spawn-harness runs as, in every launch form (``bin/spawn-harness``
-#: runs it with ``-c``; ``-m`` also works).
-SPAWN_HARNESS_MODULE = "lmer_cli.container.spawn_harness"
-SPAWN_HARNESS_COMMAND = "spawn-harness"
-
-
-def _is_spawn_harness(argv: list) -> bool:
-    """Whether a process's *argv* is a spawn-harness invocation.
-
-    Only the command and the interpreter's own arguments are compared: a
-    harness child's argv ends in its prompt, which may name spawn-harness.
-    """
-    if not argv:
-        return False
-    if os.path.basename(argv[0]) == SPAWN_HARNESS_COMMAND:
-        return True
-    if len(argv) >= 2 and os.path.basename(argv[1]) == SPAWN_HARNESS_COMMAND:
-        return True  # a script run by its interpreter: `bash /…/spawn-harness`
-    if len(argv) >= 3 and argv[1] == "-m" and argv[2] == SPAWN_HARNESS_MODULE:
-        return True
-    return len(argv) >= 3 and argv[1] == "-c" and SPAWN_HARNESS_MODULE in argv[2]
-
-
 def _parent_pid(pid: int) -> Optional[int]:
     try:
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
@@ -1383,42 +1363,67 @@ def _parent_pid(pid: int) -> Optional[int]:
         return None
 
 
-def spawn_harness_ancestor(pid: Optional[int] = None) -> Optional[int]:
-    """The pid of the nearest spawn-harness process above *pid* (default:
-    this process's parent), or ``None``. A fan-out parent waits for its child,
-    so it stays above anything the child starts directly; a process the child
-    detaches first (double fork, ``setsid -f``) is reparented and escapes."""
+def _started_as_fanout_child(pid: int) -> bool:
+    """Whether *pid* was started with the fan-out marker set.
+
+    ``/proc/<pid>/environ`` is the environment the process was exec'd with,
+    which no other process can rewrite, so a grandchild that clears the marker
+    in its own environment cannot clear it from the child above it. An
+    environment this process may not read (another user's process) counts as
+    unmarked.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return False
+    prefix = FANOUT_CHILD_ENV.encode() + b"="
+    for entry in raw.split(b"\0"):
+        if entry.startswith(prefix):
+            value = entry[len(prefix):].decode(errors="replace")
+            return get_bool_env(FANOUT_CHILD_ENV, env={FANOUT_CHILD_ENV: value})
+    return False
+
+
+def fanout_child_ancestor(pid: Optional[int] = None) -> Optional[int]:
+    """The pid of the nearest process at or above *pid* (default: this
+    process's parent) that spawn-harness started as a fan-out child, or ``None``.
+
+    The test is the marker :func:`build_child_env` puts in the environment
+    each child is exec'd with, read from the ancestor's own ``/proc`` entry;
+    nothing about how a process's command line is phrased counts. A fan-out
+    child stays above everything it starts directly. Two things escape: a
+    process the child detaches first (double fork, ``setsid -f``) is
+    reparented away from it, and a child that replaces itself (``exec``) with
+    a process that lacks the marker no longer carries it.
+    """
     current = os.getppid() if pid is None else pid
     seen = set()
     while current and current > 1 and current not in seen:
         seen.add(current)
-        try:
-            raw = Path(f"/proc/{current}/cmdline").read_bytes()
-        except OSError:
-            return None
-        if _is_spawn_harness([part.decode(errors="replace") for part in raw.split(b"\0") if part]):
+        if _started_as_fanout_child(current):
             return current
         current = _parent_pid(current)
     return None
 
 
 def refuse_nested_fanout(environ: Dict[str, str]) -> None:
-    """Fail when this spawn-harness runs inside a fan-out child (#676).
+    """Fail when this spawn-harness runs inside a fan-out child.
 
     A child's usage is counted only for the session that spawned it, so a
     grandchild would go uncounted; the operator wants nested fan-out off.
     The env strip in :func:`build_child_env` already leaves a child no agents
     to run, but only by accident of configuration, and a child can set an env
-    var back. The marker is checked first, then the process tree, which
-    catches a child that clears the marker and runs spawn-harness itself.
+    var back. The marker is checked in this process's environment first,
+    then in its ancestors' (:func:`fanout_child_ancestor`), which catches a
+    child that clears the marker and runs spawn-harness itself.
     """
     if get_bool_env(FANOUT_CHILD_ENV, env=environ):
         why = f"{FANOUT_CHILD_ENV} is set"
     else:
-        ancestor = spawn_harness_ancestor()
+        ancestor = fanout_child_ancestor()
         if ancestor is None:
             return
-        why = f"process {ancestor} above it is spawn-harness"
+        why = f"process {ancestor} above it was started with {FANOUT_CHILD_ENV} set"
     raise _fail(
         f"nested fan-out is disabled: this spawn-harness runs inside a fan-out "
         f"child ({why}). Only the session that was launched with --agents "
@@ -1426,12 +1431,8 @@ def refuse_nested_fanout(environ: Dict[str, str]) -> None:
     )
 
 
-#: How many of a child's messages ``--read`` prints unless told otherwise.
-DEFAULT_READ_MESSAGES = 3
-
-
 def read_command(child_session: str) -> str:
-    """The command that reads *child_session*'s messages (#672)."""
+    """The command that reads *child_session*'s messages."""
     return f"spawn-harness --read {child_session}"
 
 
@@ -1449,7 +1450,7 @@ def read_child(target: str, count: Optional[int]) -> int:
     """Print the text of a child's last *count* messages (``None``: all).
 
     For a parent whose child's result file is not its findings: a reply to an
-    outside Stop hook, or a short closing line after the real answer (#672).
+    outside Stop hook, or a short closing line after the real answer.
     Only the child's own words leave the transcript, never its tool calls,
     tool results or the files it read, so the parent's context grows by what
     it asked for and no more.

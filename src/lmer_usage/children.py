@@ -13,7 +13,7 @@ from their JSON output (:class:`CodexStream`), and any other harness is
 ``not_collected`` (:func:`unsupported_reason`). Per harness, and why:
 docs/USAGE-TRACKING.md, "Fan-out children". A claude or pi child's kept
 transcript is also what :func:`messages` reads its own words from, for
-``spawn-harness --read`` (#672).
+``spawn-harness --read``.
 
 Neutral: imports nothing from ``lmer_platform``, ``work_repo`` or ``lmer_cli``.
 """
@@ -47,6 +47,9 @@ _CHILD_ID = re.compile(r"^[0-9a-f]{32}$")
 
 #: Harnesses whose JSON output this module can turn back into text exactly.
 SUPPORTED = ("codex",)
+
+#: Harnesses whose kept transcript :func:`messages` can read.
+READABLE = ("claude", "pi")
 
 
 class Extraction:
@@ -450,10 +453,6 @@ def _transcript_rows(directory: Path, data: Mapping, days: Optional[dict] = None
     reason = "no usage in child transcript" if files else "no child transcript"
     return [not_collected_row(harness=data.get("harness") or "unknown", model=data.get("model"),
                               agent=agent, child_session=child_session, reason=reason)]
-
-
-#: Harnesses whose kept transcript :func:`messages` can read.
-READABLE = ("claude", "pi")
 
 
 def _text_blocks(content) -> str:

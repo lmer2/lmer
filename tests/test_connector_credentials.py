@@ -127,7 +127,7 @@ def test_credential_identity_through_owned_connector_child(credential_child, tra
         logs.append(log_path)
         return process
 
-    # child_bounds(): the probe child runs the real handoff wait (#697).
+    # child_bounds(): the probe child runs the real handoff wait.
     environment = {**os.environ, **child_bounds(), "SLACK_BOT_TOKEN": "fixture-bot", "LMER_CHAT_ATTACH_ACK": "0",
                    "LMER_MATRIX_HOMESERVER": "https://matrix.example.test",
                    "LMER_MATRIX_USER_ID": "@fixture:example.test",

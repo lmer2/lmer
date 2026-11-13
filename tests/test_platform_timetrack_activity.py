@@ -555,7 +555,7 @@ MATRIX_O_ALIAS = "https://matrix.to/#/#other:example.org/$o-root"
 
 def test_hanging_aliases_are_asked_once_per_window_from_when_the_request_ended(
         hub, activity, clock, alpha, beta):
-    # #644 (a): each lookup hangs for its 15 s timeout. A window counted from
+    # (a) each lookup hangs for its 15 s timeout. A window counted from
     # before the request is half spent when the miss is stored, and the
     # second alias's lookup used the rest, so every message asked both again.
     one, two = _session("s-alpha1", alpha), _session("s-beta1", beta)
@@ -578,7 +578,7 @@ def test_hanging_aliases_are_asked_once_per_window_from_when_the_request_ended(
 
 
 def test_a_deleted_alias_on_the_matched_root_credits_nobody(hub, activity, clock, alpha, beta):
-    # #644 (b): Beta crashed keeping a `!shared` binding; Alpha's connector
+    # (b) Beta crashed keeping a `!shared` binding; Alpha's connector
     # resolved `#shared` at connect and joined, then the alias was deleted.
     # Alpha's message must not start Beta's timer.
     crashed, launched = _session("s-beta1", beta), _session("s-alpha1", alpha)

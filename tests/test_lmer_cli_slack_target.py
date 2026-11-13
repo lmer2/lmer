@@ -1224,7 +1224,7 @@ def test_chat_launch_starts_connector_with_digest_only_container(
     captured = {}
     env_in = {**_BASE_ENV, **{key: value for key, value in harness.environment().items()
                             if key.startswith(("CONNECTOR_FIXTURE_", "LMER_MATRIX_", "LMER_CHAT_ATTACH_"))
-                            # Every fixture bound, so a new one reaches the real child too (#697).
+                            # Every fixture bound, so a new one reaches the real child too.
                             or key in {"SLACK_BOT_TOKEN", "LMER_SLACK_POLL_SECONDS", *child_bounds()}},
               "LMER_SESSION_KIND": session_kind}
     env_in.pop("LMER_SUPERVISOR_URL", None)

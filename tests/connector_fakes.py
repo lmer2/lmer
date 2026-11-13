@@ -5,7 +5,7 @@ from lmer_cli import thread_posts
 from lmer_platform import store
 from slack_chat import registry
 from tests.conftest import strip_lmer_env
-from tests.timing_budgets import CLI, DRAIN, JOIN, LINK, STOP, child_bounds
+from tests.timing_budgets import CLI, DRAIN, JOIN, LINK, STOP, child_bounds, child_evidence
 from tests.test_matrix_chat import Rig as MatrixRig, ROOM
 from tests.test_slack_connector import Rig as SlackRig
 
@@ -321,14 +321,21 @@ class ChildHarness:
         return process
 
     def spawn(self, *, owner="direct"):
+        """Start the connector child. A failed start carries the child's log
+        as a note: a child that gave up before its parent attached fails here,
+        before any ``wait_for`` could print it."""
         import sys
         from lmer_cli.connector_process import spawn_owned
 
-        return spawn_owned(self.key, [sys.executable, "-m", self.channel + "_chat.connector",
-                                     "--permalink", self.link, "--uploads-dir", str(self.root / "uploads"),
-                                     "--container-uploads-dir", "/uploads"], self.environment(), owner=owner,
-                           session=self.supervisor.log.session, permalink=self.link, runner=self.runner,
-                           log_path=self.root / "child.log")
+        try:
+            return spawn_owned(self.key, [sys.executable, "-m", self.channel + "_chat.connector",
+                                         "--permalink", self.link, "--uploads-dir", str(self.root / "uploads"),
+                                         "--container-uploads-dir", "/uploads"], self.environment(), owner=owner,
+                               session=self.supervisor.log.session, permalink=self.link, runner=self.runner,
+                               log_path=self.root / "child.log")
+        except Exception as exc:
+            exc.add_note(child_evidence(self))
+            raise
 
     def cli(self, *args):
         import subprocess

@@ -49,16 +49,16 @@ CONFIG = {
 }
 
 
-#: The real process-tree walk, for the test that asserts on it.
-REAL_SPAWN_HARNESS_ANCESTOR = spawn_harness.spawn_harness_ancestor
+#: The real process-tree walk, for the tests that assert on it.
+REAL_FANOUT_CHILD_ANCESTOR = spawn_harness.fanout_child_ancestor
 
 
 @pytest.fixture(autouse=True)
-def no_spawn_harness_ancestor(monkeypatch):
+def no_fanout_child_ancestor(monkeypatch):
     """In-process runs ignore the real process tree, so the suite also passes
-    when it runs inside a fan-out child (#676). Subprocess runs of the wrapper
-    still walk it."""
-    monkeypatch.setattr(spawn_harness, "spawn_harness_ancestor", lambda: None)
+    when it runs inside a fan-out child. Subprocess runs of the wrapper still
+    walk it."""
+    monkeypatch.setattr(spawn_harness, "fanout_child_ancestor", lambda: None)
 
 
 def _config_env(config=CONFIG):
@@ -1422,7 +1422,7 @@ class TestBinWrapper:
 
 
 class TestNestedFanout:
-    """A fan-out child cannot run children of its own (#676)."""
+    """A fan-out child cannot run children of its own."""
 
     def test_the_marker_refuses_even_with_agents_configured(self, tmp_path, capsys):
         code, argv_file, _ = _run_main(
@@ -1447,9 +1447,11 @@ class TestNestedFanout:
         fake_bin.mkdir()
         inner = tmp_path / "inner.txt"
         stub = fake_bin / "claude"
+        config = shlex.quote(json.dumps(CONFIG))
         stub.write_text(
             "#!/bin/bash\n"
-            f"env -u LMER_FANOUT_CHILD {shlex.quote(str(BIN_WRAPPER))} opus-review --prompt q "
+            f"env -u LMER_FANOUT_CHILD LMER_SPAWN_AGENTS_CONFIG={config} "
+            f"{shlex.quote(str(BIN_WRAPPER))} opus-review --prompt q "
             f"> /dev/null 2> {shlex.quote(str(inner))}\n"
             f'echo "inner exit $?" >> {shlex.quote(str(inner))}\n'
             "echo outer answer, long enough\n"
@@ -1467,23 +1469,63 @@ class TestNestedFanout:
         assert result.returncode == 0, result.stderr
         text = inner.read_text()
         assert "inner exit 2" in text, text
-        assert "nested fan-out is disabled" in text and "above it is spawn-harness" in text, text
+        assert "nested fan-out is disabled" in text, text
+        assert "above it was started with LMER_FANOUT_CHILD set" in text, text
         assert "No agents configured" not in text
 
-    def test_outside_a_child_there_is_no_spawn_harness_ancestor(self):
-        assert REAL_SPAWN_HARNESS_ANCESTOR() is None
+    @pytest.mark.parametrize("launch", [
+        # A shell whose command text names spawn-harness and its module, as an
+        # orchestrator's Bash tool call does.
+        lambda wrapper: ["bash", "-c", f"{wrapper} opus-review --prompt p  "
+                         "# python3 -m lmer_cli.container.spawn_harness; spawn-harness"],
+        # A wrapper that forks spawn-harness as its first argument.
+        lambda wrapper: ["bash", "-c", f"echo opus-review | xargs -I@ {wrapper} @ --prompt p"],
+    ], ids=["shell-text-names-the-module", "forking-wrapper"])
+    def test_a_first_level_launch_is_never_refused(self, tmp_path, launch):
+        # The real door, from a top-level session: no ancestor carries the
+        # marker, however the commands above spawn-harness are phrased.
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        stub = fake_bin / "claude"
+        stub.write_text("#!/bin/bash\necho first-level answer, long enough\n")
+        stub.chmod(stub.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+        env = {
+            "PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path),
+            "LMER_PYTHON": sys.executable, "CLAUDE_CODE_OAUTH_TOKEN": FAKE_OAUTH_TOKEN,
+            **_config_env(),
+        }
+        result = subprocess.run(launch(shlex.quote(str(BIN_WRAPPER))), capture_output=True,
+                                text=True, timeout=120, env=env)
+        assert "nested fan-out is disabled" not in result.stderr, result.stderr
+        assert result.returncode == 0, result.stderr
+        assert "first-level answer" in result.stdout
 
-    @pytest.mark.parametrize("argv, expected", [
-        (["/Agents/global/bin/spawn-harness", "x"], True),
-        (["/bin/bash", "/workspace/bin/spawn-harness", "x"], True),
-        (["python3", "-m", "lmer_cli.container.spawn_harness", "x"], True),
-        (["python3", "-c", "from lmer_cli.container.spawn_harness import main; main()", "x"], True),
-        (["claude", "-p", "--", "never run /Agents/global/bin/spawn-harness"], False),
-        (["python3", "-m", "pytest", "tests/test_spawn_harness.py"], False),
-        ([], False),
-    ])
-    def test_only_the_command_and_interpreter_arguments_are_compared(self, argv, expected):
-        assert spawn_harness._is_spawn_harness(argv) is expected
+    def test_outside_a_child_there_is_no_fanout_child_ancestor(self):
+        assert REAL_FANOUT_CHILD_ANCESTOR() is None
+
+    @staticmethod
+    def _tree(marker):
+        """A marked (or unmarked) process whose own child clears the marker,
+        and that grandchild's pid."""
+        env = {"PATH": "/usr/bin:/bin"}
+        if marker is not None:
+            env["LMER_FANOUT_CHILD"] = marker
+        process = subprocess.Popen(
+            # The grandchild prints its pid only once it runs without the marker.
+            ["bash", "-c", "env -u LMER_FANOUT_CHILD bash -c 'echo $$; exec sleep 30' & wait"],
+            env=env, stdout=subprocess.PIPE, text=True,
+        )
+        return process, int(process.stdout.readline())
+
+    @pytest.mark.parametrize("marker, marked", [("1", True), ("true", True), ("0", False), (None, False)])
+    def test_the_walk_finds_the_ancestor_started_with_the_marker(self, marker, marked):
+        process, grandchild = self._tree(marker)
+        try:
+            found = REAL_FANOUT_CHILD_ANCESTOR(grandchild)
+            assert found == (process.pid if marked else None)
+        finally:
+            os.kill(grandchild, signal.SIGKILL)
+            process.wait(timeout=15)
 
 
 class TestStdoutTally:

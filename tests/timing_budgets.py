@@ -104,8 +104,9 @@ CHILD_DRAIN_EXPIRED = stretch(5.0)
 #: ``LMER_COMMS_CONNECT_BUDGET`` inside a fixture child.
 CHILD_CONNECT = stretch(30.0)
 #: ``LMER_CONNECTOR_HANDOFF_SECONDS`` inside a fixture child. The product's
-#: 10 s ran out in serial gates on a disk-busy host, where the parent's two
-#: fsyncs alone took up to 3 s (#697); a handoff that succeeds returns at once.
+#: 10 s ran out in serial gates on a disk-busy host. Measured there: a parent
+#: handoff took up to 1.42 s and a single fsync up to 2.9 s; what took a
+#: handoff past 10 s was not captured. A handoff that succeeds returns at once.
 CHILD_HANDOFF = stretch(60.0)
 #: What a test asserts an expired drain finished inside, from the outside.
 DRAIN_DEADLINE = outlast(CHILD_DRAIN_EXPIRED)

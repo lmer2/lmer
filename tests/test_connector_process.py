@@ -480,14 +480,15 @@ def test_a_direct_connector_never_inherits_a_platform_session_id(monkeypatch):
     (None, DEFAULT_HANDOFF_SECONDS), ("45", 45.0), ("0.5", 0.5), ("", DEFAULT_HANDOFF_SECONDS),
     ("ten", DEFAULT_HANDOFF_SECONDS), ("0", DEFAULT_HANDOFF_SECONDS), ("-3", DEFAULT_HANDOFF_SECONDS),
     ("nan", DEFAULT_HANDOFF_SECONDS), ("inf", DEFAULT_HANDOFF_SECONDS), ("86400", 86400.0),
-    ("1e12", DEFAULT_HANDOFF_SECONDS),
+    ("1e12", DEFAULT_HANDOFF_SECONDS), ("0.1", 0.1), ("0.05", DEFAULT_HANDOFF_SECONDS),
+    ("1e-300", DEFAULT_HANDOFF_SECONDS),
 ])
 def test_the_handoff_wait_comes_from_the_environment(raw, expected):
     assert handoff_seconds({} if raw is None else {HANDOFF_SECONDS_ENV: raw}) == expected
 
 
 def test_an_unreleased_handoff_names_its_bound_and_the_wait():
-    """#697: the next timeout says which bound ran out and how long the child waited."""
+    """The next timeout says which bound ran out and how long the child waited."""
     ready, release = os.pipe()
     try:
         env = {LEASE_FD_ENV: "-1", READY_FD_ENV: str(ready), HANDOFF_SECONDS_ENV: "0.2"}
@@ -507,7 +508,7 @@ def test_a_closed_readiness_pipe_is_not_reported_as_a_timeout():
 
 
 def test_a_real_child_takes_its_handoff_wait_from_the_harness_budget(child, monkeypatch):
-    """The fixture budget reaches the connector child through ``spawn_owned`` (#697):
+    """The fixture budget reaches the connector child through ``spawn_owned``:
     a parent that attaches only after the child gave up proves the child used the
     harness's 0.5 s, not the product's 10 s."""
     child.bounds[HANDOFF_SECONDS_ENV] = "0.5"
@@ -518,9 +519,11 @@ def test_a_real_child_takes_its_handoff_wait_from_the_harness_budget(child, monk
         return original(self, pid)
 
     monkeypatch.setattr(Lease, "attach_child", late)
-    with pytest.raises(OwnershipError, match="exited before handoff"):
+    with pytest.raises(OwnershipError, match="exited before handoff") as raised:
         child.spawn()
-    log = child.log_paths[-1].read_text(errors="replace")
-    assert "within 0.5s (LMER_CONNECTOR_HANDOFF_SECONDS)" in log, child_evidence(child)
+    # The child's log rides on the raised error, so a failure here shows it.
+    notes = "\n".join(getattr(raised.value, "__notes__", []))
+    assert "within 0.5s (LMER_CONNECTOR_HANDOFF_SECONDS)" in notes, notes or "no note on the error"
+    assert str(child.log_paths[-1]) in notes
     assert child.events() == []
     assert not child.key.busy()

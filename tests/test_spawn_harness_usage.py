@@ -32,7 +32,7 @@ from lmer_usage import buckets, children, record
 from lmer_usage.summarise import summarise
 from tests.test_schema_v2_sessions import seed_launch, session_tree  # noqa: F401
 from tests.test_work_usage import LEGACY_SESSION, _legacy, no_gate, transcripts  # noqa: F401
-from tests.test_spawn_harness import no_spawn_harness_ancestor  # noqa: F401
+from tests.test_spawn_harness import no_fanout_child_ancestor  # noqa: F401
 from tests.timing_budgets import SETTLE
 from work_repo import cli as work_cli
 from work_repo import run_state, session_record, usage

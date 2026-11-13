@@ -505,7 +505,7 @@ class ThreadConnectors:
             transient, error = False, "no room id"
         logger.warning("platform_thread_alias_unresolved room=%s transient=%s error=%s", room, transient, error)
         # From when the request ended, not *now*: a lookup that hangs for its
-        # timeout would otherwise spend half the window before it is stored (#644).
+        # timeout would otherwise spend half the window before it is stored.
         miss = (self._clock() + min(BACKOFF_MAX, BACKOFF_MAX if retry is None else retry), transient)
         with self._lock:
             self._room_misses[room] = miss

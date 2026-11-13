@@ -1,4 +1,4 @@
-"""``spawn-harness --read``: a fan-out child's earlier messages, and only its words (#672).
+"""``spawn-harness --read``: a fan-out child's earlier messages, and only its words.
 
 The children here are stub harness binaries on PATH that write a transcript in
 the harness's real layout, run through ``spawn_harness.main`` as a parent
@@ -19,7 +19,7 @@ import pytest
 
 from lmer_cli.container import spawn_harness
 from lmer_usage import children as child_usage
-from tests.test_spawn_harness import CONFIG, FAKE_OAUTH_TOKEN, _config_env, no_spawn_harness_ancestor  # noqa: F401
+from tests.test_spawn_harness import CONFIG, FAKE_OAUTH_TOKEN, _config_env, no_fanout_child_ancestor  # noqa: F401
 
 FINDINGS = "Findings: the retry path drops the second attempt's error."
 SECRET_INPUT = "TOOL-INPUT-cat /etc/hostname"
