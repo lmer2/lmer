@@ -26,8 +26,8 @@ Child environment: parent env, overlaid with the agent's preset ``env``,
 overlaid with ``--env KEY=VAL`` pairs (last wins). Both fan-out pairs — the
 scoped ``LMER_SPAWN_AGENTS`` / ``LMER_SPAWN_AGENTS_CONFIG`` and the host-input
 ``LMER_AGENTS`` / ``LMER_AGENTS_CONFIG`` — are stripped from the child, and
-spawn-harness refuses to run inside a child at all
-(:func:`refuse_nested_fanout`, #676), so there are no grandchildren, and
+spawn-harness started from a child refuses to run
+(:func:`refuse_nested_fanout`, #676), and
 ``LMER_NONINTERACTIVE=1`` is set on every child. The rule the marker stands
 for is delivered in-band, at the head of the child's prompt
 (:data:`NONINTERACTIVE_NOTICE`), so a child reports a gate-worthy problem
@@ -1386,7 +1386,8 @@ def _parent_pid(pid: int) -> Optional[int]:
 def spawn_harness_ancestor(pid: Optional[int] = None) -> Optional[int]:
     """The pid of the nearest spawn-harness process above *pid* (default:
     this process's parent), or ``None``. A fan-out parent waits for its child,
-    so it is alive for as long as anything the child starts."""
+    so it stays above anything the child starts directly; a process the child
+    detaches first (double fork, ``setsid -f``) is reparented and escapes."""
     current = os.getppid() if pid is None else pid
     seen = set()
     while current and current > 1 and current not in seen:
@@ -1408,8 +1409,8 @@ def refuse_nested_fanout(environ: Dict[str, str]) -> None:
     grandchild would go uncounted; the operator wants nested fan-out off.
     The env strip in :func:`build_child_env` already leaves a child no agents
     to run, but only by accident of configuration, and a child can set an env
-    var back. The marker is checked first, then the process tree, which a
-    child cannot rewrite.
+    var back. The marker is checked first, then the process tree, which
+    catches a child that clears the marker and runs spawn-harness itself.
     """
     if get_bool_env(FANOUT_CHILD_ENV, env=environ):
         why = f"{FANOUT_CHILD_ENV} is set"
@@ -1458,8 +1459,8 @@ def read_child(target: str, count: Optional[int]) -> int:
     )
     if directory is None:
         raise _fail(
-            f"no fan-out child {target!r} of this session: name a child id from "
-            "spawn-harness's start line, or an agent this session has run"
+            f"no fan-out child {target!r}: name a child id from spawn-harness's "
+            "start line, or an agent this session has run"
         )
     harness, child = manifest.get("harness") or "unknown", directory.name
     if harness not in child_usage.READABLE or not manifest.get("transcript"):

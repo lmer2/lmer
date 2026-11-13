@@ -545,9 +545,11 @@ container-side `LMER_SPAWN_AGENTS` / `LMER_SPAWN_AGENTS_CONFIG` it reads and
 the host-input `LMER_AGENTS` / `LMER_AGENTS_CONFIG` — from the child
 environment, and `spawn-harness` refuses to run inside a child (#676): it
 exits 2 with `nested fan-out is disabled` when `LMER_FANOUT_CHILD` is set, or
-when a process above it is `spawn-harness`, which still holds for a child that
-unsets the marker and supplies its own config. A child's usage is counted only
-for the session that spawned it, so a grandchild would go uncounted.
+when a process above it is `spawn-harness`. The second check catches a child
+that unsets the marker, supplies its own config and runs `spawn-harness`. It
+does not catch a launch the child detaches first (`setsid -f`, a double fork),
+which is reparented away from the fan-out parent. A child's usage is counted
+only for the session that spawned it, so a grandchild would go uncounted.
 
 Children equally cannot answer *approval* questions, which is a prompt-level
 problem rather than a flag one: a child that obeys a rule telling it to stop

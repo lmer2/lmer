@@ -19,7 +19,7 @@ import pytest
 
 from lmer_cli.container import spawn_harness
 from lmer_usage import children as child_usage
-from tests.test_spawn_harness import CONFIG, FAKE_OAUTH_TOKEN, _config_env
+from tests.test_spawn_harness import CONFIG, FAKE_OAUTH_TOKEN, _config_env, no_spawn_harness_ancestor  # noqa: F401
 
 FINDINGS = "Findings: the retry path drops the second attempt's error."
 SECRET_INPUT = "TOOL-INPUT-cat /etc/hostname"
@@ -49,6 +49,8 @@ def claude_records(final):
              {"type": "tool_result", "tool_use_id": "t1", "content": SECRET_RESULT}]}},
         _assistant("msg_2", {"type": "thinking", "thinking": THINKING}),
         _assistant("msg_2", _text(FINDINGS)),
+        # A sidechain record in the session's own file, not only in subagents/.
+        _assistant("msg_s", _text(SUBAGENT), sidechain=True),
         {"type": "user", "message": {"role": "user", "content": "Stop hook: one more thing"}},
         _assistant("msg_3", _text(final)),
     ]
@@ -227,7 +229,7 @@ def test_a_codex_child_names_no_reader(tmp_path, capsys, monkeypatch):
 
 def test_an_unknown_child_fails_loudly(tmp_path, capsys):
     assert _main(tmp_path, ["--read", "nobody"]) == 2
-    assert "no fan-out child 'nobody' of this session" in capsys.readouterr().err
+    assert "no fan-out child 'nobody': name a child id" in capsys.readouterr().err
 
 
 def test_a_pi_child_gives_its_text_and_not_its_tool_calls(tmp_path):

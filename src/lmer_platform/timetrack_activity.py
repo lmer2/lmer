@@ -434,6 +434,8 @@ def _threads(bindings: dict, pending: _Pending, room_id: Callable[[str], Optiona
             # A definitive miss on the matched root is unresolved too: that
             # session's connector resolved the alias at connect and still tags
             # the room id, so dropping it would credit the other binding (#644).
+            # It cuts both ways: while that binding is kept, the thread credits
+            # nobody, even when the !id binding was the right one.
             if rooms[room] is _UNKNOWN or (rooms[room] is None and event in roots):
                 unknown.append((session, event))
             elif rooms[room] is not None and thread_tag(rooms[room], event) == tag:

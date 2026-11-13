@@ -49,6 +49,18 @@ CONFIG = {
 }
 
 
+#: The real process-tree walk, for the test that asserts on it.
+REAL_SPAWN_HARNESS_ANCESTOR = spawn_harness.spawn_harness_ancestor
+
+
+@pytest.fixture(autouse=True)
+def no_spawn_harness_ancestor(monkeypatch):
+    """In-process runs ignore the real process tree, so the suite also passes
+    when it runs inside a fan-out child (#676). Subprocess runs of the wrapper
+    still walk it."""
+    monkeypatch.setattr(spawn_harness, "spawn_harness_ancestor", lambda: None)
+
+
 def _config_env(config=CONFIG):
     return {"LMER_SPAWN_AGENTS_CONFIG": json.dumps(config)}
 
@@ -1459,7 +1471,7 @@ class TestNestedFanout:
         assert "No agents configured" not in text
 
     def test_outside_a_child_there_is_no_spawn_harness_ancestor(self):
-        assert spawn_harness.spawn_harness_ancestor() is None
+        assert REAL_SPAWN_HARNESS_ANCESTOR() is None
 
     @pytest.mark.parametrize("argv, expected", [
         (["/Agents/global/bin/spawn-harness", "x"], True),

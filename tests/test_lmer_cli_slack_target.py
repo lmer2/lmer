@@ -1200,7 +1200,7 @@ def test_chat_launch_starts_connector_with_digest_only_container(
     from lmer_cli.connector_ownership import ThreadKey
     from lmer_cli.threads import parse_thread
     from tests.connector_fakes import ChildHarness
-    from tests.timing_budgets import JOIN, LINK
+    from tests.timing_budgets import JOIN, LINK, child_bounds
     from tests.test_connector_process import wait_for
     from tests.test_platform_thread_connectors import FakeSlack, FakeMatrix
     from ask_channel.bus import BusClient, Endpoint
@@ -1224,7 +1224,8 @@ def test_chat_launch_starts_connector_with_digest_only_container(
     captured = {}
     env_in = {**_BASE_ENV, **{key: value for key, value in harness.environment().items()
                             if key.startswith(("CONNECTOR_FIXTURE_", "LMER_MATRIX_", "LMER_CHAT_ATTACH_"))
-                            or key in {"SLACK_BOT_TOKEN", "LMER_COMMS_CONNECT_BUDGET", "LMER_SLACK_POLL_SECONDS"}},
+                            # Every fixture bound, so a new one reaches the real child too (#697).
+                            or key in {"SLACK_BOT_TOKEN", "LMER_SLACK_POLL_SECONDS", *child_bounds()}},
               "LMER_SESSION_KIND": session_kind}
     env_in.pop("LMER_SUPERVISOR_URL", None)
     env_in.pop("LMER_FASTAPI_TOKEN", None)

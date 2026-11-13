@@ -541,15 +541,20 @@ def messages(harness: str, directory: Path, *, limit: Optional[int]) -> tuple:
 
 def find_child(roots: Iterable[Path], target: str, *, parent_session: Optional[str]):
     """``(directory, manifest)`` of the child *target* names: its id (with or
-    without dashes), or an agent name, meaning that agent's most recent child
-    spawned by *parent_session* (any session's when it is ``None``)."""
+    without dashes), from any session, or an agent name, meaning that agent's
+    most recent child spawned by *parent_session* (any session's when it is
+    ``None``). An unreadable root is skipped."""
     wanted = _as_child_id(target)
     best = None
     for root in roots:
         root = Path(root)
         if root.is_symlink() or not root.is_dir():
             continue
-        for directory in root.iterdir():
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for directory in entries:
             if directory.is_symlink() or not directory.is_dir() \
                     or not valid_child_session(directory.name):
                 continue

@@ -410,8 +410,8 @@ lmer container is the security boundary), stateless (no run dirs, no
 work-repo writes), and cannot fan out further — both fan-out pairs
 (`LMER_SPAWN_AGENTS` / `LMER_SPAWN_AGENTS_CONFIG` and the host-input
 `LMER_AGENTS` / `LMER_AGENTS_CONFIG`) are stripped from the child
-environment, and `spawn-harness` refuses outright inside a child
-(`nested fan-out is disabled`), so there are no grandchildren. Every child also gets `LMER_NONINTERACTIVE=1` and a
+environment, and `spawn-harness` started from a child refuses
+(`nested fan-out is disabled`). Every child also gets `LMER_NONINTERACTIVE=1` and a
 one-paragraph notice at the head of its prompt — "report a gate-worthy
 problem, never end the turn asking for approval" — because an unanswerable
 question in a child is a dropped result, not a pause. The notice is in-band

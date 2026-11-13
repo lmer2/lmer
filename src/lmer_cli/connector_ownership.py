@@ -151,16 +151,18 @@ LEASE_DIRECTORY_ENV = "LMER_CONNECTOR_LEASE_DIRECTORY"
 #: fsyncs; on a host busy with disk IO one fsync took 1.5 s (#697).
 HANDOFF_SECONDS_ENV = "LMER_CONNECTOR_HANDOFF_SECONDS"
 DEFAULT_HANDOFF_SECONDS = 10.0
+#: A day; much larger values overflow ``select``'s timeout.
+MAX_HANDOFF_SECONDS = 86400.0
 
 
 def handoff_seconds(env=None) -> float:
-    """The child's handoff wait from *env*; unreadable or non-positive values give the default."""
+    """The child's handoff wait from *env*; unreadable, non-positive or over-a-day values give the default."""
     raw = (os.environ if env is None else env).get(HANDOFF_SECONDS_ENV)
     try:
         value = float(raw)
     except (TypeError, ValueError):
         return DEFAULT_HANDOFF_SECONDS
-    return value if 0 < value < float("inf") else DEFAULT_HANDOFF_SECONDS
+    return value if 0 < value <= MAX_HANDOFF_SECONDS else DEFAULT_HANDOFF_SECONDS
 
 
 class Lease:

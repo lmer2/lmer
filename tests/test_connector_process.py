@@ -14,7 +14,7 @@ from lmer_cli.connector_ownership import (
 from tests.connector_fakes import ChildHarness, isolated_connectors, live_supervisor
 from tests.timing_budgets import (
     CHILD_DRAIN_EXPIRED, DRAIN_DEADLINE, PROBE, PROBE_KILL, REAP, SETTLE, SHUTDOWN, STOP,
-    XDIST_GROUP, child_evidence, outlast, wait_for, wait_until,
+    XDIST_GROUP, child_evidence, outlast, wait_for,
 )
 
 pytestmark = pytest.mark.xdist_group(XDIST_GROUP)
@@ -479,7 +479,8 @@ def test_a_direct_connector_never_inherits_a_platform_session_id(monkeypatch):
 @pytest.mark.parametrize("raw, expected", [
     (None, DEFAULT_HANDOFF_SECONDS), ("45", 45.0), ("0.5", 0.5), ("", DEFAULT_HANDOFF_SECONDS),
     ("ten", DEFAULT_HANDOFF_SECONDS), ("0", DEFAULT_HANDOFF_SECONDS), ("-3", DEFAULT_HANDOFF_SECONDS),
-    ("nan", DEFAULT_HANDOFF_SECONDS), ("inf", DEFAULT_HANDOFF_SECONDS),
+    ("nan", DEFAULT_HANDOFF_SECONDS), ("inf", DEFAULT_HANDOFF_SECONDS), ("86400", 86400.0),
+    ("1e12", DEFAULT_HANDOFF_SECONDS),
 ])
 def test_the_handoff_wait_comes_from_the_environment(raw, expected):
     assert handoff_seconds({} if raw is None else {HANDOFF_SECONDS_ENV: raw}) == expected
@@ -513,7 +514,7 @@ def test_a_real_child_takes_its_handoff_wait_from_the_harness_budget(child, monk
     original = Lease.attach_child
 
     def late(self, pid):
-        wait_until(lambda: child.children[-1].poll() is not None, budget=SETTLE)
+        wait_for(lambda: child.children[-1].poll() is not None, child, SETTLE)
         return original(self, pid)
 
     monkeypatch.setattr(Lease, "attach_child", late)
