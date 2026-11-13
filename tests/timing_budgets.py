@@ -103,6 +103,10 @@ STOP = CHILD_DRAIN + stretch(2.0)
 CHILD_DRAIN_EXPIRED = stretch(5.0)
 #: ``LMER_COMMS_CONNECT_BUDGET`` inside a fixture child.
 CHILD_CONNECT = stretch(30.0)
+#: ``LMER_CONNECTOR_HANDOFF_SECONDS`` inside a fixture child. The product's
+#: 10 s ran out in serial gates on a disk-busy host, where the parent's two
+#: fsyncs alone took up to 3 s (#697); a handoff that succeeds returns at once.
+CHILD_HANDOFF = stretch(60.0)
 #: What a test asserts an expired drain finished inside, from the outside.
 DRAIN_DEADLINE = outlast(CHILD_DRAIN_EXPIRED)
 #: How long a reload may take to reach the child's ``stop()``.
@@ -145,6 +149,7 @@ def child_bounds() -> dict:
         "CONNECTOR_FIXTURE_POLL": str(CHILD_POLL_SECONDS),
         "CONNECTOR_FIXTURE_SETTLE": str(SETTLE),
         "LMER_COMMS_CONNECT_BUDGET": str(CHILD_CONNECT),
+        "LMER_CONNECTOR_HANDOFF_SECONDS": str(CHILD_HANDOFF),
     }
 
 

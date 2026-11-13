@@ -24,9 +24,11 @@ an unidentified orphan cannot be reclaimed.
 A parent reserves the lease, passes its open descriptor to exactly one child,
 publishes the child's boot/start identity and then releases a one-use readiness
 pipe. The child checks the token, thread, descriptor inode and its own process
-identity before delivery. Closing an inherited descriptor never explicitly
-unlocks the shared open-file description. The parent waits for child exit before
-releasing its copy. A second direct or platform owner cannot overwrite a live
+identity before delivery. A child the parent does not release within
+`LMER_CONNECTOR_HANDOFF_SECONDS` (default 10 s) exits with an error naming that
+bound; a parent that dies first ends the wait at once. Closing an inherited
+descriptor never explicitly unlocks the shared open-file description. The
+parent waits for child exit before releasing its copy. A second direct or platform owner cannot overwrite a live
 claim. Legacy claims lack sufficient process identity for automatic signaling;
 stop their original owner before attaching a replacement.
 
