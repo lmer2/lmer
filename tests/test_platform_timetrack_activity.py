@@ -550,6 +550,49 @@ def test_a_burst_asks_a_failing_directory_once_per_window(hub, activity, clock, 
     assert len(directory.asked) == 2
 
 
+MATRIX_O_ALIAS = "https://matrix.to/#/#other:example.org/$o-root"
+
+
+def test_hanging_aliases_are_asked_once_per_window_from_when_the_request_ended(
+        hub, activity, clock, alpha, beta):
+    # #644 (a): each lookup hangs for its 15 s timeout. A window counted from
+    # before the request is half spent when the miss is stored, and the
+    # second alias's lookup used the rest, so every message asked both again.
+    one, two = _session("s-alpha1", alpha), _session("s-beta1", beta)
+    other = _session("s-alpha2", alpha)
+    ticks = [0.0]
+
+    class Hanging(Directory):
+        def resolve_room(self, room):
+            ticks[0] += 15.0
+            return super().resolve_room(room)
+
+    directory = Hanging({})
+    _bind({one: [MATRIX_T_ALIAS], two: [MATRIX_O_ALIAS], other: [MATRIX_U]},
+          matrix=directory, clock=lambda: ticks[0])
+    for n in range(5):
+        _ingest(hub, other, _from_the_connector(other, at=T0 + timedelta(seconds=n), event=f"$m{n}"))
+    _decide(activity)
+    assert directory.asked == ["#shared:example.org", "#other:example.org"], \
+        "one request per hanging alias per window"
+
+
+def test_a_deleted_alias_on_the_matched_root_credits_nobody(hub, activity, clock, alpha, beta):
+    # #644 (b): Beta crashed keeping a `!shared` binding; Alpha's connector
+    # resolved `#shared` at connect and joined, then the alias was deleted.
+    # Alpha's message must not start Beta's timer.
+    crashed, launched = _session("s-beta1", beta), _session("s-alpha1", alpha)
+    directory = Directory({}, failure=NOT_FOUND)
+    _bind({crashed: [MATRIX_T], launched: [MATRIX_T_ALIAS]}, matrix=directory)
+    clock.now = T0
+    _ingest(hub, launched, _from_the_connector(launched, at=T0, event="$m1"))
+    [decision] = _decide(activity)
+    assert decision.result is None, "the deleted alias's session was dropped"
+    assert set(decision.sessions) == {launched}
+    assert directory.asked == ["#shared:example.org"]
+    assert _timer() is None
+
+
 def test_the_stopping_drain_asks_no_homeserver(hub, activity, clock, alpha, beta):
     bound, other = _session("s-alpha1", alpha), _session("s-beta1", beta)
     directory = Directory({"#shared:example.org": "!shared:example.org"})

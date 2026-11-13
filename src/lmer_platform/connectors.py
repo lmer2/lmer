@@ -478,14 +478,14 @@ class ThreadConnectors:
         if miss is None or now >= miss[0]:
             if not ask:
                 raise ThreadError(f"the matrix room {room} is not resolved yet", status=503, transient=True)
-            miss = self._resolve_room(room, now)
+            miss = self._resolve_room(room)
             if isinstance(miss, str):
                 return miss
         if miss[1]:
             raise ThreadError(f"cannot resolve the matrix room {room} now", status=503, transient=True)
         return None
 
-    def _resolve_room(self, room: str, now: float):
+    def _resolve_room(self, room: str):
         """The room id, or the ``(until, transient)`` miss now kept for *room*."""
         retry = None
         try:
@@ -504,7 +504,9 @@ class ThreadConnectors:
                 return room_id
             transient, error = False, "no room id"
         logger.warning("platform_thread_alias_unresolved room=%s transient=%s error=%s", room, transient, error)
-        miss = (now + min(BACKOFF_MAX, BACKOFF_MAX if retry is None else retry), transient)
+        # From when the request ended, not *now*: a lookup that hangs for its
+        # timeout would otherwise spend half the window before it is stored (#644).
+        miss = (self._clock() + min(BACKOFF_MAX, BACKOFF_MAX if retry is None else retry), transient)
         with self._lock:
             self._room_misses[room] = miss
         return miss

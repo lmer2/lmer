@@ -399,7 +399,8 @@ def _threads(bindings: dict, pending: _Pending, room_id: Callable[[str], Optiona
     the id *room_id* resolves it to. A thread is its root event, so an alias
     is resolved only when no ``!id`` binding matched or its root is the
     matched one; one that cannot be resolved for now is ``unresolved``, and
-    one that names no room matches nothing. A bare Matrix event id, from a
+    so is one that names no room on the matched root; on any other root it
+    matches nothing. A bare Matrix event id, from a
     connector started before the tag, names no thread: the candidates are the
     recording session's own Matrix threads.
     """
@@ -430,7 +431,10 @@ def _threads(bindings: dict, pending: _Pending, room_id: Callable[[str], Optiona
                     rooms[room] = room_id(room)
                 except ThreadError:
                     rooms[room] = _UNKNOWN
-            if rooms[room] is _UNKNOWN:
+            # A definitive miss on the matched root is unresolved too: that
+            # session's connector resolved the alias at connect and still tags
+            # the room id, so dropping it would credit the other binding (#644).
+            if rooms[room] is _UNKNOWN or (rooms[room] is None and event in roots):
                 unknown.append((session, event))
             elif rooms[room] is not None and thread_tag(rooms[room], event) == tag:
                 records.append(record)
