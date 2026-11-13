@@ -824,7 +824,19 @@ def _degenerate_footer(handle, reason: str) -> None:
     handle.write("the child exited 0, so this is a dropped result, not a failure\n")
 
 
-def warn_degenerate_output(agent_name: str, output: str) -> Optional[str]:
+def _recovery(reader: Optional[str]) -> str:
+    """What the parent can do about a missing result (#672): the child's
+    earlier messages may hold it, so reading them comes before a re-run."""
+    if reader:
+        return (f"its earlier messages may hold the findings: read them with "
+                f"`{reader}` before you re-run the agent or drop it from the "
+                "consolidation explicitly")
+    return "re-run the agent or drop it from the consolidation explicitly"
+
+
+def warn_degenerate_output(
+    agent_name: str, output: str, reader: Optional[str] = None,
+) -> Optional[str]:
     """Warn when a successfully exited child's ``output`` file is degenerate.
 
     Reads the captured file back, classifies it, and — on a hit — prints a
@@ -857,8 +869,7 @@ def warn_degenerate_output(agent_name: str, output: str) -> Optional[str]:
     print(
         f"⚠️  spawn-harness: agent {agent_name!r} exited 0 but produced no "
         f"usable output — {reason} ({output}); the result is missing, not empty "
-        "by choice — re-run the agent or drop it from the consolidation "
-        "explicitly",
+        f"by choice — {_recovery(reader)}",
         file=sys.stderr,
     )
     # Guarded rather than left to propagate: the child has already exited 0 and
@@ -878,7 +889,9 @@ def warn_degenerate_output(agent_name: str, output: str) -> Optional[str]:
     return reason
 
 
-def warn_degenerate_stream(agent_name: str, tally: "_StdoutTally") -> Optional[str]:
+def warn_degenerate_stream(
+    agent_name: str, tally: "_StdoutTally", reader: Optional[str] = None,
+) -> Optional[str]:
     """Warn when an *uncaptured* child exited 0 having streamed nothing usable.
 
     No footer, for want of a file to put one in; the warning says so. The exit
@@ -900,8 +913,7 @@ def warn_degenerate_stream(agent_name: str, tally: "_StdoutTally") -> Optional[s
     print(
         f"⚠️  spawn-harness: agent {agent_name!r} exited 0 but produced no "
         f"usable output — {reason}; the result is missing, not empty by choice "
-        "— re-run the agent or drop it from the consolidation explicitly "
-        "(no --output was given, so there is no file to mark)",
+        f"— {_recovery(reader)} (no --output was given, so there is no file to mark)",
         file=sys.stderr,
     )
     return reason
@@ -1117,6 +1129,13 @@ def _finish_child_record(usage: ChildUsage, parent_session: Optional[str]) -> No
         print(f"⚠️  spawn-harness: cannot record the child's usage: {exc}", file=sys.stderr)
 
 
+def _reader_for(usage: Optional[ChildUsage]) -> Optional[str]:
+    """The ``--read`` command for a child whose transcript is kept, else ``None``."""
+    if usage is None or not usage.keeps_transcript or usage.harness not in child_usage.READABLE:
+        return None
+    return read_command(usage.child_session)
+
+
 def run_child(
     argv: list,
     child_env: Dict[str, str],
@@ -1187,6 +1206,7 @@ def run_child(
         argv = [sys.executable, "-m", "lmer_cli.container.harness_session", "exec", *argv]
     child_session = usage.child_session if usage else uuid.uuid4().hex
     capturing = usage is not None and usage.capturing
+    reader = _reader_for(usage)
     proc = None
     try:
         stdout = open(output, "w") if output else None
@@ -1307,12 +1327,12 @@ def run_child(
                 # file is a trap not worth leaving open.
                 _close_output(stdout, output)
                 stdout = None
-                warn_degenerate_output(agent_name, output)
+                warn_degenerate_output(agent_name, output, reader)
         elif tally is not None and code == 0:
             # Same check on the streamed answer. Only for a clean exit: a
             # non-zero code already announced the failure, and a killed child's
             # silence is explained by the kill.
-            warn_degenerate_stream(agent_name, tally)
+            warn_degenerate_stream(agent_name, tally, reader)
         return code
     finally:
         if stdout:
@@ -1405,6 +1425,65 @@ def refuse_nested_fanout(environ: Dict[str, str]) -> None:
     )
 
 
+#: How many of a child's messages ``--read`` prints unless told otherwise.
+DEFAULT_READ_MESSAGES = 3
+
+
+def read_command(child_session: str) -> str:
+    """The command that reads *child_session*'s messages (#672)."""
+    return f"spawn-harness --read {child_session}"
+
+
+def _children_roots() -> list:
+    roots = []
+    for harness in known_harnesses().values():
+        root = child_usage.children_root(harness_session_dir(harness)) if harness.session_dir else None
+        if root is not None and root not in roots:
+            roots.append(root)
+    roots.append(child_usage.children_root(None))
+    return roots
+
+
+def read_child(target: str, count: Optional[int]) -> int:
+    """Print the text of a child's last *count* messages (``None``: all).
+
+    For a parent whose child's result file is not its findings: a reply to an
+    outside Stop hook, or a short closing line after the real answer (#672).
+    Only the child's own words leave the transcript, never its tool calls,
+    tool results or the files it read, so the parent's context grows by what
+    it asked for and no more.
+    """
+    directory, manifest = child_usage.find_child(
+        _children_roots(), target, parent_session=os.environ.get("LMER_SESSION_ID"),
+    )
+    if directory is None:
+        raise _fail(
+            f"no fan-out child {target!r} of this session: name a child id from "
+            "spawn-harness's start line, or an agent this session has run"
+        )
+    harness, child = manifest.get("harness") or "unknown", directory.name
+    if harness not in child_usage.READABLE or not manifest.get("transcript"):
+        print(
+            f"❌ child {child} (agent {manifest.get('agent')!r}) ran on {harness}, "
+            "which keeps no transcript to read: its final message, in its "
+            "--output file or the stdout you captured, is all there is",
+            file=sys.stderr,
+        )
+        return 1
+    texts, total = child_usage.messages(harness, directory, limit=count)
+    if not texts:
+        print(f"⚠️  child {child} (agent {manifest.get('agent')!r}) has written no "
+              "message yet", file=sys.stderr)
+        return 1
+    shown = len(texts)
+    print(f"[spawn-harness] child {child} (agent {manifest.get('agent')!r}): last "
+          f"{shown} of {total} message(s)" + (
+              "; --messages N shows more, --messages 0 all" if shown < total else ""))
+    for index, text in enumerate(texts, start=total - shown + 1):
+        print(f"\n--- message {index} of {total} ---\n{text.rstrip()}")
+    return 0
+
+
 def _list_agents(config: Dict[str, dict]) -> None:
     if not config:
         print("No agents configured (launch with --agents <name,...>)")
@@ -1462,7 +1541,24 @@ def main(argv: Optional[list] = None) -> None:
     parser.add_argument(
         "--list", action="store_true", help="List the configured agents and exit"
     )
+    parser.add_argument(
+        "--read", metavar="CHILD",
+        help=(
+            "Print the text of a finished, failed or still-running child's last "
+            "messages and exit: CHILD is the id on its start line, or an agent "
+            "name for that agent's latest child (claude and pi only)"
+        ),
+    )
+    parser.add_argument(
+        "--messages", type=int, default=DEFAULT_READ_MESSAGES, metavar="N",
+        help=f"With --read: how many messages (default {DEFAULT_READ_MESSAGES}; 0 for all)",
+    )
     ns = parser.parse_args(argv)
+
+    if ns.read is not None:
+        if ns.messages < 0:
+            raise _fail("--messages must be 0 (all) or more")
+        raise SystemExit(read_child(ns.read, ns.messages or None))
 
     refuse_nested_fanout(dict(os.environ))
     config = load_agents_config(os.environ)
@@ -1527,8 +1623,11 @@ def main(argv: Optional[list] = None) -> None:
             print(f"⚠️  {warning}", file=sys.stderr)
 
         # The prompt is elided — it can be huge and is the caller's own text.
+        reader = _reader_for(usage)
         print(
-            f"🚀 spawn-harness {ns.agent}: {' '.join(child_argv[:-1])} <prompt>",
+            f"🚀 spawn-harness {ns.agent}: {' '.join(child_argv[:-1])} <prompt>"
+            + (f" (child {usage.child_session}; `{reader}` prints its last messages)"
+               if reader else ""),
             file=sys.stderr,
         )
         raise SystemExit(

@@ -477,6 +477,28 @@ one is added there without a skip. `codex_ask_guard`'s skip is covered by its
 own tests. The child's output is still only its last turn: a hook from outside
 lmer that blocks the stop can still replace it.
 
+#### Reading a child's earlier messages (`--read`)
+
+When a child's result is not its findings (a reply to an outside Stop hook, or
+a short closing line after the real answer), the parent can read the child's
+earlier messages instead of running it again (#672):
+
+```bash
+spawn-harness --read <child-id|agent> [--messages N]
+```
+
+It prints the text of the child's last 3 assistant messages, oldest first
+(`--messages N` for more, `--messages 0` for all). Nothing else comes out: no
+tool calls, tool results, file contents, thinking or subagent messages, so the
+parent's context grows only by what it asked for. The child id is on the
+`🚀 spawn-harness` start line; an agent name means that agent's most recently
+written child of this session. The degenerate-output warning names the
+command for that child. It reads claude and pi children, from the transcript
+kept under `.lmer-children/` (see [USAGE-TRACKING.md](./USAGE-TRACKING.md#fan-out-children)),
+including a child that failed, timed out or is still running. A codex child
+keeps no transcript, and `--read` says so and exits 1. The result file is
+unchanged: `--output` still holds only the last message.
+
 Without `--output` the same check still applies (issue #152). The child's
 stdout is *teed* rather than inherited: every byte is forwarded to
 `spawn-harness`'s own stdout unchanged, while a running tally measures what a
