@@ -58,6 +58,11 @@ function running(overrides = {}) {
     elapsed_seconds: 65, idle_at: null, ...overrides }
 }
 
+// The fleet payload says whether the daemon runs time tracking; the app reads time status only then.
+const fleet = (running = true) => ({
+  runs: [], attention: [], totals: {}, relations: [], config: { time_tracking_running: running },
+})
+
 const refusal = (status, code, message) => Object.assign(new Error(message), { status, code })
 
 const phoneWidth = window.innerWidth
@@ -85,7 +90,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   window.history.replaceState({}, '', '/')
   window.localStorage.clear()
-  api.fetchState.mockResolvedValue({ runs: [], attention: [], totals: {}, relations: [] })
+  api.fetchState.mockResolvedValue(fleet())
   api.fetchProjects.mockResolvedValue({ projects: structuredClone(projects) })
   api.fetchAssistantConfig.mockResolvedValue({})
   api.fetchAssistantInstructions.mockResolvedValue({ instructions: null })
@@ -345,7 +350,7 @@ it('shows why entries are held in the bar and opens the entries filtered to them
 it('opens the entries in a named dialog over the run being read, which a followed run link closes', async () => {
   const run = { host: 'forge.test', project: 'team/app', slug: 'fix-login', label: 'fix-login',
     workspace_id: 'alpha', state: 'running', live: true, attention: null, questions: [] }
-  api.fetchState.mockResolvedValue({ runs: [run], attention: [], totals: {}, relations: [] })
+  api.fetchState.mockResolvedValue({ runs: [run], attention: [], totals: {}, relations: [], config: { time_tracking_running: true } })
   window.innerWidth = 1440
   window.history.replaceState({}, '', '/?workspace=alpha')
   const wrapper = mountPane(App, {}, { global: { stubs: { AssistantChat: true, RunDetail: true } } })
@@ -712,13 +717,15 @@ it('hides the time section of project settings while tracking is off', async () 
   expect(wrapper.find('.project-time').exists()).toBe(false)
 })
 
-it('renders nothing and logs nothing while time tracking is off', async () => {
+it('renders nothing, logs nothing and asks nothing while the fleet says time tracking is off', async () => {
   const logged = vi.spyOn(console, 'error')
-  api.fetchTimeStatus.mockRejectedValue(refusal(503, 'time_tracking_off', 'Time tracking is not running.'))
+  api.fetchState.mockResolvedValue(fleet(false))
   const wrapper = mountApp()
   await flushPromises()
   await poll()
-  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(2)
+  await poll()
+  expect(api.fetchState.mock.calls.length).toBeGreaterThan(2)
+  expect(api.fetchTimeStatus).not.toHaveBeenCalled()
   expect(wrapper.find('.time-indicator').exists()).toBe(false)
   expect(wrapper.find('.time-toggle').exists()).toBe(false)
   expect(wrapper.find('.time-hint').exists()).toBe(false)
@@ -726,6 +733,90 @@ it('renders nothing and logs nothing while time tracking is off', async () => {
   expect(wrapper.find('.project-tracking').exists()).toBe(false)
   expect(wrapper.find('main .v-alert').exists()).toBe(false)
   expect(logged).not.toHaveBeenCalled()
+})
+
+it('treats a daemon whose fleet payload does not mention time tracking as off, without asking', async () => {
+  api.fetchState.mockResolvedValue({ runs: [], attention: [], totals: {}, relations: [] })
+  const wrapper = mountApp()
+  await flushPromises()
+  await poll()
+  expect(api.fetchTimeStatus).not.toHaveBeenCalled()
+  expect(wrapper.find('.time-toggle').exists()).toBe(false)
+})
+
+it('shows the timer on the refresh after tracking comes on, and drops it when tracking goes off', async () => {
+  api.fetchState.mockResolvedValue(fleet(false))
+  const wrapper = mountApp()
+  await flushPromises()
+  expect(wrapper.find('.time-toggle').exists()).toBe(false)
+  api.fetchState.mockResolvedValue(fleet(true))
+  await poll()
+  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(1)
+  expect(wrapper.find('.time-toggle').exists()).toBe(true)
+  api.fetchState.mockResolvedValue(fleet(false))
+  await poll()
+  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(1)
+  expect(wrapper.find('.time-toggle').exists()).toBe(false)
+})
+
+it('hides a shown timer when a read answers 503 or 404 although the fleet says tracking runs', async () => {
+  const wrapper = mountApp()
+  await flushPromises()
+  expect(wrapper.find('.time-toggle').exists()).toBe(true)
+  for (const refused of [refusal(503, 'time_tracking_off', 'Time tracking is not running.'),
+    refusal(404, 'not_found', 'Not Found')]) {
+    api.fetchTimeStatus.mockResolvedValue(status())
+    await poll()
+    expect(wrapper.find('.time-toggle').exists()).toBe(true)
+    const reads = api.fetchTimeStatus.mock.calls.length
+    api.fetchTimeStatus.mockRejectedValue(refused)
+    await poll()
+    expect(api.fetchTimeStatus.mock.calls.length).toBe(reads + 1)
+    expect(wrapper.find('.time-toggle').exists()).toBe(false)
+    expect(wrapper.find('.time-hint').exists()).toBe(false)
+  }
+})
+
+it('reads the time status when the fleet read fails after tracking was seen running', async () => {
+  api.fetchTimeStatus.mockResolvedValue(status({ running: running() }))
+  const wrapper = mountApp()
+  await flushPromises()
+  expect(shown(bar(wrapper))).toBe(true)
+  api.fetchState.mockRejectedValue(new Error('fleet unavailable'))
+  api.fetchTimeStatus.mockResolvedValue(status())
+  await poll()
+  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(2)
+  expect(shown(bar(wrapper))).toBe(false)
+})
+
+it('asks no time status when the fleet read fails and tracking was never seen running', async () => {
+  api.fetchState.mockRejectedValue(new Error('fleet unavailable'))
+  mountApp()
+  await flushPromises()
+  await poll()
+  expect(api.fetchTimeStatus).not.toHaveBeenCalled()
+})
+
+it('does not put the timer back with a read that was already in flight when the fleet said off', async () => {
+  const pending = deferred()
+  api.fetchTimeStatus.mockReturnValueOnce(pending.promise)
+  const wrapper = mountApp()
+  await flushPromises()
+  api.fetchState.mockResolvedValue(fleet(false))
+  await poll()
+  pending.resolve(status())
+  await flushPromises()
+  expect(wrapper.find('.time-toggle').exists()).toBe(false)
+  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(1)
+})
+
+it('sends no second read for a change the fresh read already covered', async () => {
+  const wrapper = mountApp()
+  await flushPromises()
+  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(1)
+  wrapper.getComponent(TimeTrackingBar).vm.$emit('changed')
+  await flushPromises()
+  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(2)
 })
 
 it('hints in the header, with no controls, when the operator credential acts for nobody', async () => {
@@ -748,14 +839,15 @@ it('drops the hint, the indicator and the settings time section once tracking is
   const wrapper = mountApp()
   await flushPromises()
   expect(wrapper.get('header .time-hint').text()).toBe('time: no default person')
-  api.fetchTimeStatus.mockRejectedValue(refusal(503, 'time_tracking_off', 'Time tracking is not running.'))
+  api.fetchState.mockResolvedValue(fleet(false))
   await poll()
   expect(wrapper.find('header .time-hint').exists()).toBe(false)
   expect(wrapper.find('header .time-indicator').exists()).toBe(false)
   await chooseProject(wrapper, 'Project settings for Alpha')
   expect(wrapper.getComponent(ProjectSettings).props('project').id).toBe('alpha')
   expect(wrapper.find('.project-time').exists()).toBe(false)
-  // The section is there while tracking runs, so its absence above is the 503's.
+  // The section is there while tracking runs, so its absence above is the fleet flag's.
+  api.fetchState.mockResolvedValue(fleet(true))
   api.fetchTimeStatus.mockResolvedValue(status())
   await poll()
   expect(wrapper.find('.project-time').exists()).toBe(true)

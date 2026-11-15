@@ -76,7 +76,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   window.history.replaceState({}, '', '/')
   window.localStorage.clear()
-  api.fetchState.mockResolvedValue({ runs: [], attention: [], totals: {}, relations: [] })
+  api.fetchState.mockResolvedValue({ runs: [], attention: [], totals: {}, relations: [], config: { time_tracking_running: true } })
   api.fetchProjects.mockResolvedValue({ projects: [
     { id: 'alpha', name: 'Alpha', color: 'Blue', repositories: [], settings: {}, assistant: { lifecycle: 'running' } },
   ] })

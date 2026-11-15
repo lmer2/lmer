@@ -443,6 +443,7 @@ def _config_summary(config: PlatformConfig, mirror: dict) -> dict:
         "version": _LMER_VERSION,
         "autonomous_default": config.autonomous_default,
         "park_idle_side": config.park_idle_side,
+        "time_tracking_running": timetrack.get_tracker() is not None,
         **fleet_group_settings(),
     }
 

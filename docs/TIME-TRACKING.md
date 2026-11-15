@@ -908,7 +908,11 @@ process, outside lmer.
   in chat does, and closes the dialog; a run the fleet view no longer tracks
   shows a notice instead.
 
-The UI reads `GET /api/time/status` on the fleet view's own poll.
+The UI reads `GET /api/time/status` on the fleet view's own poll, but only while the fleet payload says
+tracking runs: `config.time_tracking_running` in `GET /api/state` is `true` when the daemon has a tracker. With it
+`false`, or absent on a daemon too old to send it, the UI asks nothing and shows no timer, and it shows the timer on
+the first fleet read after tracking comes on. The routes themselves are unchanged: `503 time_tracking_off`
+still names the reasons for `lmer-ctl time status` and for assistants.
 
 ## Platform settings
 

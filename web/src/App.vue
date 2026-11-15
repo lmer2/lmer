@@ -845,11 +845,12 @@ let inFlight = null
 
 function load() {
   if (inFlight) return inFlight
-  loadTime()
   inFlight = (async () => {
+    const timeReadsBefore = timeReadsDone
     try {
       state.value = await fetchState()
       applyAssistantName(state.value?.config)
+      followTimeTracking(state.value?.config, timeReadsBefore)
       // One poll of memory for the `yes` flash: a run that reached `complete`
       // since the previous poll shows it for this poll only. Keyed by full run
       // identity — a slug alone collides across repositories (review of !403) —
@@ -880,6 +881,9 @@ function load() {
         (key) => (state.value?.runs || []).some((run) => keyOf(run) === key),
       )
     } catch (exc) {
+      // The time read is independent of the fleet read; a timer stopped elsewhere
+      // must not keep counting here because the fleet is unreachable.
+      if (timeTrackingRunning) readTimeSince(timeReadsBefore)
       fleetOnline.value = false
       error.value = exc.status === 401
         ? 'Not authenticated — reload and enter the shared secret.'
@@ -895,11 +899,13 @@ function load() {
 // --- time tracking (#604, spec D3) -------------------------------------------
 //
 // Read on the fleet's own cadence, from load(), so the header and the bar cost no
-// timer of their own. Its failures are its own too: time tracking that is off
-// (503) or a daemon without the routes (404) is not a fleet problem, so the
-// indicator and the bar simply are not there; an operator credential that acts
-// for nobody (409) leaves a short hint in the header instead. Anything else holds
-// the last reading, as the mood does across a failed poll.
+// timer of their own — but only while the fleet payload says tracking runs, so a
+// daemon with it off (or one too old to say) is never asked and answers no 503.
+// Its failures are its own too: a refusal that still gets through (503, or 404 for
+// a daemon without the routes) is not a fleet problem, so the indicator and the
+// bar simply are not there; an operator credential that acts for nobody (409)
+// leaves a short hint in the header instead. Anything else holds the last
+// reading, as the mood does across a failed poll.
 const timeStatus = ref(null)
 const timeHint = ref(null)
 const timeReadAt = ref(0)
@@ -921,6 +927,13 @@ let timeInFlight = null
 // flight, which may have left before the change.
 let timeAgain = false
 let timeNonce = 0
+// The last flag the fleet payload carried, and a count of finished reads. Reads
+// that finish while a fleet read is under way make that read's own redundant.
+let timeTrackingRunning = false
+let timeReadsDone = 0
+// Bumped when the fleet says tracking is off, so a read already in flight cannot
+// put the timer back or queue another one.
+let timeOffGeneration = 0
 
 function loadTime({ fresh = false } = {}) {
   if (timeInFlight) {
@@ -928,12 +941,17 @@ function loadTime({ fresh = false } = {}) {
     return timeInFlight
   }
   timeInFlight = (async () => {
+    const generation = timeOffGeneration
     try {
       const reply = await fetchTimeStatus()
+      timeReadsDone += 1
+      if (generation !== timeOffGeneration) return
       timeStatus.value = reply?.person ? reply : null
       timeReadAt.value = Date.now()
       timeHint.value = null
     } catch (exc) {
+      timeReadsDone += 1
+      if (generation !== timeOffGeneration) return
       if (exc.status === 503 || exc.status === 404) {
         timeStatus.value = null
         timeHint.value = null
@@ -945,11 +963,26 @@ function loadTime({ fresh = false } = {}) {
       timeInFlight = null
       if (timeAgain) {
         timeAgain = false
-        loadTime()
+        if (timeTrackingRunning) loadTime()
       }
     }
   })()
   return timeInFlight
+}
+
+function readTimeSince(readsBefore) {
+  if (timeReadsDone === readsBefore) loadTime()
+}
+
+function followTimeTracking(config, readsBefore) {
+  timeTrackingRunning = config?.time_tracking_running === true
+  if (timeTrackingRunning) {
+    readTimeSince(readsBefore)
+    return
+  }
+  timeOffGeneration += 1
+  timeStatus.value = null
+  timeHint.value = null
 }
 
 function timeChanged() {
