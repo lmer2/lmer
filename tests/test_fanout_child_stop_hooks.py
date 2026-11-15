@@ -90,9 +90,28 @@ def _run(hook, payload, env):
     )
 
 
+#: Stop hooks that never block, so there is no block to prove silent. Each must
+#: print nothing in a child and in its parent alike (below).
+NEVER_BLOCKS = ("activity.py",)
+
+
 def test_every_stop_hook_has_a_setup_here():
     """A new Stop hook must be checked against fan-out children too."""
-    assert sorted(_stop_hooks()) == sorted(SETUPS)
+    assert sorted(_stop_hooks()) == sorted([*SETUPS, *NEVER_BLOCKS])
+
+
+@pytest.mark.parametrize("hook", NEVER_BLOCKS)
+def test_a_never_blocking_stop_hook_is_silent_in_child_and_parent(tmp_path, hook):
+    activity = tmp_path / "activity.json"
+    parent = {k: v for k, v in os.environ.items() if not k.startswith("LMER_")}
+    parent["LMER_ACTIVITY_FILE"] = str(activity)
+    child = spawn_harness.build_child_env(parent, {}, {})
+    payload = {"hook_event_name": "Stop", "session_id": "s-1"}
+    result = _run(hook, payload, child)
+    assert result.returncode == 0 and result.stdout.strip() == "", result.stdout
+    assert not activity.exists(), "a fan-out child wrote its parent's activity file"
+    result = _run(hook, payload, parent)
+    assert result.returncode == 0 and result.stdout.strip() == "", result.stdout
 
 
 def test_no_overlay_can_clear_the_child_marker(tmp_path):

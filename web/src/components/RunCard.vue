@@ -12,6 +12,7 @@ import {
 } from '../format.js'
 import { assistantName } from '../ratchet.js'
 import { burnLabel, burnTitle } from '../usage.js'
+import ActivityChip from './ActivityChip.vue'
 import StatusStrip from './StatusStrip.vue'
 import ThreadLinks from './ThreadLinks.vue'
 
@@ -342,6 +343,14 @@ const forgettable = computed(
              anything, the other is when its session last drew anything. The
              tooltip is the wall-clock moment the container dated it to, the same
              way the age's tooltip is the timestamp behind it. -->
+        <!-- What the harness is doing, beside how long its terminal has
+             been quiet: the second is output, the first is the harness's own word. -->
+        <ActivityChip
+          v-if="run.live && run.session"
+          :activity="run.session.activity"
+          :session-id="run.session.id"
+          size="x-small"
+        />
         <span
           v-if="idle"
           :title="run.session?.activity?.last_output_at || ''"

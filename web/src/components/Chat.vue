@@ -1871,6 +1871,12 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
             </div>
           </div>
 
+          <!-- What the session's harness is doing, right where the operator is about
+               to type to it. A slot so the pane that knows the session
+               decides what goes here; the run view's composer has no chip. -->
+          <div v-if="$slots['composer-above']" class="composer-above mt-3">
+            <slot name="composer-above" />
+          </div>
           <v-textarea
             v-model="draft"
             :disabled="sending"

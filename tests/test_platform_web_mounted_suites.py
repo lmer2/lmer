@@ -25,6 +25,7 @@ from tests.conftest import node_binary, require_node_toolchain
 WEB = Path(__file__).resolve().parents[1] / "web"
 
 SUITES = [
+    "tests/ActivityChip.test.js",
     "tests/AnswerBox.test.js",
     "tests/AskChannel.test.js",
     "tests/AssistantHistory.test.js",

@@ -115,8 +115,9 @@ DUMP_SECONDS = stretch(2.0)
 
 # Supervisor teardown budgets.
 
-#: Assertion bound from shutdown request to child exit.
-TEARDOWN_BOUND = stretch(2.0)
+#: Assertion bound from shutdown request to child exit. A quiet run takes about
+#: 0.3 s; late in a serial full suite it has exceeded 2 s, so the base is 5 s.
+TEARDOWN_BOUND = stretch(5.0)
 #: Handoff delay, also used as a duration assertion's lower bound.
 HANDOFF = stretch(0.2)
 #: Must exceed TEARDOWN_BOUND so the assertion detects waiting out the handoff.

@@ -1935,9 +1935,12 @@ def test_a_live_sessions_idle_reading_comes_off_its_control_plane(
     })
     plant_session("s-1", port=control_plane.port)
 
+    # An image that predates the activity value sends no ``work``: it reads as not reported.
     assert session_io.session_activity("s-1") == {
         "last_output_at": "2026-07-28T11:38:00Z",
         "idle_seconds": 1320.0,
+        "work": {"state": "unknown", "waiting_on": None, "seconds": None,
+                 "source": None, "reason": "not-reported", "valid_for": None},
     }
     assert [call["path"] for call in control_plane.calls] == ["/healthz"]
 
@@ -2045,6 +2048,8 @@ def test_a_missing_timestamp_still_yields_the_measurement(
 
     assert session_io.session_activity("s-1") == {
         "last_output_at": None, "idle_seconds": 0,
+        "work": {"state": "unknown", "waiting_on": None, "seconds": None,
+                 "source": None, "reason": "not-reported", "valid_for": None},
     }
 
 
@@ -2252,3 +2257,54 @@ def test_a_submitting_input_reads_for_the_sessions_own_codex_budget(
         assert seen == [session_io.CONTROL_TIMEOUT_SECONDS]
     else:
         assert seen == [(session_io.CONTROL_TIMEOUT_SECONDS, session_io.CONTROL_TIMEOUT_SECONDS + budget)]
+
+
+def test_the_supervisors_work_value_rides_on_the_activity_record(platform_root, control_plane):
+    work = {"state": "waiting", "waiting_on": "approval", "seconds": 88.0,
+            "source": "codex-app-server", "reason": None, "valid_for": 14.5}
+    control_plane.answer("/healthz", 200, {"ok": True, "idle_seconds": 2.0, "work": work})
+    plant_session("s-1", port=control_plane.port)
+    assert session_io.session_activity("s-1")["work"] == work
+
+
+@pytest.mark.parametrize("work,expected", [
+    ({"state": "busy"}, ("unknown", "unreadable", None)),
+    ("working", ("unknown", "not-reported", None)),
+    ({"state": "unknown", "reason": "because"}, ("unknown", "unreadable", None)),
+    ({"state": "unknown", "reason": "stale", "seconds": 9}, ("unknown", "stale", None)),
+    ({"state": "working", "seconds": True}, ("working", None, None)),
+    ({"state": "working", "seconds": -1}, ("working", None, None)),
+    ({"state": "working", "seconds": float("nan")}, ("working", None, None)),
+    ({"state": "working", "seconds": 12.5}, ("working", None, 12.5)),
+    ({"state": "working", "seconds": 1e300}, ("working", None, None)),
+    ({"state": "working", "seconds": 30 * 24 * 3600}, ("working", None, 30 * 24 * 3600)),
+    ({"state": "working", "seconds": 30 * 24 * 3600 + 1}, ("working", None, None)),
+    ({"state": "idle", "waiting_on": "approval"}, ("idle", None, None)),
+])
+def test_a_work_value_the_platform_cannot_vouch_for_never_reads_as_a_guess(work, expected):
+    result = session_io._work_of(work)
+    assert (result["state"], result["reason"], result["seconds"]) == expected
+    if result["state"] != "waiting":
+        assert result["waiting_on"] is None
+
+
+@pytest.mark.parametrize("work,valid_for", [
+    ({"state": "working", "valid_for": 12.5}, 12.5),
+    ({"state": "waiting", "valid_for": 0}, 0),
+    ({"state": "working"}, None),
+    ({"state": "working", "valid_for": -1}, None),
+    ({"state": "working", "valid_for": True}, None),
+    ({"state": "working", "valid_for": float("nan")}, None),
+    ({"state": "working", "valid_for": float("inf")}, None),
+    ({"state": "working", "valid_for": "10"}, None),
+    ({"state": "idle", "valid_for": 10}, None),
+    ({"state": "unknown", "reason": "stale", "valid_for": 10}, None),
+])
+def test_valid_for_passes_on_only_as_a_bounded_number_on_working_or_waiting(work, valid_for):
+    """A value the page could hold "Working" by must be one the platform can vouch for."""
+    assert session_io._work_of(work)["valid_for"] == valid_for
+
+
+def test_a_work_source_is_bounded_and_an_unknown_waiting_target_dropped():
+    result = session_io._work_of({"state": "waiting", "waiting_on": "lunch", "source": "x" * 500})
+    assert result["waiting_on"] is None and len(result["source"]) == 32

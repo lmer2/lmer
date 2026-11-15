@@ -2693,6 +2693,19 @@ def _presented_secret(authorization: Optional[str]) -> Optional[str]:
     return None
 
 
+def _with_assistant_activity(body: dict) -> dict:
+    """*body* with ``activity`` read for the session it names, ``None`` when not running.
+
+    Read on this poll only, and never cached on :class:`assistant.AssistantStatus`:
+    that is built on the daemon's tick paths, where a container round trip per
+    call would cost every tick a second, and a value carried across calls is how
+    a rotated assistant would inherit its predecessor's "Working".
+    """
+    session_id = body.get("session_id")
+    live = body.get("running") is True and isinstance(session_id, str) and session_id
+    return {**body, "activity": session_io.session_activity(session_id) if live else None}
+
+
 def create_app(
     config: PlatformConfig,
     secret: str,
@@ -6271,8 +6284,10 @@ def create_app(
         shape however it arrived at it.
         """
         if projects.enabled():
-            return projects.status(project_scope.current())
-        return assistant.status().to_dict()
+            body = projects.status(project_scope.current())
+        else:
+            body = assistant.status().to_dict()
+        return _with_assistant_activity(body)
 
     @app.get("/api/assistant/history/{session_id}", dependencies=guard)
     def assistant_history_page(

@@ -78,6 +78,7 @@ gracefully and are listed explicitly:
 | Masterplan workflow                          | ✅     | ❌    | ❌  |
 | Slack chat mode / service mode               | ✅     | ❌    | ❌  |
 | MCP servers (`.mcp.json`)                    | ✅     | ❌⁶   | ❌⁶ |
+| Activity signal (working/waiting/idle)       | ✅¹²   | ✅¹²  | ⚠️¹² |
 
 1. Non-claude harnesses have no `/start` slash command; the supervisor types a
    plain-text instruction to run `bash /Agents/global/hooks/start.sh` instead
@@ -175,6 +176,19 @@ gracefully and are listed explicitly:
     can therefore start a Chrome that nothing sweeps and no document has told it
     to stop. Until skills reach those harnesses, brief them through the AGENTS.md
     path if they are going to drive a browser (issue #410).
+
+12. Each harness reports its own signal: claude through lmer's hooks, codex
+    through `thread.status` on its app-server adapter, pi through an lmer
+    extension. The supervisor normalises it, with a stale bound and a debounce,
+    into the value the run views and the assistant chip show. A drop-in
+    harness reads `unknown` until it writes the activity file. Contract and
+    bounds: [SESSION-ACTIVITY.md](./SESSION-ACTIVITY.md).
+    pi is marked ⚠️ for what has been exercised. Its idle → working → idle
+    path ran live in the real pi 1.5.0 TUI against a local fake provider, and an
+    lmer supervisor served it on `/healthz`. The waiting-for-input path
+    (`ui_prompt_*`) has not been seen in a live TUI. The full `pi-runner.sh`
+    chain has not been run inside a session image, and no real provider
+    credential was used.
 
 ## Authentication
 
