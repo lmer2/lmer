@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 
 from lmer_platform import api, connectors
 from lmer_platform import config as cfg
-from lmer_platform import registry, spawn, store, ui_build
+from lmer_platform import registry, spawn, store, timetrack, ui_build
 from tests.conftest import strip_lmer_env
 
 # The taskdef-tier fixtures, imported rather than copied — the same trade
@@ -455,6 +455,16 @@ def test_config_summary_exposes_the_assistant_name(platform_root, monkeypatch):
     app = api.create_app(config, SECRET, state_builder=api.build_state)
     summary = TestClient(app).get("/api/state", headers=bearer_header()).json()["config"]
     assert summary["assistant_name"] == "Ratchet"
+
+
+def test_config_summary_says_whether_time_tracking_runs(config, monkeypatch):
+    client = TestClient(api.create_app(config, SECRET, state_builder=api.build_state))
+    monkeypatch.setattr(timetrack, "get_tracker", lambda: None)
+    off = client.get("/api/state", headers=bearer_header()).json()["config"]
+    assert off["time_tracking_running"] is False
+    monkeypatch.setattr(timetrack, "get_tracker", lambda: object())
+    on = client.get("/api/state", headers=bearer_header()).json()["config"]
+    assert on["time_tracking_running"] is True
 
 
 def test_config_summary_serves_the_version_read_at_start(config, monkeypatch):

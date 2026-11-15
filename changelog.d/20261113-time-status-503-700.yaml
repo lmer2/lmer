@@ -1,0 +1,2 @@
+fixed:
+- "The web app no longer sends a failing `GET /api/time/status` on every refresh while time tracking is off; the timer appears on the first refresh after tracking turns on."
