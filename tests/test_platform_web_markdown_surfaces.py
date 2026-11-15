@@ -71,6 +71,7 @@ BLOCK_SURFACES = {
     "AskEntry.vue": {"entry.text"},
     "AnswerBox.vue": {"note"},
     "RunMeta.vue": {"record.description"},
+    "OperatorTasks.vue": {"task.description"},
 }
 
 #: Agent-written text that is deliberately shown as text, and why. Not a list of

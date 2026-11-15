@@ -16,7 +16,8 @@ from .transcripts import scrub_credentials
 logger = logging.getLogger(__name__)
 _LOCK = threading.RLock()
 _JOURNAL: comms.Journal | None = None
-DIGEST_KINDS = frozenset({"question", "live_question", "crashed", "complete"})
+DIGEST_KINDS = frozenset({"question", "live_question", "crashed", "complete",
+                          "operator_task_cleared", "operator_task_note"})
 
 
 def _journal() -> comms.Journal:

@@ -36,6 +36,7 @@ import ProjectSettings from './components/ProjectSettings.vue'
 import WorkRepoSchema from './components/WorkRepoSchema.vue'
 import ProjectSwitcher from './components/ProjectSwitcher.vue'
 import StaleDaemon from './components/StaleDaemon.vue'
+import TaskChip from './components/TaskChip.vue'
 import TimeIndicator from './components/TimeIndicator.vue'
 import TimeEntries from './components/TimeEntries.vue'
 import TimeTrackingBar from './components/TimeTrackingBar.vue'
@@ -232,6 +233,36 @@ const restoredProject = linkedProject ? '' : activeProject.value
 const unconfirmedProject = ref(restoredProject)
 const workspace = computed(() => projects.value.find(project => project.id === activeProject.value))
 const projectGroups = computed(() => projects.value.filter(project => !project.archived))
+
+// --- the operator task list -------------------------------------------------
+// The count rides on each project's assistant status, which the projects poll
+// already carries; the list itself is read by the chat pane that shows it.
+function taskCount(id) { return projects.value.find(project => project.id === id)?.assistant?.operator_tasks || 0 }
+// null, not 0: the daemon could not read that project's list.
+function tasksUnreadable(id) { return projects.value.find(project => project.id === id)?.assistant?.operator_tasks === null }
+const barTaskCount = computed(() => activeProject.value
+  ? taskCount(activeProject.value)
+  : projectGroups.value.reduce((total, project) => total + taskCount(project.id), 0))
+const barTasksUnreadable = computed(() => activeProject.value
+  ? tasksUnreadable(activeProject.value)
+  : projectGroups.value.some(project => tasksUnreadable(project.id)))
+const tasksExpandByProject = ref({})
+function openTasks() {
+  const target = activeProject.value
+    || projectGroups.value.find(project => taskCount(project.id) || tasksUnreadable(project.id))?.id
+  if (!target) return
+  tasksExpandByProject.value = { ...tasksExpandByProject.value, [target]: Date.now() }
+  openProjectChat(target)
+}
+// The task strip's header: the project's fleet in one line. Ratchet's own row is
+// left out; its asks are on the chat's bell.
+function sitrepFor(id) {
+  const rows = (state.value?.runs || []).filter(run => run.workspace_id === id && !run.orchestrator)
+  const live = rows.filter(run => run.live).length
+  const need = rows.filter(run => run.attention).length
+  const idle = rows.filter(run => !run.live && !run.attention && run.state !== 'complete').length
+  return `${live} live · ${need} need you · ${idle} idle`
+}
 const projectDialog = ref(false)
 const projectName = ref('')
 const projectError = ref(null)
@@ -1162,6 +1193,7 @@ onUnmounted(() => {
               </v-btn>
             </template>
           </v-tooltip>
+          <TaskChip v-if="!mobile" :count="barTaskCount" :unreadable="barTasksUnreadable" @open="openTasks" />
         </div>
         <div class="bar-actions">
           <TimeIndicator :status="timeStatus" :hint="timeHint" :open="timeBarShown" :editing="timeBarEditing"
@@ -1229,6 +1261,7 @@ onUnmounted(() => {
             <ProjectSwitcher v-bind="switcherProps" v-on="switcherEvents" />
           </div>
           <span v-if="fleetReason" class="ratchet-bar-label text-body-medium">{{ fleetReason }}</span>
+          <TaskChip :count="barTaskCount" :unreadable="barTasksUnreadable" @open="openTasks" />
         </div>
       </template>
     </v-app-bar>
@@ -1294,6 +1327,7 @@ onUnmounted(() => {
       <div v-for="project in openedChats" :key="project.id" v-show="project.id === chatProject" class="uber-pane-slot">
         <AssistantChat v-if="uberSeen" :workspace="project" :now="now"
           :mood="paneMood" :mood-reason="paneMoodReason"
+          :sitrep="sitrepFor(project.id)" :tasks-expand="tasksExpandByProject[project.id] || 0"
           @settings="openProjectSettings(project.id, $event)" @close="uberOpen = false"
           @questions="openAssistantQuestions"
           @replying="replyingByProject[project.id] = $event"
@@ -1718,17 +1752,20 @@ onUnmounted(() => {
   padding-inline: 4px 16px;
 }
 
+/* The switcher keeps its name, up to its cap, and Ratchet's status gives way: on
+   a phone this row is the only place outside the chat that says which project is
+   open. Its end margin holds the status and the chip at the row's end. */
 .bar-extension-switcher {
-  flex: 0 1 auto;
+  flex: none;
   min-width: 0;
   max-width: 55%;
+  margin-inline-end: auto;
 }
 
 .bar-extension .ratchet-bar-label {
   flex: 0 1 auto;
   min-width: 0;
   max-width: none;
-  margin-inline-start: auto;
 }
 
 /* The band. What the mode does, and all it does: hold the whole app in a strip in

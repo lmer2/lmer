@@ -1022,6 +1022,34 @@ reason is one line of at most 500 characters, and a reason holding a character
 that does not print (a control, a format character such as a bidi override, a
 lone surrogate) is refused, the same rule as a private send's purpose.
 
+### Ratchet's task list
+
+Ratchet files things that need you but block nothing as **tasks**. Examples: an MR that is reviewed, green and ready to merge, a re-test, a credential to add, a switch you own. Each project's Ratchet keeps its own list.
+
+**Where you see it:**
+- **App bar:** when something is waiting, a count sits beside Ratchet's badge. On a phone it sits in the bar's second row, at the end, beside Ratchet's status; there the status text gives way first, so the project's name stays readable. In the all-projects view it counts every project. Clicking it opens the chat with the list expanded, even if you collapsed it earlier.
+- **Chat pane:** the list is a strip at the top. Its header line is also a one-line state of the project: *2 for you · 2 live · 1 need you · 3 idle*. "Idle" counts runs that are not live, not waiting on you and not complete.
+- **Collapsing:** clicking the header collapses the strip to that one line. The browser remembers this per project.
+- **When nothing is waiting:** the strip and the count are gone.
+- **When the list cannot be read:** the count shows **!** and the strip says the list could not be loaded, with the reason. It never looks like an empty list.
+
+**Working through a task:**
+- The chevron opens a task's description and a note field.
+- **send** sends the note to Ratchet and keeps the task.
+- **done** clears the task, and whatever is in the note field goes with it.
+- A cleared task leaves an **undo** line for 8 seconds. After that the clear is sent, **undo** goes, and Ratchet receives it as an `operator_task_cleared` digest, which also shows in the chat history.
+- **done** means both "I did it" and "this no longer matters". Ratchet checks the effect, for example that the MR is merged, before acting on what the task unlocks.
+- If the digest cannot be stored, the clear fails and the task stays. If a clear is retried after Ratchet was already told, its digest says it may repeat the earlier one.
+- If you close the page inside those 8 seconds, nothing is sent and the task stays.
+
+**Limits:**
+- Ratchet can withdraw a task it filed (`lmer-ctl task done`) once it no longer applies.
+- Only a project's assistant credential can file, change or withdraw tasks, and only the operator can clear them or send notes. Connector credentials are refused.
+- A project holds at most 50 open tasks.
+- Tasks are never posted to Slack or Matrix.
+
+Routes: see [PROJECTS.md](PROJECTS.md#explicit-api-and-cli-destinations).
+
 ### Configuration
 
 | variable | default | what it sets |

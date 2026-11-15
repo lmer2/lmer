@@ -200,6 +200,11 @@ The existing forge `project` parameter continues to mean the repository path.
 | `POST /api/assistant/requests/{request_id}/reply` | Reply to that request's fixed source thread |
 | `POST /api/assistant/requests/{request_id}/release` | Operator-only `{reason}` releases a blocked request only when all effect outcomes are known |
 | `POST /api/assistant/requests/{request_id}/park` | Operator-only `{reason}` releases independent work without resolving or replaying an uncertain reply |
+| `GET /api/assistant/tasks` | The project's operator task list, merge-ready first (operator or that project's assistant) |
+| `POST /api/assistant/tasks` | Assistant-only: file a task `{title, description?, kind?, state?}` |
+| `PATCH`, `DELETE /api/assistant/tasks/{task_id}` | Assistant-only: update a task, or withdraw it with no digest |
+| `POST /api/assistant/tasks/{task_id}/clear` | Operator-only `{note?}` (at most 1800 characters): remove the task and spool `operator_task_cleared` to the assistant; a digest that cannot be stored answers 503 and leaves the task, and a retry after a failed delete marks its digest `repeat` |
+| `POST /api/assistant/tasks/{task_id}/note` | Operator-only `{note}` (at most 1800 characters): spool `operator_task_note` (503 if it cannot be stored); the task stays |
 
 Existing assistant lifecycle, history, instructions and pending routes use the
 binding. Administrative project/slot/capacity mutations require the operator.

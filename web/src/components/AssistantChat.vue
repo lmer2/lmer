@@ -24,6 +24,7 @@ import { ago } from '../format.js'
 import { readDraft, storeDraft } from '../projects.js'
 import { chatShowTranscript, refreshChatSettings } from '../operatorChat.js'
 import StatusStrip from './StatusStrip.vue'
+import OperatorTasks from './OperatorTasks.vue'
 import { assistantName, offReason } from '../ratchet.js'
 
 const props = defineProps({
@@ -31,6 +32,10 @@ const props = defineProps({
   now: { type: Number, default: () => Date.now() },
   mood: { type: String, default: 'loading' },
   moodReason: { type: String, default: '' },
+  // The one-line fleet state the task strip's header reads, from the parent's poll.
+  sitrep: { type: String, default: '' },
+  // Bumped by the bar's task chip to expand the strip.
+  tasksExpand: { type: Number, default: 0 },
 })
 
 // `settings` carries the section to open: 'orders' for the standing-orders button.
@@ -48,6 +53,7 @@ const stopping = ref(false)
 const confirmingRestart = ref(false)
 const confirmingStop = ref(false)
 const chat = ref(null)
+const pollTick = ref(0)
 
 let timer = null
 let disposed = false
@@ -101,6 +107,7 @@ async function load() {
     if (stale(mine)) return
     status.value = reply
     problem.value = null
+    pollTick.value += 1
   } catch (exc) {
     if (stale(mine)) return
     problem.value = exc.message
@@ -282,6 +289,9 @@ onBeforeUnmount(() => {
     </v-dialog>
 
     <div class="uber-body pa-3">
+      <OperatorTasks :workspace-id="workspace.id" :count="status?.operator_tasks || 0"
+        :unreadable="status?.operator_tasks === null" :tick="pollTick"
+        :sitrep="sitrep" :expand="tasksExpand" :now="now" />
       <!-- A block between the alerts and the flex body: v-alert is `flex: 1 1`, so as
            a flex item it took an equal share of the pane's height with the chat. -->
       <div class="uber-notices">

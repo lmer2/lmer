@@ -76,6 +76,10 @@ The assistant's own state::
     handoff get                     GET  /api/assistant/handoff
     handoff set TEXT                POST /api/assistant/handoff
     pending take                    POST /api/assistant/pending
+    task list                       GET  /api/assistant/tasks
+    task add TITLE                  POST /api/assistant/tasks
+    task update ID                  PATCH /api/assistant/tasks/{id}
+    task done ID                    DELETE /api/assistant/tasks/{id}
     rotate                          POST /api/assistant/handoff, then
                                     POST /api/assistant/rotate
 
@@ -206,6 +210,9 @@ SPAWN_MIN_PAUSE_SECONDS = 1.0
 #: The ``detail.code`` of the only 503 ``spawn`` resends, spelled here for the
 #: same reason and pinned against :data:`lmer_platform.api.THREAD_CHECK_RATE_LIMITED`.
 THREAD_CHECK_RATE_LIMITED = "thread_check_rate_limited"
+#: The kinds ``task add|update --kind`` accepts, spelled here for the same
+#: reason and pinned against :data:`lmer_platform.operator_tasks.KINDS`.
+TASK_KINDS = ("merge", "retest", "credential", "switch", "decision", "other")
 
 #: Every failure this CLI reports, whether the daemon refused the request or was
 #: never reached. Argparse's own usage errors still exit 2, as they do everywhere.
@@ -784,6 +791,31 @@ def _call_handoff_set(args) -> Call:
 
 def _call_pending_take(args) -> Call:
     return Call("POST", "/api/assistant/pending", body={})
+
+
+def _task_fields(args) -> dict:
+    body = _given(args, ("kind", "state"))
+    if args.description_file is not None:
+        try:
+            body["description"] = Path(args.description_file).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise CtlError(f"cannot read the description ({exc})")
+    elif args.description is not None:
+        body["description"] = _text(args.description)
+    return body
+
+
+def _call_task(args) -> Call:
+    if args.task_action == "add":
+        return Call("POST", "/api/assistant/tasks", body={"title": args.title, **_task_fields(args)})
+    if args.task_action == "update":
+        body = _task_fields(args)
+        if args.title is not None:
+            body["title"] = args.title
+        return Call("PATCH", f"/api/assistant/tasks/{quote(args.id, safe='')}", body=body)
+    if args.task_action == "done":
+        return Call("DELETE", f"/api/assistant/tasks/{quote(args.id, safe='')}")
+    return Call("GET", "/api/assistant/tasks")
 
 
 def _field_values(pairs: Optional[Sequence[str]]) -> Optional[dict]:
@@ -1465,6 +1497,34 @@ def create_parser() -> argparse.ArgumentParser:
         ),
     )
     take.set_defaults(call=_call_pending_take)
+
+    task = sub.add_parser(
+        "task",
+        help=(
+            "The operator task list: things the operator needs to do that block "
+            "nothing (/api/assistant/tasks). Clearing one tells you via a digest."
+        ),
+    )
+    task_verbs = task.add_subparsers(dest="task_action", metavar="SUBCOMMAND")
+    task_list = task_verbs.add_parser("list", help="The open tasks, merge-ready first (GET /api/assistant/tasks).")
+    task_list.set_defaults(call=_call_task)
+    task_add = task_verbs.add_parser("add", help="File a task (POST /api/assistant/tasks).")
+    task_add.add_argument("title", help="One line, at most 120 characters.")
+    task_update = task_verbs.add_parser("update", help="Change a task (PATCH /api/assistant/tasks/{id}).")
+    task_update.add_argument("id", help="Task id from task list (t-…).")
+    task_update.add_argument("--title", help="A new title.")
+    for verb in (task_add, task_update):
+        verb.add_argument("--kind", choices=TASK_KINDS)
+        verb.add_argument("--state", help="One line of current status, e.g. 'reviewed · green · no threads open'.")
+        source = verb.add_mutually_exclusive_group()
+        source.add_argument("--description", help="Markdown body; '-' reads stdin.")
+        source.add_argument("--description-file", help="Read the markdown body from this file.")
+        verb.set_defaults(call=_call_task)
+    task_done = task_verbs.add_parser(
+        "done", help="Withdraw a task you filed once it no longer applies (DELETE /api/assistant/tasks/{id}).",
+    )
+    task_done.add_argument("id", help="Task id from task list (t-…).")
+    task_done.set_defaults(call=_call_task)
 
     # The only verb carrying a `description` as well as a `help`: argparse shows
     # `help` in the parent's listing and `description` in `rotate --help`, and the
