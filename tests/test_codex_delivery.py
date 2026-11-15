@@ -1,6 +1,8 @@
 """Structured Codex delivery preserves text and never retries an ambiguous send."""
+import copy
 import functools
 import json
+import math
 from pathlib import Path
 import re
 import threading
@@ -9,13 +11,17 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from lmer_cli import codex_delivery, comms, supervisor
+from lmer_cli import codex_delivery, comms, harness_activity, supervisor
 from tests.conftest import strip_lmer_env
 
 
 @pytest.fixture
 def adapter(tmp_path, monkeypatch):
     strip_lmer_env(monkeypatch)
+    return make_adapter(tmp_path)
+
+
+def make_adapter(tmp_path):
     instance = codex_delivery.CodexDelivery(['codex'], notify=Mock())
     instance.directory = tmp_path
     instance.outbox = tmp_path / 'delivery.json'
@@ -1059,3 +1065,307 @@ def test_an_idle_thread_escalates_even_while_paging_fails(adapter, monkeypatch):
     clock[0] += codex_delivery.CONFIRM_DEADLINE
     delivery.refresh()
     delivery.escalate.assert_called_once()
+
+
+def test_activity_observation_is_none_before_the_thread_is_read(adapter):
+    delivery, _ = adapter
+    assert delivery.activity_observation() is None
+
+
+def test_activity_observation_keeps_since_until_the_status_changes(adapter, monkeypatch):
+    delivery, thread = adapter
+    clock = [100.0]
+    monkeypatch.setattr(codex_delivery.time, 'monotonic', lambda: clock[0])
+    thread['status'] = {'type': 'active', 'activeFlags': []}
+    delivery.refresh()
+    first = delivery.activity_observation()
+    assert first == {'type': 'active', 'flags': (), 'observed': 100.0, 'since': 100.0, 'failed': None,
+                     'seen': (('active', (), 100.0),)}
+    clock[0] += codex_delivery.RUNTIME_INTERVAL
+    delivery.refresh()
+    assert delivery.activity_observation()['since'] == 100.0
+    assert delivery.activity_observation()['observed'] == clock[0]
+    clock[0] += codex_delivery.RUNTIME_INTERVAL
+    thread['status'] = {'type': 'active', 'activeFlags': ['waitingOnApproval']}
+    delivery.refresh()
+    waiting = delivery.activity_observation()
+    assert waiting['flags'] == ('waitingOnApproval',) and waiting['since'] == clock[0]
+    clock[0] += codex_delivery.RUNTIME_INTERVAL
+    thread['status'] = {'type': 'idle'}
+    delivery.refresh()
+    assert delivery.activity_observation()['type'] == 'idle'
+    assert delivery.activity_observation()['since'] == clock[0]
+    # When each status was last seen, newest first.
+    assert delivery.activity_observation()['seen'] == (
+        ('idle', (), 115.0), ('active', ('waitingOnApproval',), 110.0), ('active', (), 105.0))
+
+
+def test_the_seen_history_keeps_the_last_distinct_statuses(adapter, monkeypatch):
+    delivery, thread = adapter
+    clock = [100.0]
+    monkeypatch.setattr(codex_delivery.time, 'monotonic', lambda: clock[0])
+    kinds = [f'kind-{n}' for n in range(codex_delivery.SEEN_STATUSES + 2)]
+    for kind in [*kinds, kinds[-1], kinds[3]]:
+        thread['status'] = {'type': kind}
+        delivery.refresh()
+        clock[0] += codex_delivery.RUNTIME_INTERVAL
+    seen = delivery.activity_observation()['seen']
+    assert len(seen) == codex_delivery.SEEN_STATUSES
+    assert [entry[0] for entry in seen[:2]] == [kinds[3], kinds[-1]]
+    assert seen[1][2] == 100.0 + (len(kinds)) * codex_delivery.RUNTIME_INTERVAL
+
+
+def test_a_status_is_dated_from_when_its_read_was_sent(adapter, monkeypatch):
+    """The app-server answered some time after the request: the thread was so no later than the send."""
+    delivery, thread = adapter
+    clock = [100.0]
+    monkeypatch.setattr(codex_delivery.time, 'monotonic', lambda: clock[0])
+    thread['status'] = {'type': 'active', 'activeFlags': []}
+    answer = delivery._request.side_effect
+
+    def slow(method, params):
+        reply = answer(method, params)
+        clock[0] += 4.0
+        return reply
+
+    delivery._request.side_effect = slow
+    delivery.refresh()
+    observed = delivery.activity_observation()
+    # thread/loaded/list took 4 s, then thread/read was sent at 104 and answered at 108.
+    assert (observed['observed'], observed['since']) == (104.0, 104.0)
+
+
+def test_activity_observation_records_a_failed_read_without_dropping_the_last_status(adapter, monkeypatch):
+    delivery, thread = adapter
+    clock = [100.0]
+    monkeypatch.setattr(codex_delivery.time, 'monotonic', lambda: clock[0])
+    thread['status'] = {'type': 'active', 'activeFlags': []}
+    delivery.refresh()
+    clock[0] += codex_delivery.RUNTIME_INTERVAL
+    delivery._connect.side_effect = OSError('backend unreachable')
+    delivery.refresh()
+    observed = delivery.activity_observation()
+    assert observed['type'] == 'active' and observed['observed'] == 100.0
+    assert observed['failed'] == clock[0]
+    delivery._connect.side_effect = None
+    clock[0] += codex_delivery.RUNTIME_INTERVAL
+    delivery.refresh()
+    recovered = delivery.activity_observation()
+    assert recovered['failed'] is None
+    # Within the freshness window the last status stood throughout: same period.
+    assert recovered['since'] == 100.0
+
+
+@pytest.mark.parametrize('gap,new_period', [
+    (codex_delivery.STATUS_FRESH_SECONDS, False),
+    (codex_delivery.STATUS_FRESH_SECONDS + 0.1, True),
+])
+def test_an_outage_past_the_freshness_window_starts_a_new_period(adapter, monkeypatch, gap, new_period):
+    """Past the window the status was unseen long enough to have changed and changed back."""
+    delivery, thread = adapter
+    clock = [100.0]
+    monkeypatch.setattr(codex_delivery.time, 'monotonic', lambda: clock[0])
+    thread['status'] = {'type': 'active', 'activeFlags': []}
+    delivery.refresh()
+    delivery._connect.side_effect = OSError('backend unreachable')
+    clock[0] += codex_delivery.RUNTIME_INTERVAL
+    delivery.refresh()
+    delivery._connect.side_effect = None
+    clock[0] = 100.0 + gap
+    delivery._next_runtime_read = 0.0
+    delivery.refresh()
+    recovered = delivery.activity_observation()
+    assert recovered['observed'] == clock[0] and recovered['failed'] is None
+    assert recovered['since'] == (clock[0] if new_period else 100.0)
+
+
+def test_repeated_failures_keep_the_first_failure_and_the_last_success(adapter, monkeypatch):
+    delivery, thread = adapter
+    clock = [100.0]
+    monkeypatch.setattr(codex_delivery.time, 'monotonic', lambda: clock[0])
+    thread['status'] = {'type': 'active', 'activeFlags': []}
+    delivery.refresh()
+    delivery._connect.side_effect = OSError('backend unreachable')
+    for _ in range(3):
+        clock[0] += codex_delivery.RUNTIME_INTERVAL
+        delivery.refresh()
+    observed = delivery.activity_observation()
+    assert observed['observed'] == 100.0
+    assert observed['failed'] == 100.0 + codex_delivery.RUNTIME_INTERVAL
+
+
+@pytest.mark.parametrize('pending', [False, True], ids=['idle-cadence', 'pending-input-cadence'])
+def test_working_clears_within_the_bound_while_the_adapter_keeps_failing(adapter, monkeypatch, pending):
+    """The app-server stops answering mid-turn; retries must not keep "Working" alive."""
+    delivery, thread = adapter
+    clock = [1000.0]
+    monkeypatch.setattr(codex_delivery.time, 'monotonic', lambda: clock[0])
+    thread['status'] = {'type': 'active', 'activeFlags': []}
+    if pending:
+        # A receipt awaiting confirmation makes refresh() observe on every PENDING_INTERVAL.
+        delivery.deliver('steer', client_id='s-1/000001', adapter_converges=True)
+    delivery.refresh()
+    last_success = clock[0]
+    reporter = harness_activity.ActivityReporter(codex=delivery, debounce=5, clock=lambda: clock[0])
+    assert reporter.report(None)['state'] == 'working'
+    delivery._connect.side_effect = OSError('connection refused')
+    bound = harness_activity.CODEX_STALE_SECONDS + 5
+    served = []
+    step = codex_delivery.PENDING_INTERVAL
+    for tick in range(1, int(120 / step)):
+        clock[0] = last_success + tick * step
+        delivery.refresh()
+        if tick % 7 == 0:  # polls at an offset to the retry cadence
+            served.append((clock[0] - last_success, reporter.report(None)['state']))
+    assert all(state == 'working' for age, state in served if age <= harness_activity.CODEX_STALE_SECONDS)
+    assert all(state == 'unknown' for age, state in served if age > bound), served
+
+
+def test_activity_observation_tolerates_a_malformed_status(adapter):
+    delivery, thread = adapter
+    thread['status'] = {'type': 7, 'activeFlags': 'waitingOnApproval'}
+    delivery.refresh()
+    observed = delivery.activity_observation()
+    assert observed['type'] is None and observed['flags'] == ()
+
+
+def codex_run(tmp_path, monkeypatch, *, phase, stop_at, outage=None, unpolled=None, delays=None, until=1200.0):
+    """The real adapter and reporter, polled every 10 s from *phase*; the thread stops at *stop_at*.
+
+    *delays* maps an RPC method to how long the app-server takes to answer it. The
+    answer is the thread as it was when the request was sent, and the polls that
+    fall due meanwhile are served, as /healthz is while the adapter waits. In the
+    *outage* window ``(start, end)`` every connection fails; in the *unpolled*
+    window nobody reads. Returns the served readings and every
+    ``(observed, type)`` the adapter recorded.
+    """
+    from tests.test_harness_activity import POLL_SECONDS
+
+    delivery, thread = make_adapter(tmp_path)
+    clock = [1000.0]
+    monkeypatch.setattr(codex_delivery.time, 'monotonic', lambda: clock[0])
+    thread['status'] = {'type': 'active', 'activeFlags': []}
+    reporter = harness_activity.ActivityReporter(codex=delivery, debounce=5, clock=lambda: clock[0])
+    served, next_read, observed = [], [1000.0 + phase], set()
+
+    def inside(window):
+        return window is not None and window[0] <= clock[0] < window[1]
+
+    def advance(to):
+        while clock[0] < to:
+            clock[0] = round(clock[0] + 0.1, 1)
+            if clock[0] >= stop_at:
+                thread['status'] = {'type': 'idle'}
+            if clock[0] >= next_read[0]:
+                if not inside(unpolled):
+                    served.append((clock[0], reporter.report(None)))
+                next_read[0] += POLL_SECONDS
+
+    answer = delivery._request.side_effect
+
+    def slow(method, params):
+        reply = copy.deepcopy(answer(method, params))
+        advance(round(clock[0] + (delays or {}).get(method, 0.0), 1))
+        return reply
+
+    delivery._request.side_effect = slow
+    while clock[0] <= until:
+        delivery._connect.side_effect = OSError('backend unreachable') if inside(outage) else None
+        delivery.refresh()
+        status = delivery.activity_observation()
+        observed.add((status['observed'], status['type']))
+        advance(round(clock[0] + 0.1, 1))
+    return served, observed
+
+
+def codex_worst(tmp_path, monkeypatch, stopped, **run):
+    """worst_on_screen over every poll phase of codex_run; each run's observations are checked by *check*."""
+    from tests.test_harness_activity import worst_on_screen
+
+    check = run.pop('check')
+
+    def one(phase):
+        served, observed = codex_run(tmp_path / f'p{phase}', monkeypatch, phase=phase, **run)
+        check(observed)
+        return served
+
+    return worst_on_screen(one, stopped=stopped)
+
+
+def last_active_before(observed, moment):
+    return max(at for at, kind in observed if kind == 'active' and at <= moment)
+
+
+def test_worst_case_codex_after_the_thread_goes_idle(tmp_path, monkeypatch):
+    """Idle is seen at the next 5 s observation and held D, but the held "Working" is aged
+    from the last observation that saw it, 15 s + D past the stop at most."""
+    def check(observed):
+        assert (1100.0, 'active') in observed and (1105.0, 'idle') in observed
+
+    worst = codex_worst(tmp_path, monkeypatch, 1100.1, stop_at=1100.1, check=check)
+    assert 19.0 < worst <= harness_activity.CODEX_STALE_SECONDS + 5 == 20.0
+
+
+def test_worst_case_codex_when_the_adapter_loses_the_thread(tmp_path, monkeypatch):
+    """No observation after the last success: "Working" ends 15 s + D after it, on every surface."""
+    def check(observed):
+        assert max(at for at, _ in observed) == 1100.0
+
+    worst = codex_worst(tmp_path, monkeypatch, 1100.0, stop_at=1100.1, outage=(1100.1, math.inf), check=check)
+    assert 19.0 < worst <= harness_activity.CODEX_STALE_SECONDS + 5 == 20.0
+
+
+@pytest.mark.parametrize('delays', [
+    {'thread/loaded/list': 9.9, 'thread/read': 9.9},
+    {'thread/read': 9.9},
+], ids=['list-and-read', 'read-only'])
+def test_worst_case_codex_with_slow_rpcs_is_still_the_bound_past_the_stop(tmp_path, monkeypatch, delays):
+    """Each answer takes 9.9 s, inside the RPC timeout, and the next observation waits 5 s
+    after it. The thread stops just after a read was sent: that read saw it active and
+    the idle is seen a whole slow cycle later, yet "Working" ends 15 s + D past the stop."""
+    _, sends = codex_run(tmp_path / 'probe', monkeypatch, phase=0.0, stop_at=math.inf, delays=delays)
+    sent = max(at for at, _ in sends if at < 1100.0)
+    stop = round(sent + 0.1, 1)
+
+    def check(observed):
+        assert last_active_before(observed, stop) == sent
+        # The idle is seen a slow cycle after the stop, not at the next 5 s tick.
+        assert min(at for at, kind in observed if kind == 'idle') > stop + codex_delivery.RUNTIME_INTERVAL
+
+    worst = codex_worst(tmp_path, monkeypatch, stop, stop_at=stop, delays=delays, check=check)
+    assert 19.0 < worst <= harness_activity.CODEX_STALE_SECONDS + 5 == 20.0
+
+
+def test_worst_case_codex_after_an_unpolled_outage_that_ends_in_idle(tmp_path, monkeypatch):
+    """Working shown, the thread goes idle unseen, the adapter fails for two minutes with
+    nobody polling, and recovers to find idle: the held "Working" is not served again."""
+    def check(observed):
+        assert last_active_before(observed, 1030.1) == 1030.0
+        assert (1150.0, 'idle') in observed
+        assert not any(1030.0 < at < 1150.0 for at, _ in observed)
+
+    worst = codex_worst(tmp_path, monkeypatch, 1030.1, stop_at=1030.1, outage=(1031.0, 1150.0),
+                        unpolled=(1031.0, 1150.0), check=check)
+    assert 19.0 < worst <= harness_activity.CODEX_STALE_SECONDS + 5 == 20.0
+
+
+def test_an_unpolled_outage_then_recovery_starts_a_fresh_timer(adapter, monkeypatch):
+    """Shown working, the adapter loses the thread for minutes with nobody polling, then sees it again."""
+    delivery, thread = adapter
+    clock = [1000.0]
+    monkeypatch.setattr(codex_delivery.time, 'monotonic', lambda: clock[0])
+    thread['status'] = {'type': 'active', 'activeFlags': []}
+    delivery.refresh()
+    reporter = harness_activity.ActivityReporter(codex=delivery, debounce=5, clock=lambda: clock[0])
+    assert reporter.report(None)['state'] == 'working'
+    delivery._connect.side_effect = OSError('backend unreachable')
+    for at in range(1005, 1300, 5):
+        clock[0] = float(at)
+        delivery.refresh()
+    delivery._connect.side_effect = None
+    clock[0] = 1300.0
+    delivery.refresh()
+    assert delivery.activity_observation()['since'] == 1300.0
+    clock[0] = 1301.0
+    work = reporter.report(None)
+    assert (work['state'], work['seconds']) == ('working', 1.0)

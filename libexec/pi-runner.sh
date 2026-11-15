@@ -57,6 +57,12 @@ harness_restore_memory
 
 EXTRA_ARGS=""
 
+# ── Activity ──
+# Always loaded: the supervisor that names the activity file starts after this
+# script (harness_exec), and the extension does nothing when it names none
+# (docs/SESSION-ACTIVITY.md).
+EXTRA_ARGS="$EXTRA_ARGS -e $(dirname "$0")/pi-activity.js"
+
 # LMER_LLM_NAME → pi --model (accepts a pattern, an id, or provider/id, with
 # an optional :thinking suffix; passed verbatim, pi validates)
 if [ -n "$LMER_LLM_NAME" ]; then

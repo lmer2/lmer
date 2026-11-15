@@ -3933,6 +3933,10 @@ def main(argv: list[str] | None = None) -> int:
         # Container-side path of this session's status document (issue #248),
         # forwarded for the same reasons as the two above. No flag either.
         "LMER_STATUS_DIR": os.environ.get("LMER_STATUS_DIR"),
+        # Harness-activity bounds, read by the in-container
+        # supervisor; a host-side value alone would change nothing.
+        "LMER_ACTIVITY_STALE_SECONDS": os.environ.get("LMER_ACTIVITY_STALE_SECONDS"),
+        "LMER_ACTIVITY_DEBOUNCE_SECONDS": os.environ.get("LMER_ACTIVITY_DEBOUNCE_SECONDS"),
         # Env contributed by special target types (Slack tokens + parsed
         # thread context today). Keys of types with no matching target are
         # seeded with None so the .env merge below cannot forward them.

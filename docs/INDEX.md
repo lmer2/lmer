@@ -238,6 +238,19 @@ any change to lmer itself.
 
 ---
 
+### [SESSION-ACTIVITY.md](./SESSION-ACTIVITY.md)
+**Harness activity (schema 1)**
+
+What a live session's harness is doing: working, waiting, idle or unknown:
+- How each harness integration reports it, and how the supervisor normalises it
+- The stale bound and the debounce that keep the indicator honest
+- The activity file a drop-in harness writes, and how the UI renders the value
+
+**Best for**: Adding activity reporting to a harness, or knowing what the chip
+above the assistant's input means.
+
+---
+
 ### [SESSION-STATUS.md](./SESSION-STATUS.md)
 **The session status document (schema 1)**
 

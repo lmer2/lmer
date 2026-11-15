@@ -3335,6 +3335,30 @@ class TestFastApiApp:
             f"last_output_at is {body['last_output_at']}, which is not 1320s ago"
         )
 
+    def test_healthz_reports_work_from_the_same_idle_reading(self):
+        clock = _FakeClock()
+        buf = supervisor.OutputBuffer(limit=1024, clock=clock)
+        seen = []
+
+        def report(idle):
+            seen.append(idle)
+            return {"state": "working", "waiting_on": None, "seconds": 3.0,
+                    "source": "claude-hooks", "reason": None}
+
+        app = supervisor._build_fastapi_app(buf, lambda data: len(data), "test-token", activity=report)
+        buf.append(b"drawn")
+        clock.advance(42)
+        body = self._client(app).get("/healthz", headers={"Authorization": "Bearer test-token"}).json()
+        assert seen == [42.0]
+        assert body["idle_seconds"] == 42.0
+        assert body["work"]["state"] == "working"
+
+    def test_healthz_without_a_reporter_says_work_is_not_reported(self):
+        app, _buf, _sink = self._build()
+        body = self._client(app).get("/healthz", headers={"Authorization": "Bearer test-token"}).json()
+        assert body["work"] == {"state": "unknown", "waiting_on": None, "seconds": None,
+                                "source": None, "reason": "not-reported", "valid_for": None}
+
     def test_healthz_says_nothing_about_idleness_before_the_first_byte(self):
         """Nulls, not omitted keys and not zero — the geometry's own rule.
 
@@ -3411,6 +3435,8 @@ class TestFastApiApp:
             # polling, not about how this app was built (issue #414).
             "threads": {"servicer": False, "in_flight": 0, "seq": 0},
             "last_output_at": None, "idle_seconds": None,
+            "work": {"state": "unknown", "waiting_on": None, "seconds": None,
+                     "source": None, "reason": "not-reported", "valid_for": None},
         }
 
     # ``POST /resize``: the no-host-TTY path for browser-rendered TUIs.
@@ -3749,6 +3775,27 @@ class TestSupervisorIntegration:
         os.close(stdout_r)
         os.close(stdin_r)
         return rc, b"".join(chunks)
+
+    def test_no_activity_file_without_a_control_plane(self, monkeypatch):
+        monkeypatch.setenv("LMER_ACTIVITY_FILE", "/inherited/should-not-survive")
+        rc, output = self._run(["sh", "-c", 'echo "file=${LMER_ACTIVITY_FILE:-none}"'], b"")
+        assert rc == 0
+        assert b"file=none" in output
+
+    def test_control_plane_gives_the_child_a_fresh_activity_file(self, monkeypatch):
+        monkeypatch.delenv("LMER_ACTIVITY_FILE", raising=False)
+        rc, output = self._run(
+            ["sh", "-c", 'echo "file=$LMER_ACTIVITY_FILE"; test -d "$(dirname "$LMER_ACTIVITY_FILE")" && echo dir-ok'],
+            b"", options={"fastapi": True},
+        )
+        assert rc == 0
+        line = next(l for l in output.decode().splitlines() if l.startswith("file="))
+        path = line.split("=", 1)[1].strip()
+        assert path.endswith("/activity.json") and "lmer-activity-" in path
+        assert b"dir-ok" in output
+        # Removed with the session, and not left behind for the next one in this process.
+        assert not os.path.exists(os.path.dirname(path))
+        assert "LMER_ACTIVITY_FILE" not in os.environ
 
     def test_cat_forwards_stdin_to_stdout(self):
         rc, output = self._run(["cat"], b"hello supervisor\n")

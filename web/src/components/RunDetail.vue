@@ -17,6 +17,7 @@ import RelatedRuns from './RelatedRuns.vue'
 import RunMeta from './RunMeta.vue'
 import SessionsPerTarget from './SessionsPerTarget.vue'
 import ThreadLinks from './ThreadLinks.vue'
+import ActivityChip from './ActivityChip.vue'
 import StatusStrip from './StatusStrip.vue'
 import UsageTab from './UsageTab.vue'
 import { forgetRun, muteRun, resumeRun, moveRun } from '../api.js'
@@ -1027,6 +1028,10 @@ async function forget() {
                    is working, and this is the line that tells them apart. The tooltip is the moment the container
                    dated the output to, because a rendered age would depend on
                    this device's clock. Nothing at all when there is no reading. -->
+              <!-- The harness's own activity; the line below is output. -->
+              <div v-if="run.live" class="mt-3">
+                <ActivityChip :activity="run.session?.activity" :session-id="run.session?.id" />
+              </div>
               <div
                 v-if="idle"
                 class="text-body-small text-medium-emphasis mt-2"

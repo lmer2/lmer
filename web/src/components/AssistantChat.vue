@@ -12,6 +12,7 @@ import {
   mdiUnfoldMoreHorizontal,
 } from '@mdi/js'
 import ThreadLinks from './ThreadLinks.vue'
+import ActivityChip from './ActivityChip.vue'
 import Chat from './Chat.vue'
 import RatchetFace from './RatchetFace.vue'
 import {
@@ -346,6 +347,9 @@ onBeforeUnmount(() => {
           :agent-label="assistantName"
           @replying="emit('replying', $event)"
         >
+          <template v-if="running" #composer-above>
+            <ActivityChip :activity="status?.activity" :session-id="status?.session_id" />
+          </template>
           <!-- The slot keeps its width without the bell, so the text never reflows.
                `.stop`: a click in the field focuses it and raises a phone keyboard. -->
           <template #composer-inner>
