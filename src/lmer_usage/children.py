@@ -11,7 +11,9 @@ claude and pi children are counted from their transcripts (claude's is named by
 :func:`transcript_id` and moved in by :func:`move_transcript`), codex children
 from their JSON output (:class:`CodexStream`), and any other harness is
 ``not_collected`` (:func:`unsupported_reason`). Per harness, and why:
-docs/USAGE-TRACKING.md, "Fan-out children".
+docs/USAGE-TRACKING.md, "Fan-out children". A claude or pi child's kept
+transcript is also what :func:`messages` reads its own words from, for
+``spawn-harness --read``.
 
 Neutral: imports nothing from ``lmer_platform``, ``work_repo`` or ``lmer_cli``.
 """
@@ -45,6 +47,9 @@ _CHILD_ID = re.compile(r"^[0-9a-f]{32}$")
 
 #: Harnesses whose JSON output this module can turn back into text exactly.
 SUPPORTED = ("codex",)
+
+#: Harnesses whose kept transcript :func:`messages` can read.
+READABLE = ("claude", "pi")
 
 
 class Extraction:
@@ -448,6 +453,128 @@ def _transcript_rows(directory: Path, data: Mapping, days: Optional[dict] = None
     reason = "no usage in child transcript" if files else "no child transcript"
     return [not_collected_row(harness=data.get("harness") or "unknown", model=data.get("model"),
                               agent=agent, child_session=child_session, reason=reason)]
+
+
+def _text_blocks(content) -> str:
+    """The ``text`` blocks of a message's content, and nothing else: tool
+    calls, tool results and thinking are other block types."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(block["text"] for block in content if isinstance(block, dict)
+                     and block.get("type") == "text" and isinstance(block.get("text"), str))
+
+
+def _claude_text(record: dict):
+    """``(message id, text)`` of a claude assistant record, else ``None``.
+    A sidechain record is a subagent's, not the child's own."""
+    if record.get("type") != "assistant" or record.get("isSidechain"):
+        return None
+    message = record.get("message")
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return None
+    return message.get("id") or record.get("uuid"), _text_blocks(message.get("content"))
+
+
+def _pi_text(record: dict):
+    if record.get("type") != "message":
+        return None
+    message = record.get("message")
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return None
+    return message.get("responseId") or record.get("id"), _text_blocks(message.get("content"))
+
+
+def transcript_files(harness: str, directory: Path) -> list:
+    """The child's own transcript files: in its directory, and for a claude
+    child that is still running (or whose parent was killed before moving it)
+    at its original place beside the directory's root. A claude subagent's
+    files (``<id>/subagents/``) are not the child's own."""
+    if harness == "claude":
+        directory = Path(directory)
+        wanted = f"{transcript_id(directory.name)}.jsonl"
+        files = [path for path in _jsonl_in(directory) if path.name == wanted]
+        session_dir = directory.parent.parent
+        try:
+            projects = sorted(session_dir.iterdir())
+        except OSError:
+            projects = []
+        for project in projects:
+            path = project / wanted
+            if project.name != CHILDREN_DIRNAME and not project.is_symlink() \
+                    and not path.is_symlink() and path.is_file():
+                files.append(path)
+        return files
+    return _jsonl_in(directory)
+
+
+def messages(harness: str, directory: Path, *, limit: Optional[int]) -> tuple:
+    """``(texts, total)``: the text of the last *limit* assistant messages the
+    child wrote (all of them when *limit* is ``None``), oldest first, and how
+    many it wrote. Only text blocks: never a tool call, a tool result, a file's
+    contents or thinking. Records of one message share its id and are joined;
+    a message with no text is not counted."""
+    parse = _claude_text if harness == "claude" else _pi_text
+    found: list = []
+    for path in transcript_files(harness, directory):
+        try:
+            with open(path, "rb") as handle:
+                for raw in handle:
+                    record = _json_or_none(raw)
+                    if not isinstance(record, dict):
+                        continue  # a line cut off by a killed child, or noise
+                    parsed = parse(record)
+                    if parsed is None or not parsed[1].strip():
+                        continue
+                    key, text = parsed
+                    if found and key is not None and found[-1][0] == key:
+                        found[-1] = (key, found[-1][1] + "\n" + text)
+                    else:
+                        found.append((key, text))
+        except OSError:
+            continue
+    texts = [text for _key, text in found]
+    return (texts if limit is None else texts[-limit:] if limit > 0 else []), len(texts)
+
+
+def find_child(roots: Iterable[Path], target: str, *, parent_session: Optional[str]):
+    """``(directory, manifest)`` of the child *target* names: its id (with or
+    without dashes), from any session, or an agent name, meaning that agent's
+    most recent child spawned by *parent_session* (any session's when it is
+    ``None``). An unreadable root is skipped."""
+    wanted = _as_child_id(target)
+    best = None
+    for root in roots:
+        root = Path(root)
+        if root.is_symlink() or not root.is_dir():
+            continue
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for directory in entries:
+            if directory.is_symlink() or not directory.is_dir() \
+                    or not valid_child_session(directory.name):
+                continue
+            if wanted is not None and directory.name != wanted:
+                continue
+            data = _read_small_json(directory / MANIFEST_NAME)
+            if not data or data.get("version") != MANIFEST_VERSION \
+                    or data.get("child_session") != directory.name:
+                continue
+            if wanted is not None:
+                return directory, data
+            if data.get("agent") != target or (
+                    parent_session is not None and data.get("parent_session") != parent_session):
+                continue
+            try:
+                stamp = (directory / MANIFEST_NAME).stat().st_mtime
+            except OSError:
+                continue
+            if best is None or stamp > best[0]:
+                best = (stamp, directory, data)
+    return (best[1], best[2]) if best else (None, None)
 
 
 def _manifest_day(path: Path) -> Optional[str]:

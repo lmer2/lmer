@@ -1,15 +1,19 @@
 """Real connector children, real supervisor sockets, and joined ownership lifetimes."""
 import json
+import os
 import time
 
 import pytest
 
 from lmer_cli import comms
 from lmer_cli.connector_delivery import RecoveryRequired, checkpoint_path, marker_path
-from lmer_cli.connector_ownership import Lease, OwnershipBusy, read_json
+from lmer_cli.connector_ownership import (
+    DEFAULT_HANDOFF_SECONDS, HANDOFF_SECONDS_ENV, LEASE_FD_ENV, READY_FD_ENV, Lease, OwnershipBusy,
+    OwnershipError, handoff_seconds, read_json,
+)
 from tests.connector_fakes import ChildHarness, isolated_connectors, live_supervisor
 from tests.timing_budgets import (
-    CHILD_DRAIN_EXPIRED, DRAIN_DEADLINE, PROBE, PROBE_KILL, REAP, SHUTDOWN, STOP,
+    CHILD_DRAIN_EXPIRED, DRAIN_DEADLINE, PROBE, PROBE_KILL, REAP, SETTLE, SHUTDOWN, STOP,
     XDIST_GROUP, child_evidence, outlast, wait_for,
 )
 
@@ -470,3 +474,56 @@ def test_a_direct_connector_never_inherits_a_platform_session_id(monkeypatch):
     monkeypatch.setattr(owner, "_session", lambda: "sess-1")
     owner._spawn()
     assert captured["env"]["LMER_CHAT_PLATFORM_SESSION"] == ""
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (None, DEFAULT_HANDOFF_SECONDS), ("45", 45.0), ("0.5", 0.5), ("", DEFAULT_HANDOFF_SECONDS),
+    ("ten", DEFAULT_HANDOFF_SECONDS), ("0", DEFAULT_HANDOFF_SECONDS), ("-3", DEFAULT_HANDOFF_SECONDS),
+    ("nan", DEFAULT_HANDOFF_SECONDS), ("inf", DEFAULT_HANDOFF_SECONDS), ("86400", 86400.0),
+    ("1e12", DEFAULT_HANDOFF_SECONDS), ("0.1", 0.1), ("0.05", DEFAULT_HANDOFF_SECONDS),
+    ("1e-300", DEFAULT_HANDOFF_SECONDS),
+])
+def test_the_handoff_wait_comes_from_the_environment(raw, expected):
+    assert handoff_seconds({} if raw is None else {HANDOFF_SECONDS_ENV: raw}) == expected
+
+
+def test_an_unreleased_handoff_names_its_bound_and_the_wait():
+    """The next timeout says which bound ran out and how long the child waited."""
+    ready, release = os.pipe()
+    try:
+        env = {LEASE_FD_ENV: "-1", READY_FD_ENV: str(ready), HANDOFF_SECONDS_ENV: "0.2"}
+        with pytest.raises(OwnershipError, match=r"not completed: the parent did not release this child "
+                                                 r"within 0\.2s \(LMER_CONNECTOR_HANDOFF_SECONDS\); waited \d"):
+            Lease.enter(None, environ=env)
+    finally:
+        os.close(release)
+
+
+def test_a_closed_readiness_pipe_is_not_reported_as_a_timeout():
+    ready, release = os.pipe()
+    os.close(release)
+    env = {LEASE_FD_ENV: "-1", READY_FD_ENV: str(ready), HANDOFF_SECONDS_ENV: "30"}
+    with pytest.raises(OwnershipError, match="closed the readiness pipe"):
+        Lease.enter(None, environ=env)
+
+
+def test_a_real_child_takes_its_handoff_wait_from_the_harness_budget(child, monkeypatch):
+    """The fixture budget reaches the connector child through ``spawn_owned``:
+    a parent that attaches only after the child gave up proves the child used the
+    harness's 0.5 s, not the product's 10 s."""
+    child.bounds[HANDOFF_SECONDS_ENV] = "0.5"
+    original = Lease.attach_child
+
+    def late(self, pid):
+        wait_for(lambda: child.children[-1].poll() is not None, child, SETTLE)
+        return original(self, pid)
+
+    monkeypatch.setattr(Lease, "attach_child", late)
+    with pytest.raises(OwnershipError, match="exited before handoff") as raised:
+        child.spawn()
+    # The child's log rides on the raised error, so a failure here shows it.
+    notes = "\n".join(getattr(raised.value, "__notes__", []))
+    assert "within 0.5s (LMER_CONNECTOR_HANDOFF_SECONDS)" in notes, notes or "no note on the error"
+    assert str(child.log_paths[-1]) in notes
+    assert child.events() == []
+    assert not child.key.busy()

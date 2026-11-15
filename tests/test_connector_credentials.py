@@ -12,6 +12,7 @@ import pytest
 from lmer_cli import connector_process
 from lmer_platform import config, connectors, session_io, store
 from tests.connector_fakes import isolated_connectors  # noqa: F401
+from tests.timing_budgets import SETTLE, child_bounds
 from tests.test_platform_thread_connectors import (
     CONTROL_TOKEN, FakeMatrix, FakeSlack, MATRIX_LINK, SLACK_LINK, live_session,
 )
@@ -126,7 +127,8 @@ def test_credential_identity_through_owned_connector_child(credential_child, tra
         logs.append(log_path)
         return process
 
-    environment = {**os.environ, "SLACK_BOT_TOKEN": "fixture-bot", "LMER_CHAT_ATTACH_ACK": "0",
+    # child_bounds(): the probe child runs the real handoff wait.
+    environment = {**os.environ, **child_bounds(), "SLACK_BOT_TOKEN": "fixture-bot", "LMER_CHAT_ATTACH_ACK": "0",
                    "LMER_MATRIX_HOMESERVER": "https://matrix.example.test",
                    "LMER_MATRIX_USER_ID": "@fixture:example.test",
                    "LMER_MATRIX_ACCESS_TOKEN": "fixture-matrix"}
@@ -138,7 +140,7 @@ def test_credential_identity_through_owned_connector_child(credential_child, tra
     try:
         manager.connect(session, SLACK_LINK if transport == "slack" else MATRIX_LINK, by="test operator")
         assert len(children) == 1, manager.listing(session)
-        assert children[0].wait(timeout=15) == 0, logs[0].read_text()
+        assert children[0].wait(timeout=SETTLE) == 0, logs[0].read_text()
         result = json.loads(logs[0].read_text())
     finally:
         for process in children:

@@ -491,6 +491,28 @@ one is added there without a skip. `codex_ask_guard`'s skip is covered by its
 own tests. The child's output is still only its last turn: a hook from outside
 lmer that blocks the stop can still replace it.
 
+#### Reading a child's earlier messages (`--read`)
+
+When a child's result is not its findings (a reply to an outside Stop hook, or
+a short closing line after the real answer), the parent can read the child's
+earlier messages instead of running it again (#672):
+
+```bash
+spawn-harness --read <child-id|agent> [--messages N]
+```
+
+It prints the text of the child's last 3 assistant messages, oldest first
+(`--messages N` for more, `--messages 0` for all). Nothing else comes out: no
+tool calls, tool results, file contents, thinking or subagent messages, so the
+parent's context grows only by what it asked for. The child id is on the
+`🚀 spawn-harness` start line; an agent name means that agent's most recently
+written child of this session. The degenerate-output warning names the
+command for that child. It reads claude and pi children, from the transcript
+kept under `.lmer-children/` (see [USAGE-TRACKING.md](./USAGE-TRACKING.md#fan-out-children)),
+including a child that failed, timed out or is still running. A codex child
+keeps no transcript, and `--read` says so and exits 1. The result file is
+unchanged: `--output` still holds only the last message.
+
 Without `--output` the same check still applies (issue #152). The child's
 stdout is *teed* rather than inherited: every byte is forwarded to
 `spawn-harness`'s own stdout unchanged, while a running tally measures what a
@@ -535,7 +557,16 @@ Children are also barred
 from fanning out further: `spawn-harness` strips both fan-out pairs — the
 container-side `LMER_SPAWN_AGENTS` / `LMER_SPAWN_AGENTS_CONFIG` it reads and
 the host-input `LMER_AGENTS` / `LMER_AGENTS_CONFIG` — from the child
-environment (no grandchildren, structurally).
+environment, and `spawn-harness` refuses to run inside a child (#676): it
+exits 2 with `nested fan-out is disabled` when `LMER_FANOUT_CHILD` is set in
+its own environment, or in the environment a process above it was started
+with (`/proc/<pid>/environ`, which the child cannot rewrite). The second check
+catches a child that unsets the marker, supplies its own config and runs
+`spawn-harness`; how any process's command line is phrased plays no part. Two
+launches escape it: one the child detaches first (`setsid -f`, a double fork),
+which is reparented away from the child, and a child that replaces its own
+process (`exec`) with one that lacks the marker. A child's usage is counted
+only for the session that spawned it, so a grandchild would go uncounted.
 
 Children equally cannot answer *approval* questions, which is a prompt-level
 problem rather than a flag one: a child that obeys a rule telling it to stop

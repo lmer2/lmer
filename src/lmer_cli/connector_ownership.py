@@ -146,6 +146,29 @@ LEASE_TOKEN_ENV = "LMER_CONNECTOR_LEASE_TOKEN"
 READY_FD_ENV = "LMER_CONNECTOR_READY_FD"
 LEASE_DIRECTORY_ENV = "LMER_CONNECTOR_LEASE_DIRECTORY"
 
+#: Seconds a child waits for its parent to publish the child's identity and
+#: release the readiness pipe. The parent's part is a metadata flock and two
+#: fsyncs. Measured on a disk-busy host: a whole parent handoff took up to
+#: 1.42 s and a single fsync up to 2.9 s; no handoff near this bound was seen.
+HANDOFF_SECONDS_ENV = "LMER_CONNECTOR_HANDOFF_SECONDS"
+DEFAULT_HANDOFF_SECONDS = 10.0
+#: Below this no parent can hand off in time (a value meant as milliseconds).
+MIN_HANDOFF_SECONDS = 0.1
+#: A day; much larger values overflow ``select``'s timeout.
+MAX_HANDOFF_SECONDS = 86400.0
+
+
+def handoff_seconds(env=None) -> float:
+    """The child's handoff wait from *env*; unreadable values, and values
+    outside :data:`MIN_HANDOFF_SECONDS`..:data:`MAX_HANDOFF_SECONDS`, give the
+    default."""
+    raw = (os.environ if env is None else env).get(HANDOFF_SECONDS_ENV)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_HANDOFF_SECONDS
+    return value if MIN_HANDOFF_SECONDS <= value <= MAX_HANDOFF_SECONDS else DEFAULT_HANDOFF_SECONDS
+
 
 class Lease:
     def __init__(self, key: ThreadKey, fd: int, token: str):
@@ -193,10 +216,19 @@ class Lease:
         ready = env.pop(READY_FD_ENV, None)
         if ready is not None:
             ready_fd = int(ready)
+            budget = handoff_seconds(env)
+            started = time.monotonic()
             try:
-                readable, _, _ = select.select([ready_fd], [], [], 10.0)
-                if not readable or os.read(ready_fd, 1) != b"1":
-                    raise OwnershipError("connector handoff was not completed")
+                readable, _, _ = select.select([ready_fd], [], [], budget)
+                if not readable:
+                    raise OwnershipError(
+                        f"connector handoff was not completed: the parent did not release this child "
+                        f"within {budget:g}s ({HANDOFF_SECONDS_ENV}); waited "
+                        f"{time.monotonic() - started:.1f}s")
+                if os.read(ready_fd, 1) != b"1":
+                    raise OwnershipError(
+                        "connector handoff was not completed: the parent closed the readiness pipe "
+                        "without releasing this child")
             finally:
                 os.close(ready_fd)
         lease = cls(key, fd, env.get(LEASE_TOKEN_ENV, ""))
