@@ -74,6 +74,10 @@ ASSISTANT_ROUTES = (
     ("POST", "/api/assistant/requests/{request_id}/reply"),
     ("POST", "/api/assistant/requests/{request_id}/park"),
     ("POST", "/api/assistant/requests/{request_id}/release"),
+    ("GET", "/api/assistant/tasks"),
+    ("POST", "/api/assistant/tasks"),
+    ("POST", "/api/assistant/tasks/{task_id}/clear"),
+    ("POST", "/api/assistant/tasks/{task_id}/note"),
     ("GET", "/api/assistant/config"),
     ("POST", "/api/assistant/config"),
 )

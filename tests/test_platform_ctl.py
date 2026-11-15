@@ -439,6 +439,13 @@ ROUTE_TABLE = [
     (["handoff", "set", "two runs in flight"], "POST",
      "/api/assistant/handoff", None, {"handoff": "two runs in flight"}),
     (["pending", "take"], "POST", "/api/assistant/pending", None, {}),
+    (["task", "list"], "GET", "/api/assistant/tasks", None, None),
+    (["task", "add", "Merge !12", "--kind", "merge", "--state", "reviewed · green", "--description", "Closes #34."],
+     "POST", "/api/assistant/tasks", None,
+     {"title": "Merge !12", "kind": "merge", "state": "reviewed · green", "description": "Closes #34."}),
+    (["task", "update", "t-0a1b2c3d", "--state", "pipeline green"],
+     "PATCH", "/api/assistant/tasks/t-0a1b2c3d", None, {"state": "pipeline green"}),
+    (["task", "done", "t-0a1b2c3d"], "DELETE", "/api/assistant/tasks/t-0a1b2c3d", None, None),
     (["runs", "candidates"], "GET", "/api/runs/candidates", None, None),
     (["runs", "adopt", RUN_KEY], "POST", "/api/runs/adopt", None, RUN_FIELDS),
     (["runs", "adopt", RUN_KEY, "--note", "the operator's own run"], "POST",
@@ -1234,3 +1241,12 @@ def test_the_help_says_the_call_does_not_return():
     text = rotate.format_help()
     assert "DOES NOT RETURN" in text
     assert "breakpoint" in text
+
+
+def test_task_add_reads_a_description_file_and_refuses_both_sources(tmp_path):
+    body = tmp_path / "body.md"
+    body.write_text("Merging closes `#34`.\n")
+    call = build("task", "add", "Merge !12", "--description-file", str(body))
+    assert call.body == {"title": "Merge !12", "description": "Merging closes `#34`.\n"}
+    with pytest.raises(SystemExit):
+        build("task", "add", "Merge !12", "--description", "x", "--description-file", str(body))

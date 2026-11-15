@@ -460,6 +460,9 @@ def test_api_client_uses_relative_paths():
 #: Adding one is meant to be a deliberate, reviewed act — the same reason the
 #: dependency set is an exact allowlist rather than a count.
 ALLOWED_STORAGE_KEYS = {
+    # Which projects' task strips this operator keeps collapsed to their one
+    # header line. A reading preference per project, never task content.
+    "OPERATOR_LIST_COLLAPSED_STORAGE_KEY",
     # The viewer's choice to expand usage details, never a session setting.
     "USAGE_DETAILS_STORAGE_KEY",
     # x1/x1.5/x2 terminal height: a property of the operator's screen, not of any

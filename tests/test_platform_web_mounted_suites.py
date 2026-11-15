@@ -34,6 +34,7 @@ SUITES = [
     "tests/FleetOrder.test.js",
     "tests/ForgetCompleted.test.js",
     "tests/OperatorChat.test.js",
+    "tests/OperatorTasks.test.js",
     "tests/PrivateSend.test.js",
     "tests/Projects.test.js",
     "tests/Ratchet.test.js",

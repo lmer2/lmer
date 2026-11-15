@@ -117,6 +117,7 @@ from . import meta
 from . import mention_routing
 from . import mr_activity
 from . import mute
+from . import operator_tasks
 from .ingress import Ingress
 from . import references
 from . import reattach
@@ -3272,6 +3273,12 @@ def create_app(
             "  POST /api/assistant/requests/{request_id}/release  operator releases a blocked request with known effects\n"
             "  POST /api/threads/release  give up this project's thread claim, optionally to another project\n"
             "  POST /api/assistant/requests  admit a host listener mention or DM reply\n"
+            "  GET  /api/assistant/tasks  the operator task list, merge-ready first\n"
+            "  POST /api/assistant/tasks  assistant files a task {title, description?, kind?, state?}\n"
+            "  PATCH /api/assistant/tasks/{task_id}  assistant updates a task\n"
+            "  DELETE /api/assistant/tasks/{task_id}  assistant withdraws a task it filed\n"
+            "  POST /api/assistant/tasks/{task_id}/clear  operator clears a task {note?}; spools a digest\n"
+            "  POST /api/assistant/tasks/{task_id}/note  operator sends a note on a task {note}; spools a digest\n"
             "  POST /api/assistant/pending  take the digests the daemon spooled and\n"
             "                               clear them. DESTRUCTIVE, hence not a\n"
             "                               GET; the status carries the count, so\n"
@@ -6600,6 +6607,79 @@ def create_app(
         """
         notes = assistant.take_pending()
         return {"pending": notes, "count": len(notes)}
+
+    # The operator task list. Only the assistant files, edits and
+    # withdraws; only the operator clears or notes, and those two spool a digest
+    # to the assistant. Connectors are refused throughout.
+    def _task_caller(caller: Caller, *, writer: str) -> None:
+        if writer == "assistant" and not caller.is_assistant:
+            raise HTTPException(status_code=403, detail="only the project's assistant may file or change tasks")
+        if writer == "operator" and caller.kind != CALLER_OPERATOR:
+            raise HTTPException(status_code=403, detail="only the operator may clear a task or send a note on it")
+
+    def _task_call(action):
+        try:
+            return action()
+        except operator_tasks.TaskError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except AssistantError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except StoreError as exc:
+            raise HTTPException(status_code=503, detail=f"The task list is unavailable: {exc}") from exc
+
+    def _task_effect(_task: dict) -> None:
+        project_requests.effect()
+
+    def _spooler(note: Optional[str], *, cleared: bool, sent: dict):
+        def spool(task: dict) -> None:
+            project_requests.effect()
+            text, kind, data = operator_tasks.digest(task, note, cleared=cleared, workspace_id=project_scope.current())
+            sent["assistant_live"] = assistant.notify(text, kind=kind, data=data, required=True)
+        return spool
+
+    @app.get("/api/assistant/tasks", dependencies=guard)
+    def operator_task_list(caller: Caller = Depends(require_secret)) -> dict:
+        if caller.kind not in (CALLER_OPERATOR, CALLER_ASSISTANT):
+            raise HTTPException(status_code=403, detail="the task list is for the operator and the assistant")
+        return {"tasks": _task_call(operator_tasks.listing)}
+
+    @app.post("/api/assistant/tasks", dependencies=guard, status_code=201)
+    def operator_task_add(body: dict, caller: Caller = Depends(require_secret)) -> dict:
+        project_requests.preflight()
+        _task_caller(caller, writer="assistant")
+        return _task_call(lambda: operator_tasks.add(body, commit=_task_effect))
+
+    @app.patch("/api/assistant/tasks/{task_id}", dependencies=guard)
+    def operator_task_update(task_id: str, body: dict, caller: Caller = Depends(require_secret)) -> dict:
+        project_requests.preflight()
+        _task_caller(caller, writer="assistant")
+        return _task_call(lambda: operator_tasks.update(task_id, body, commit=_task_effect))
+
+    @app.delete("/api/assistant/tasks/{task_id}", dependencies=guard)
+    def operator_task_withdraw(task_id: str, caller: Caller = Depends(require_secret)) -> dict:
+        project_requests.preflight()
+        _task_caller(caller, writer="assistant")
+        return {"task": _task_call(lambda: operator_tasks.remove(task_id, by="assistant", commit=_task_effect))}
+
+    @app.post("/api/assistant/tasks/{task_id}/clear", dependencies=guard)
+    def operator_task_clear(task_id: str, body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        project_requests.preflight()
+        _task_caller(caller, writer="operator")
+        note = _task_call(lambda: operator_tasks.note_text((body or {}).get("note"), required=False))
+        sent = {}
+        task = _task_call(lambda: operator_tasks.remove(
+            task_id, by="operator", commit=_spooler(note, cleared=True, sent=sent)))
+        return {"task": task, "note": note, **sent}
+
+    @app.post("/api/assistant/tasks/{task_id}/note", dependencies=guard)
+    def operator_task_note(task_id: str, body: dict, caller: Caller = Depends(require_secret)) -> dict:
+        project_requests.preflight()
+        _task_caller(caller, writer="operator")
+        note = _task_call(lambda: operator_tasks.note_text(body.get("note"), required=True))
+        task = _task_call(lambda: operator_tasks.get(task_id))
+        sent = {}
+        _task_call(lambda: _spooler(note, cleared=False, sent=sent)(task))
+        return {"task": task, "note": note, **sent}
 
     @app.get("/api/assistant/config", dependencies=guard)
     def assistant_config() -> dict:

@@ -343,7 +343,7 @@ from lmer_cli.cli import _get_taskdef_paths, _resolve_taskdef_dir
 from lmer_cli.runtime import repo_root_path
 from lmer_cli.comms import assistant_display_name
 
-from . import ask, assistant_history, containers, memory, reattach, registry, spawn, statusline
+from . import ask, assistant_history, containers, memory, operator_tasks, reattach, registry, spawn, statusline
 from .config import (
     ASSISTANT_SETTING_KEYS,
     ConfigError,
@@ -617,6 +617,12 @@ class TaskdefMissing(AssistantError):
     status = 503
 
 
+class DigestNotStored(AssistantError):
+    """A digest the caller required could not be written to the spool (HTTP 503)."""
+
+    status = 503
+
+
 @dataclass(frozen=True)
 class PendingNote:
     """One digest the daemon left for the assistant (§8.3)."""
@@ -862,6 +868,10 @@ class AssistantStatus:
     #: (issue #507), counted from its ask channel by
     #: :func:`lmer_platform.ask.open_question_count`. ``0`` with nothing running.
     open_questions: int = 0
+    #: Open items on this project's operator task list, so the bar
+    #: can show a count off the poll it already makes. ``None`` when the list
+    #: cannot be read, which the bar must not show as an empty list.
+    operator_tasks: Optional[int] = 0
 
     @property
     def age_seconds(self) -> Optional[float]:
@@ -889,6 +899,7 @@ class AssistantStatus:
             "statusline": self.statusline,
             "threads": self.threads,
             "open_questions": self.open_questions,
+            "operator_tasks": self.operator_tasks,
             "taskdef": TASKDEF,
             "target": TARGET,
         }
@@ -1295,6 +1306,7 @@ def status() -> AssistantStatus:
                 pending=len(state.pending),
                 handoff=state.handoff,
                 nudged_at=state.nudged_at,
+                operator_tasks=operator_tasks.count(),
                 # No live session to date the record against, so `stale` is
                 # `None` rather than `False` — see :func:`_with_link_age`.
                 memory=_with_link_age(memory_snapshot, None),
@@ -1315,6 +1327,7 @@ def status() -> AssistantStatus:
             pending=len(state.pending),
             handoff=state.handoff,
             nudged_at=state.nudged_at,
+            operator_tasks=operator_tasks.count(),
             log_path=_opt_str(live.get("log_path")),
             settings=_launched_settings(live),
             memory=_with_link_age(memory_snapshot, live),
@@ -2688,17 +2701,17 @@ def set_instructions(text: str) -> AssistantState:
 
 
 @serialized
-def notify(note: str, *, kind: str = "event", data: Optional[dict] = None) -> bool:
+def notify(note: str, *, kind: str = "event", data: Optional[dict] = None, required: bool = False) -> bool:
     if projects.enabled():
         destination = projects.destination(data)
         if not destination:
             raise AssistantError("Assistant notification has no project destination.")
         with project_context.bound(destination):
-            return _notify_bound(note, kind=kind, data=data)
-    return _notify_bound(note, kind=kind, data=data)
+            return _notify_bound(note, kind=kind, data=data, required=required)
+    return _notify_bound(note, kind=kind, data=data, required=required)
 
 
-def _notify_bound(note: str, *, kind: str = "event", data: Optional[dict] = None) -> bool:
+def _notify_bound(note: str, *, kind: str = "event", data: Optional[dict] = None, required: bool = False) -> bool:
     """Spool a compact digest of a material event. Returns whether one is live.
 
     The seam §8.3 asks for, and the whole of it: the daemon detects and calls
@@ -2708,7 +2721,9 @@ def _notify_bound(note: str, *, kind: str = "event", data: Optional[dict] = None
 
     Best-effort by construction — a digest is a convenience over an attention
     list the daemon computes anyway, so a failed state write costs one
-    notification, not the detection that produced it.
+    notification, not the detection that produced it. A caller whose digest is
+    the only record of what happened passes *required*, and a failed write then
+    raises :class:`DigestNotStored` instead.
 
     The note is scrubbed and bounded by :func:`_scrubbed_text` like the two
     documents beside it in this file, and *data* is scrubbed by
@@ -2750,9 +2765,11 @@ def _notify_bound(note: str, *, kind: str = "event", data: Optional[dict] = None
         if dropped:
             discard = next((i for i, item in enumerate(pending)
                             if item.kind != "conversation_request"), len(pending) - 1)
+            if required and discard == len(pending) - 1:
+                raise DigestNotStored("The assistant's spool is full; the digest could not be stored.")
             pending.pop(discard)
         starting = not state.pending
-        _write_state(replace(
+        stored = _write_state(replace(
             state,
             pending=tuple(pending),
             # One predicate for both, because they answer one question: is this a
@@ -2767,6 +2784,8 @@ def _notify_bound(note: str, *, kind: str = "event", data: Optional[dict] = None
                 state.pending_seq + 1 if starting else state.pending_seq
             ),
         ))
+        if required and not stored:
+            raise DigestNotStored("The digest for the assistant could not be stored; nothing was changed.")
         if dropped:
             logger.warning(
                 "platform_assistant_digest_dropped count=%d — the spool is full at "

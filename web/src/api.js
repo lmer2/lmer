@@ -791,6 +791,25 @@ export function stopAssistant(workspaceId) {
   return request(workspacePath('api/assistant/stop', workspaceId), { method: 'POST' })
 }
 
+// The operator task list: what Ratchet filed for the operator, and the two things
+// the operator does with an item. Both spool a digest to Ratchet; a clear also
+// removes the item.
+export function fetchOperatorTasks(workspaceId) {
+  return request(workspacePath('api/assistant/tasks', workspaceId))
+}
+
+export function clearOperatorTask(taskId, note, workspaceId) {
+  return request(workspacePath(`api/assistant/tasks/${encodeURIComponent(taskId)}/clear`, workspaceId), {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify(note ? { note } : {}),
+  })
+}
+
+export function noteOperatorTask(taskId, note, workspaceId) {
+  return request(workspacePath(`api/assistant/tasks/${encodeURIComponent(taskId)}/note`, workspaceId), {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify({ note }),
+  })
+}
+
 // Replacing the incarnation with a fresh context window — one call rather than a
 // stop and a start, because two would leave a window where another start lands
 // between them and wins the generation counter. It starts one when nothing is
