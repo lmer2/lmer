@@ -101,7 +101,8 @@ def test_write_json_does_not_mutate_caller_payload(platform_root):
 def test_write_json_leaves_no_temp_file_behind(platform_root):
     store.write_json(store.snapshot_path("queue.json"), {"items": []})
     leftovers = [p.name for p in platform_root.iterdir() if p.name.startswith(".")]
-    assert leftovers == []
+    # The lock tree is meant to stay (store.lock_path); only temps must not.
+    assert leftovers == [store.LOCKS_DIRNAME]
 
 
 def test_write_json_is_human_readable(platform_root):
@@ -756,3 +757,54 @@ def test_append_event_honors_explicit_path(platform_root, tmp_path):
     store.append_event("tick", path=other)
     assert store.read_events(path=other)[0]["type"] == "tick"
     assert not store.events_path().exists()
+
+
+def _no_flock(monkeypatch):
+    import errno
+    import fcntl
+
+    def no_locks(_fd, _op):
+        raise OSError(errno.ENOLCK, "no locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+
+
+def test_a_change_that_cannot_be_locked_is_refused(platform_root, monkeypatch, caplog):
+    """No ``flock`` means no write: an unserialised change could be lost to a
+    concurrent writer after reporting success (second !485 review)."""
+    path = store.snapshot_path("queue.json")
+    store.write_json(path, {"items": [0]})
+    _no_flock(monkeypatch)
+
+    with pytest.raises(store.StoreError, match="cannot lock queue.json"):
+        with store.mutating(path):
+            store.write_json(path, {"items": [1]})
+    with pytest.raises(store.StoreError, match="cannot lock queue.json"):
+        store.write_json(path, {"items": [2]})
+
+    assert store.read_json(path)["items"] == [0]
+    assert any("platform_store_lock_unsupported" in r.message for r in caplog.records)
+
+
+def test_a_reconstructible_snapshot_may_opt_into_writing_unlocked(platform_root, monkeypatch, caplog):
+    path = store.snapshot_path("cache.json")
+    _no_flock(monkeypatch)
+
+    with store.mutating(path, unserialised_ok=True):
+        store.write_json(path, {"items": [1]})
+
+    assert store.read_json(path)["items"] == [1]
+    assert any("platform_store_lock_unsupported" in r.message for r in caplog.records)
+
+
+def test_the_lock_does_not_depend_on_the_snapshots_directory(platform_root):
+    """Locking a snapshot in a missing directory takes the same lock a later
+    writer takes once the directory exists, and creates only the lock tree."""
+    path = store.sessions_dir() / "s-x.json"
+    missing = store.lock_path(path)
+    with store.mutating(path):
+        pass
+    assert not store.sessions_dir().exists(), "#693: the sessions dir must not be made"
+    store.ensure_state_dir(store.sessions_dir())
+    assert store.lock_path(path) == missing
+    assert missing.is_relative_to(platform_root / store.LOCKS_DIRNAME)

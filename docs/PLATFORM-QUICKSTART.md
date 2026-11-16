@@ -339,6 +339,15 @@ consult relevant prior exchanges when context is missing.
 - **Adopt / forget** — runs started outside the platform can be adopted into
   the fleet view (`+ run` → adopt, or `POST /api/runs/adopt`); ended runs can
   be forgotten from their card (undo window; nothing on disk is touched).
+  Forgetting also dismisses a crashed card that a dead session keeps rebuilding,
+  even for a run this orchestrator never tracked. A card whose host and project
+  show as `—` names no run, so it is dismissed by its session instead
+  (`POST /api/sessions/{id}/forget`, `lmer platform forget --session ID`). The
+  reply says what happened: `forgotten` is whether the run was tracked, and
+  `dismissed` is how many dead sessions' cards it now hides. The registry entry
+  stays on disk as crash evidence, its log and transcript stay readable, and a
+  live session stays visible until it ends. `POST /api/prune` is still the
+  global sweep.
 - **Service slots** — named single-occupancy bindings from a runner to a dev
   service on this host, declared under `slots` in `config.json` and shown as a
   row each under the runs list. Declare, edit and remove them from that section;

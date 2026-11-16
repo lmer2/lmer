@@ -1,0 +1,3 @@
+fixed:
+- "Forget now dismisses crashed cards for untracked or unidentified runs, which previously needed a full prune; registry evidence and logs are kept."
+- "Platform state writes are now serialized across processes, so a host-local command such as `lmer platform forget` can no longer lose a concurrent daemon write. A change whose lock cannot be taken is refused rather than written unprotected."

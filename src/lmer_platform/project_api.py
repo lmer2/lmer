@@ -7,7 +7,7 @@ import inspect
 from fastapi.routing import APIRoute
 
 from . import project_context as scope, projects
-from . import peers, project_requests, assistant, config
+from . import peers, project_requests, assistant, config, registry, runs
 
 _REQUEST = ContextVar("project_request", default=None)
 
@@ -169,6 +169,16 @@ def resolve_binding(inputs, caller, body):
         raise projects.ProjectError("This assistant generation is no longer authorized.", status=401)
     if not home and path == "/api/runs/forget" and caller.kind != "operator":
         raise projects.ProjectError("Only an operator may forget an unassigned run.", status=403)
+    # The session form of forget, for a card no run key reaches (#631). With no
+    # home on either side it is the same unassigned case as the line above.
+    session_forget = bool(session) and path == f"/api/sessions/{session}/forget"
+    if session_forget and caller.kind != "operator":
+        # A session naming a run is forgotten as that run, so it is held to the
+        # run form's rule above against the run's own home, not the session's.
+        named = runs.run_key_of_entry(registry.read_session(session))
+        homeless = not projects.run_home(runs.run_key(*named)) if named else not home and not owner
+        if homeless:
+            raise projects.ProjectError("Only an operator may forget an unassigned session.", status=403)
     unbound = path in {
         "/api/assistant/requests", "/api/projects", "/api/settings", "/api/health",
         "/api/state", "/api/rescan", "/api", "/", "/api/assistant/config",
@@ -180,7 +190,8 @@ def resolve_binding(inputs, caller, body):
     operator_history_read = caller.kind == "operator" and method == "GET" and session and path in {
         f"/api/sessions/{session}/messages", f"/api/sessions/{session}/log", f"/api/sessions/{session}/ask",
     }
-    if path.startswith("/api/") and not chosen and not unbound and not operator_history_read:
+    if path.startswith("/api/") and not chosen and not unbound and not operator_history_read \
+            and not session_forget:
         raise projects.ProjectError("Choose a project for this request.", code="project_required")
     if chosen:
         # A move may name the run's own home as its source even when that project

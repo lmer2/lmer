@@ -857,7 +857,7 @@ def test_forget_untracked_reports_false(client, platform_root):
         "/api/runs/forget", headers=bearer_header(),
         json={"host": "h", "project": "p", "slug": "s"},
     )
-    assert response.json() == {"forgotten": False}
+    assert response.json() == {"forgotten": False, "dismissed": 0}
 
 
 # --- spawning over the API (T8) ---------------------------------------------
@@ -2407,7 +2407,7 @@ def test_forget_by_uid_forgets_that_launch_and_drops_its_connections(
         "/api/runs/forget", headers=bearer_header(), json=_uid_body(UID_OLDER)
     )
 
-    assert response.json() == {"forgotten": True}
+    assert response.json() == {"forgotten": True, "dismissed": 0}
     assert set(run_index.load_index()) == {run_index.run_key(*UID_PROJECT, UID_NEWER)}
     # The key segment, which is what ``runs.run_for_session`` answers with.
     assert dropped == [(UID_HOST, UID_PROJ, UID_OLDER)]
@@ -2503,7 +2503,7 @@ def test_a_fleet_row_naming_slug_and_uid_acts_on_the_uid_key_not_the_slug_entry(
     forgotten = client.post("/api/runs/forget", headers=bearer_header(), json=row).json()
 
     assert files["rel_path"] == f"widgets/_runs/chat/{UID_OLDER}"
-    assert forgotten == {"forgotten": True}
+    assert forgotten == {"forgotten": True, "dismissed": 0}
     assert set(run_index.load_index()) == {run_index.run_key(*UID_PROJECT, "chat")}
     assert meta.read(*UID_PROJECT, UID_OLDER).title == "", "forget dropped the uid's title"
 
