@@ -71,9 +71,11 @@ from .config import (
 from .detect import Detector
 from .ingress import Ingress
 from .reattach import reattach_all, startup_notice
-from .registry import ensure_sessions_dir
+from .registry import RegistryError, ensure_sessions_dir
 from .resume import ResumeError, ResumeRequest, resume_run
-from .runs import RunIndexError, forget, get_tracked, key_parts, list_tracked, run_key
+from .runs import (
+    RunIndexError, forget, forget_session, get_tracked, key_parts, list_tracked, run_key,
+)
 from .spawn import CapacityError, RunAlreadyLive, SpawnError, SpawnRequest, spawn_session
 from .store import StoreError, append_event, platform_dir
 from .timetrack_live import TimeTracking, register_tracking
@@ -144,8 +146,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     adopt.add_argument("--note", help="Free-form note recorded with the entry")
 
-    forget_cmd = sub.add_parser("forget", help="Stop tracking a run")
-    forget_cmd.add_argument("run", help="<host>/<project>/<slug|uid>")
+    forget_cmd = sub.add_parser(
+        "forget",
+        help="Stop tracking a run and hide its dead sessions' cards",
+    )
+    forget_cmd.add_argument("run", nargs="?", help="<host>/<project>/<slug|uid>")
+    forget_cmd.add_argument(
+        "--session",
+        help="A session id instead of a run, for a card whose host and project "
+             "show as a dash (a session that never named a run)",
+    )
 
     setup_ui_cmd = sub.add_parser(
         "setup-ui", help="Fetch a pinned Node and build the control UI"
@@ -729,7 +739,46 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_forget(key: str, result) -> int:
+    """One line per outcome. Exit 0 when anything changed, 1 when nothing did."""
+    if result.tracked:
+        print(f"✅ no longer tracking {key}")
+        return 0
+    if result.dismissed:
+        cards = "card" if result.dismissed == 1 else "cards"
+        print(f"✅ not tracked: {key}; dismissed {result.dismissed} crashed session {cards}")
+        return 0
+    print(f"not tracked: {key}", file=sys.stderr)
+    return 1
+
+
 def _cmd_forget(args: argparse.Namespace) -> int:
+    try:
+        return _forget(args)
+    except StoreError as exc:
+        # The index lock could not be taken, so nothing was recorded.
+        print(f"nothing forgotten: {exc}", file=sys.stderr)
+        return 1
+
+
+def _forget(args: argparse.Namespace) -> int:
+    if (args.run is None) == (args.session is None) or args.session == "":
+        print("name exactly one of: a run, or --session ID", file=sys.stderr)
+        return 2
+    if args.session is not None:
+        try:
+            result = forget_session(args.session)
+        except RegistryError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if result is None:
+            print(f"no session {args.session}", file=sys.stderr)
+            return 1
+        if not result.tracked and not result.dismissed:
+            # Recorded, but a live session stays visible until it dies.
+            print(f"session {args.session} is live; its card goes when it ends")
+            return 0
+        return _report_forget(f"session {args.session}", result)
     host, project, slug, uid = _run_ref_fields(args.run)
     # Echoed as the key the operator typed. These two lines used to compose
     # ``<host>/<project>/runs/<slug>``, which for a named run is a directory that
@@ -746,11 +795,7 @@ def _cmd_forget(args: argparse.Namespace) -> int:
         host, project, slug, uid, key = (
             entry.host, entry.project, entry.slug, entry.uid, entry.key
         )
-    if forget(host, project, slug, uid=uid):
-        print(f"✅ no longer tracking {key}")
-        return 0
-    print(f"not tracked: {key}", file=sys.stderr)
-    return 1
+    return _report_forget(key, forget(host, project, slug, uid=uid))
 
 
 def _cmd_spawn(args: argparse.Namespace) -> int:

@@ -277,11 +277,12 @@ class TestSettledAndForgotten:
         live = _live()
         live.tick_once()
         cache = live.store_dir() / "s-aaa111.json"
-        assert cache.is_file()
+        assert cache.is_file() and store.lock_path(cache).is_file()
         registry.remove("s-aaa111", force=True)
         live.tick_once()
         assert live.sessions() == ["s-bbb222"]
         assert live.session_usage("s-aaa111") is None and not cache.exists()
+        assert not store.lock_path(cache).exists()
 
 
 class TestContainment:
@@ -353,7 +354,9 @@ class TestNeverRaisesNeverWrites:
         _live().tick_once()
         written = {p for p in tmp_path.rglob("*") if p.is_file()} - before
         store_dir = store.platform_dir() / usage_live.STORE_DIRNAME
-        assert written and all(p.parent == store_dir for p in written)
+        snapshots = {p for p in written if p.parent == store_dir}
+        # Each snapshot may bring its own cross-process lock file, and nothing else.
+        assert snapshots and written - snapshots <= {store.lock_path(p) for p in snapshots}
 
 
 class TestDaemonWiring:

@@ -178,10 +178,67 @@ def test_operator_forgets_unassigned_run_without_a_project(client):
     data = {"host": key[0], "project": key[1], "slug": key[2]}
     result = client.post("/api/runs/forget", json=data)
     assert result.status_code == 200, result.text
-    assert result.json() == {"forgotten": True}
+    assert result.json() == {"forgotten": True, "dismissed": 0}
     assert runs.get_tracked(*key) is None
     # The row is gone on the next read; only the tracked-index entry was removed.
     assert all(row["slug"] != "forgotten" for row in client.get("/api/state").json()["runs"])
+
+
+def test_only_an_operator_forgets_an_unassigned_session(client):
+    """The session form of forget (#631) is scoped like the run form: a card
+    with no run and no project is the operator's to dismiss."""
+    alpha = client.post("/api/projects", json={"name": "Alpha"}).json()
+    registry.register("s-orphan", pid=2**22, run={"slug": "orphan"})
+    with scope.bound(alpha["id"]):
+        token = config.active_assistant_credential()
+    refused = client.post("/api/sessions/s-orphan/forget",
+                          headers={"Authorization": f"Bearer {token}"}, json={})
+    assert refused.status_code == 403
+    assert runs.forgotten_session_ids() == set()
+    done = client.post("/api/sessions/s-orphan/forget", json={})
+    assert done.status_code == 200, done.text
+    assert done.json() == {"forgotten": False, "dismissed": 1}
+    assert runs.forgotten_session_ids() == {"s-orphan"}
+    assert registry.read_session("s-orphan") is not None
+
+
+def test_the_session_form_holds_a_named_homeless_run_to_the_run_forms_rule(client):
+    """A session naming a tracked run with no home is forgotten as that run, so
+    an assistant is refused exactly as on ``/api/runs/forget`` — even when the
+    session row itself is filed in the assistant's project (review finding)."""
+    alpha = client.post("/api/projects", json={"name": "Alpha"}).json()
+    key = ("forge.test", "repository", "homeless")
+    _track_unassigned(key, alpha["id"])
+    registry.register("s-homeless", pid=2**22,
+                      run={"host": key[0], "project": key[1], "slug": key[2]})
+    projects.bind_session("s-homeless", alpha["id"], runs.run_key(*key))
+    with scope.bound(alpha["id"]):
+        token = config.active_assistant_credential()
+    headers = {"Authorization": f"Bearer {token}"}
+
+    refused = client.post("/api/sessions/s-homeless/forget", headers=headers, json={})
+
+    assert refused.status_code == 403
+    assert runs.get_tracked(*key) is not None
+
+
+def test_the_session_form_is_scoped_to_the_sessions_project(client):
+    alpha, beta = [client.post("/api/projects", json={"name": name}).json() for name in ("Alpha", "Beta")]
+    registry.register("s-alpha", pid=2**22, run={"slug": "alpha-chat"})
+    projects.bind_session("s-alpha", alpha["id"])
+    with scope.bound(beta["id"]):
+        foreign = config.active_assistant_credential()
+    with scope.bound(alpha["id"]):
+        own = config.active_assistant_credential()
+
+    crossed = client.post("/api/sessions/s-alpha/forget",
+                          headers={"Authorization": f"Bearer {foreign}"}, json={})
+    assert crossed.status_code in (401, 409), crossed.text
+    assert runs.forgotten_session_ids() == set()
+    allowed = client.post("/api/sessions/s-alpha/forget",
+                          headers={"Authorization": f"Bearer {own}"}, json={})
+    assert allowed.status_code == 200, allowed.text
+    assert runs.forgotten_session_ids() == {"s-alpha"}
 
 
 def test_forget_excludes_a_retained_dead_session_from_the_real_fleet_view(tmp_path, monkeypatch):
@@ -231,7 +288,7 @@ def test_forget_excludes_a_retained_dead_session_from_the_real_fleet_view(tmp_pa
         assert clean_forget.status_code == 200, clean_forget.text
         forgotten = client.post("/api/runs/forget", json={"host": host, "project": project, "slug": slug})
         assert forgotten.status_code == 200, forgotten.text
-        assert forgotten.json() == {"forgotten": True}
+        assert forgotten.json() == {"forgotten": True, "dismissed": 1}
         after = client.get("/api/state").json()["runs"]
         assert all(entry["slug"] not in (slug, clean_slug) for entry in after)
         assert any(entry["slug"] == "legacy" for entry in after)

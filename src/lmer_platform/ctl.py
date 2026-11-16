@@ -59,7 +59,7 @@ The fleet this orchestrator tracks::
 
     runs candidates                 GET  /api/runs/candidates
     runs adopt KEY                  POST /api/runs/adopt
-    runs forget KEY                 POST /api/runs/forget
+    runs forget KEY|--session ID    POST /api/runs/forget, or /api/sessions/ID/forget
     runs meta get KEY               GET  /api/runs/meta
     runs meta set KEY               POST /api/runs/meta
     runs mute KEY|--session ID      POST /api/runs/mute, or /api/sessions/ID/mute
@@ -694,7 +694,7 @@ def _call_runs_adopt(args) -> Call:
 
 
 def _call_runs_forget(args) -> Call:
-    return Call("POST", "/api/runs/forget", body=_run_fields(args.key))
+    return _run_or_session_call(args, "forget")
 
 
 def _call_runs_answer(args) -> Call:
@@ -730,9 +730,9 @@ def _call_runs_meta_set(args) -> Call:
     return Call("POST", "/api/runs/meta", body=body)
 
 
-def _mute_call(args, verb: str) -> Call:
-    """A run key mutes by run; ``--session`` by the session's own path, which
-    the daemon scopes to that session's project."""
+def _run_or_session_call(args, verb: str) -> Call:
+    """A run key acts on the run; ``--session`` on the session's own path, which
+    the daemon scopes to that session's project (mute, unmute, forget)."""
     if (args.key is None) == (args.session is None) or args.session == "":
         raise CtlError("name exactly one of: a run KEY, or --session ID")
     if args.session is not None:
@@ -741,11 +741,11 @@ def _mute_call(args, verb: str) -> Call:
 
 
 def _call_runs_mute(args) -> Call:
-    return _mute_call(args, "mute")
+    return _run_or_session_call(args, "mute")
 
 
 def _call_runs_unmute(args) -> Call:
-    return _mute_call(args, "unmute")
+    return _run_or_session_call(args, "unmute")
 
 
 def _call_runs_relations(args) -> Call:
@@ -1604,11 +1604,20 @@ def _add_runs(sub) -> None:
     forget = runs_sub.add_parser(
         "forget",
         help=(
-            "Stop tracking a run. Its work-repo state is untouched "
-            "(POST /api/runs/forget)."
+            "Stop tracking a run and hide its dead sessions' cards; the registry "
+            "entries and work-repo state are untouched (POST /api/runs/forget, "
+            "or /api/sessions/ID/forget)."
         ),
     )
-    _add_run_key(forget)
+    forget.add_argument(
+        "key", nargs="?",
+        help="A run, as host/project/<slug|uid>. Omit it with --session.",
+    )
+    forget.add_argument(
+        "--session",
+        help="A session id, for a card whose host and project show as a dash "
+             "(a session that never named a run).",
+    )
     forget.set_defaults(call=_call_runs_forget)
 
     answer = runs_sub.add_parser(

@@ -227,7 +227,20 @@ export function adoptRun(run) {
   })
 }
 
+// A row with no run identity (the daemon's dash in host and project, as
+// muteRun below reads it) is a session no run key reaches, so it is forgotten
+// by its session id (issue 631). Everything else goes by its run key, which
+// also dismisses a crashed card for a run this orchestrator never tracked.
 export function forgetRun(run) {
+  const named = [run.host, run.project].every((field) => field && field !== '\u2014')
+  const session = run.session?.id
+  if (session && !named) {
+    return request(`api/sessions/${encodeURIComponent(session)}/forget`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ workspace_id: run.workspace_id }),
+    })
+  }
   return request('api/runs/forget', {
     method: 'POST',
     headers: jsonHeaders,

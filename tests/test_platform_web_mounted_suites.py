@@ -11,7 +11,8 @@ banner; issue #315 the usage strip's headroom chips, the run view's usage
 section, the rollup panel, the fleet card's burn reading and ranking, and the
 list's "most expensive now" order; issue #663 Enter-to-send in the three
 message boxes; issue #649 the thread release dialog; issue #699 the terminal's
-silence towards xterm's automatic replies, including through the minifier).
+silence towards xterm's automatic replies, including through the minifier;
+issue #631 forgetRun's session route for a row with no run identity).
 """
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ WEB = Path(__file__).resolve().parents[1] / "web"
 SUITES = [
     "tests/ActivityChip.test.js",
     "tests/AnswerBox.test.js",
+    "tests/ApiForget.test.js",
     "tests/AskChannel.test.js",
     "tests/AssistantHistory.test.js",
     "tests/AssistantSettings.test.js",

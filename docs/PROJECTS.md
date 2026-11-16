@@ -169,7 +169,10 @@ conflict **only for that no-home assignment** — an existing-home transfer
 supplies its source workspace and a different destination by design, and is
 never treated as ownership inference. `POST /api/runs/forget` is unbound when
 the run has no home — no project choice is needed — but a project assistant is
-refused there; an assigned run keeps its existing rules.
+refused there; an assigned run keeps its existing rules. Its session form,
+`POST /api/sessions/{id}/forget`, for a card that names no run, follows the same
+rule: unbound and operator-only when the session has no home. A session that
+names a run is forgotten as that run and held to that run's home.
 
 Operators can inspect retained unassigned sessions through
 `GET /api/sessions/{id}/messages`, `/log`, and `/ask` without selecting a project.
@@ -194,6 +197,7 @@ The existing forge `project` parameter continues to mean the repository path.
 | `GET`, `POST /api/settings` | Platform defaults and shared capacity |
 | `POST /api/runs/move` | Operator-only: assign an unassigned run, or transfer an owned run, to an active `destination_id`; `workspace_id`, `home_revision` |
 | `POST /api/runs/forget` | Stop tracking a run; unbound for an unassigned run, operator-only there |
+| `POST /api/sessions/{id}/forget` | Forget a session's run, or dismiss the card of a session that names none; unbound and operator-only without a home |
 | `GET /api/project-context?source_workspace_id=ID` | Operator-only bounded fleet excerpt with source identity |
 | `POST /api/project-relay` | Operator-only destination and supplied text, with source provenance |
 | `GET /api/assistant/requests` | Retained conversation requests and delivery errors |

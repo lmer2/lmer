@@ -485,6 +485,9 @@ ROUTE_TABLE = [
      None, None),
     (["runs", "unmute", "--session", "s-chat"], "POST",
      "/api/sessions/s-chat/unmute", None, None),
+    # #631: a card with no run identity is forgotten by its session.
+    (["runs", "forget", "--session", "s-chat"], "POST",
+     "/api/sessions/s-chat/forget", None, None),
     # #604: no verb takes a person — the daemon resolves who asked.
     (["time", "status"], "GET", "/api/time/status", {}, None),
     (["time", "status", "--record", "s-a/000004", "--project", "w-1"], "GET",

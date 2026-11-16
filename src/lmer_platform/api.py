@@ -170,13 +170,14 @@ from .config import (
 from .inventory import StallPolicy, build_inventory
 from .lifecycle import LifecycleError
 from .meta import MetaError
-from .registry import ASSISTANT_KIND, list_sessions, prune_dead, read_session
+from .registry import ASSISTANT_KIND, RegistryError, list_sessions, prune_dead, read_session
 from .relations import RelationError
 from .resume import ResumeError, ResumeRequest, resume_run
 from .runs import (
-    UID_RE, RunIndexError, TrackedRun, filter_forgotten, forget, get_tracked, key_parts,
+    UID_RE, RunIndexError, TrackedRun, filter_forgotten, forget, forget_session, get_tracked,
+    key_parts,
     key_parts_lenient, keys as tracked_keys_of, list_tracked, load_index, run_for_session,
-    run_of_session, run_key, track,
+    run_key_of_entry, run_of_session, run_key, track,
 )
 from .session_io import ControlPlaneError, SessionIOError
 # ``_repo_urls`` and ``derive_run_identity`` are the pair that predicts a run's
@@ -3064,7 +3065,9 @@ def create_app(
             "  POST /api/runs/adopt        track an existing run {host,project,slug}\n"
             "                              or {host,project,uid}; a uid also binds\n"
             "                              a row marked \"re-adopt by uid\"\n"
-            "  POST /api/runs/forget       stop tracking a run\n"
+            "  POST /api/runs/forget       stop tracking a run and hide its dead\n"
+            "                              sessions' cards; {forgotten: was it\n"
+            "                              tracked, dismissed: cards hidden}\n"
             "                              Every run-keyed route below, and both\n"
             "                              above, take uid beside slug (body or\n"
             "                              ?uid=) and address the record by it\n"
@@ -3195,6 +3198,10 @@ def create_app(
             "  POST /api/sessions/{id}/mute    mute its run when this orchestrator\n"
             "                                  tracks it, else the session itself\n"
             "  POST /api/sessions/{id}/unmute  undo it\n\n"
+            "Forgetting by session (POST /api/runs/forget's session form):\n"
+            "  POST /api/sessions/{id}/forget  forget its run when it names one,\n"
+            "                                  else dismiss the session's own\n"
+            "                                  card; the entry stays on disk\n\n"
             "The orchestrating assistant — the one session this platform runs for\n"
             "itself, and the thing the operator chats with:\n"
             "  GET  /api/assistant          whether one is running, which session,\n"
@@ -5651,20 +5658,51 @@ def create_app(
 
     @app.post("/api/runs/forget", dependencies=guard)
     def forget_run(body: dict) -> dict:
-        """Stop tracking a run. Its work-repo state is untouched."""
+        """Stop tracking a run. Its work-repo state is untouched.
+
+        ``forgotten`` says whether it had been tracked; ``dismissed`` how many
+        dead registry sessions' cards it now hides, which is the whole effect
+        on a run this orchestrator never tracked (#631)."""
         try:
             parts = _run_parts(body)
-            removed = forget(*parts)
+            result = forget(*parts)
         except RunIndexError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        if removed:
+        except StoreError as exc:
+            # Nothing was recorded: the index lock could not be taken.
+            raise HTTPException(status_code=503, detail=str(exc))
+        if result.tracked or result.dismissed:
             # Its chat-thread connections go with it (issue #412): a crashed
             # session's registry entry is kept on purpose as the crash signal, so
             # the reconcile's prune would leave the records of a run this
             # orchestrator has been told to forget. By key segment, because that
             # is what ``runs.run_for_session`` names each session's run with.
             _require_connectors().drop_run(parts)
-        return {"forgotten": removed}
+        return {"forgotten": result.tracked, "dismissed": result.dismissed}
+
+    @app.post("/api/sessions/{session_id}/forget", dependencies=guard)
+    def forget_by_session(session_id: str) -> dict:
+        """Forget by session: its run when the entry names one, otherwise the
+        session's own card, for the row no run key reaches (#631). Same reply
+        as :func:`forget_run`. The registry entry, its log and its transcript
+        all stay."""
+        try:
+            parts = run_key_of_entry(read_session(session_id))
+            result = forget_session(session_id)
+        except RegistryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except StoreError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"no session {session_id}")
+        if result.tracked or result.dismissed:
+            # The same #412 drop :func:`forget_run` makes, by whichever key the
+            # session's records are filed under.
+            if parts:
+                _require_connectors().drop_run(parts)
+            else:
+                _require_connectors().drop_session(session_id)
+        return {"forgotten": result.tracked, "dismissed": result.dismissed}
 
     # --- what a run is about (T52) -------------------------------------------
     #

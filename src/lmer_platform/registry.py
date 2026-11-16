@@ -55,8 +55,8 @@ from typing import Callable, Optional
 
 from . import SCHEMA_VERSION
 from .store import (
-    StoreError, ensure_state_dir, mutating, path_component, read_json, sessions_dir,
-    utc_now_iso, write_json,
+    StoreError, ensure_state_dir, lock_path, mutating, path_component, read_json,
+    sessions_dir, utc_now_iso, write_json,
 )
 
 logger = logging.getLogger("lmer_platform.registry")
@@ -486,6 +486,14 @@ def remove(session_id: str, *, force: bool = False) -> bool:
                 "platform_session_remove_failed id=%s error=%s", session_id, exc
             )
             return False
+        # The entry's cross-process lock file (store.lock_path) goes with it,
+        # or every pruned session would leave one behind. Unlinked while held:
+        # a writer still waiting on it then finds no entry and skips, the same
+        # outcome as arriving after the removal.
+        try:
+            lock_path(path).unlink()
+        except OSError:
+            pass
     # Outside the lock: the token has a path of its own that nothing
     # read-modify-writes.
     try:

@@ -131,12 +131,12 @@ def test_list_tracked_is_most_recent_first(platform_root):
 
 def test_forget_removes_a_run(platform_root):
     runs.track("h", "p", "s")
-    assert runs.forget("h", "p", "s") is True
+    assert runs.forget("h", "p", "s").tracked is True
     assert runs.list_tracked() == []
 
 
 def test_forget_untracked_is_false(platform_root):
-    assert runs.forget("h", "p", "s") is False
+    assert runs.forget("h", "p", "s") == runs.ForgetResult(False, 0)
 
 
 def test_forget_leaves_other_runs_alone(platform_root):
@@ -414,7 +414,7 @@ def test_note_session_and_forget_address_a_uid_entry(platform_root):
     runs.track("h", "p", "chat", uid=UID_A)
 
     assert runs.note_session("h", "p", uid=UID_A, session_id=SESSION_ID).last_session_id == SESSION_ID
-    assert runs.forget("h", "p", uid=UID_A) is True
+    assert runs.forget("h", "p", uid=UID_A).tracked is True
     assert runs.list_tracked() == []
 
 

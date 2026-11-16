@@ -372,7 +372,7 @@ def test_forgetting_a_run_keeps_its_relations(tracked, platform_root):
     """
     relations.relate(DEVELOP, REVIEW)
 
-    assert runs.forget(*REVIEW) is True
+    assert runs.forget(*REVIEW).tracked is True
 
     surviving = relations.list_for(*DEVELOP)
     assert _keys(surviving) == [runs.run_key(*REVIEW)], (

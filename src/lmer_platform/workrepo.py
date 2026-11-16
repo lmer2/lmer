@@ -299,7 +299,9 @@ def _save_state(**fields) -> None:
     # the mirror lock covers the success paths but not the pre-lock failure
     # reporting, and two of those overlapping would each write the whole file
     # from its own read.
-    with mutating(_state_path()):
+    # Reconstructible: a lost mirror-state write costs a re-fetch, so a host
+    # without flock still updates the mirror (store module docstring).
+    with mutating(_state_path(), unserialised_ok=True):
         state = _load_state()
         state.update(fields)
         state.pop("schema", None)
