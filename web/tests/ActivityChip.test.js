@@ -1,5 +1,5 @@
 // Harness activity: the view rules, the chip, and the two surfaces that
-// show it — above the assistant's input and on the run row.
+// show it — on the assistant's send row and on the run row.
 //
 // Run with `npm test` from web/ (see web/docs/TESTING.md).
 
@@ -216,16 +216,70 @@ describe('ActivityChip', () => {
     wrapper.unmount()
   })
 
-  it('truncates rather than wraps at narrow width', () => {
-    const wrapper = mountPane(ActivityChip, { activity: work('waiting', { waiting_on: 'approval' }) })
-    expect(wrapper.find('.activity-chip .activity-label').exists()).toBe(true)
-    // jsdom applies no scoped CSS, so the rule itself is what is pinned here; the
-    // rendered narrow-width layout is the MR's 390px screenshot.
-    const rule = chipSource.match(/\.activity-label\s*\{([^}]*)\}/)?.[1] || ''
-    expect(rule).toMatch(/text-overflow:\s*ellipsis/)
-    expect(rule).toMatch(/white-space:\s*nowrap/)
-    expect(chipSource).toMatch(/\.activity-chip\s*\{[^}]*max-width:\s*100%/)
+  // jsdom lays nothing out and applies no scoped CSS, so these pin what it can: the
+  // elements a narrow chip shrinks and keeps, and the rules that say which is which.
+  // That the rules cut the right thing at 390px and 470px is what the MR's screenshots
+  // show, and only they do: whether an ellipsis is drawn, and whether a time is clipped.
+  const rule = (selector) => chipSource.match(new RegExp(`${selector}\\s*\\{([^}]*)\\}`))?.[1] || ''
+
+  it('puts the words and the time in separate elements, reading as one label', () => {
+    const wrapper = mountPane(ActivityChip, { activity: work('working', { seconds: 725 }), sessionId: 's-1' })
+    const chip = wrapper.get('[data-testid="activity-chip"]')
+    expect(chip.get('.activity-label .activity-words').text()).toBe('Working')
+    expect(chip.get('.activity-label .activity-time').text()).toBe('12m 05s')
+    expect(chip.text()).toBe('Working 12m 05s')
+    expect(chip.attributes('aria-label')).toBe('Working 12m 05s')
     wrapper.unmount()
+  })
+
+  it.each([
+    [work('waiting', { waiting_on: 'approval' }), 'Waiting for approval'],
+    [work('unknown', { reason: 'unconfirmed' }), 'Activity unknown'],
+  ])('has only words, and no time element, for %j', (activity, words) => {
+    const wrapper = mountPane(ActivityChip, { activity, sessionId: 's-1' })
+    expect(wrapper.get('.activity-words').text()).toBe(words)
+    expect(wrapper.find('.activity-time').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('lets the words shrink to an ellipsis', () => {
+    const words = rule('\\.activity-words')
+    expect(words).toMatch(/text-overflow:\s*ellipsis/)
+    expect(words).toMatch(/white-space:\s*nowrap/)
+    expect(words).toMatch(/overflow:\s*hidden/)
+    expect(words).toMatch(/min-width:\s*0/)
+    // The chain between the chip and the words must be able to shrink, or the chip's own
+    // clipping cuts the label first: Vuetify's content wrapper is `min-width: auto`.
+    expect(rule('\\.activity-label')).toMatch(/min-width:\s*0/)
+    expect(chipSource).toMatch(/\.activity-chip\s+:deep\(\.v-chip__content\)\s*\{[^}]*min-width:\s*0/)
+    expect(rule('\\.activity-chip')).toMatch(/max-width:\s*100%/)
+  })
+
+  it('keeps the time out of any cut: laid out first on a one-line window, so only the words can wrap out of sight', () => {
+    const label = rule('\\.activity-label')
+    expect(label).toMatch(/flex-wrap:\s*wrap/)
+    expect(label).toMatch(/flex-direction:\s*row-reverse/)
+    expect(label).toMatch(/overflow:\s*hidden/)
+    expect(label).toMatch(/height:\s*1\.25em/)
+    expect(label).toMatch(/line-height:\s*1\.25\s*;/)
+    expect(rule('\\.activity-time')).toMatch(/order:\s*-1/)
+    // And never shrinkable on its own: nothing in its rule gives it a way to be narrower.
+    expect(rule('\\.activity-time')).not.toMatch(/overflow|text-overflow|flex(-shrink)?:\s*[1-9]/)
+  })
+})
+
+describe.each([
+  [{ state: 'working', seconds: 725 }, 'Working', '12m 05s'],
+  [{ state: 'working', seconds: 5430 }, 'Working', '1h 30m'],
+  [{ state: 'idle', seconds: 240 }, 'Idle', '4m'],
+  [{ state: 'waiting', waiting_on: 'input' }, 'Waiting for input', null],
+  [{ state: 'working' }, 'Working', null],
+])('activityView %j', (workPart, words, time) => {
+  it(`reads ${words}${time ? ` then ${time}` : ''}, and the label is the two together`, () => {
+    const view = activityView({ work: { source: 'claude', ...workPart } })
+    expect(view.words).toBe(words)
+    expect(view.time).toBe(time)
+    expect(view.label).toBe(time ? `${words} ${time}` : words)
   })
 })
 
@@ -249,24 +303,28 @@ describe('the run row', () => {
   })
 })
 
-describe('above the assistant input', () => {
+describe('on the assistant send row', () => {
   const workspace = { id: 'alpha', name: 'Alpha', color: 'Blue' }
 
   beforeEach(() => {
     fetchAssistantHistory.mockResolvedValue({ session: 's-alpha', messages: [], total: 0, cursor: 0, live: true, sessions: [], history: { conversation: 'c-1' } })
   })
 
-  it('sits in the composer, before the field, while the assistant runs', async () => {
+  it('sits on the send row, beside send and not on a row of its own, while the assistant runs', async () => {
     fetchAssistant.mockResolvedValue({
       running: true, lifecycle: 'running', session_id: 's-alpha', activity: work('waiting', { waiting_on: 'input' }),
     })
     const wrapper = mountPane(AssistantChat, { workspace, mood: 'idle', moodReason: 'idle' })
     await vi.waitFor(async () => { await flushPromises(); expect(wrapper.find('.composer').exists()).toBe(true) })
-    const composer = wrapper.get('.composer')
-    const chip = composer.get('.composer-above [data-testid="activity-chip"]')
+    const row = wrapper.get('.composer .send-row')
+    const chip = row.get('.composer-status [data-testid="activity-chip"]')
     expect(chip.text()).toBe('Waiting for input')
-    const order = [...composer.element.querySelectorAll('.composer-above, .v-textarea')]
-    expect(order[0].classList.contains('composer-above')).toBe(true)
+    const order = [...row.element.children].map((el) => (
+      el.classList.contains('composer-status') ? 'chip' : el.getAttribute('aria-label')))
+    expect(order.at(-2)).toBe('chip')
+    expect(order.at(-1)).toBe('send to this session')
+    expect(row.find('.v-spacer').exists()).toBe(false)
+    expect(wrapper.find('.composer-above').exists()).toBe(false)
     wrapper.unmount()
   })
 

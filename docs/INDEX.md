@@ -247,7 +247,7 @@ What a live session's harness is doing: working, waiting, idle or unknown:
 - The activity file a drop-in harness writes, and how the UI renders the value
 
 **Best for**: Adding activity reporting to a harness, or knowing what the chip
-above the assistant's input means.
+on the assistant's send row means.
 
 ---
 

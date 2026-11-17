@@ -346,12 +346,16 @@ or the reading changes.
 
 The chip appears in three places:
 
-- above the assistant's input, through `Chat.vue`'s `composer-above` slot, while
-  the assistant runs;
-- in the run row's facts line, for live sessions;
+- on the assistant composer's send row, beside send, through `Chat.vue`'s
+  `composer-status` slot, while the assistant runs;
+- in the run row's facts line, for live sessions, after the run's own status chip;
 - in the run drawer's session card, for live sessions.
 
-It truncates instead of wrapping at narrow width.
+The older "idle 23m" text, the time since the terminal last drew output, is shown on
+the row and in the drawer only where there is no chip or the chip reads "Activity
+unknown". Beside a chip that names a state it would be a second idle measurement.
+
+It truncates instead of wrapping at narrow width: words alone end in an ellipsis, and a label with a duration drops the words that do not fit whole, so the duration is never cut to a shorter number.
 
 The fleet mood (`web/src/ratchet.js`) and the stall attention do not read this
 value.

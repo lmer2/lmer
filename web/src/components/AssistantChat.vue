@@ -357,7 +357,7 @@ onBeforeUnmount(() => {
           :agent-label="assistantName"
           @replying="emit('replying', $event)"
         >
-          <template v-if="running" #composer-above>
+          <template v-if="running" #composer-status>
             <ActivityChip :activity="status?.activity" :session-id="status?.session_id" />
           </template>
           <!-- The slot keeps its width without the bell, so the text never reflows.

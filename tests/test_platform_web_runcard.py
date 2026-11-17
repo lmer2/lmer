@@ -172,6 +172,8 @@ CHIP_VARIANTS = {
     'v-if="driver"': "outlined",
     # A setting the operator chose for the run (issue 458), like the preset.
     'v-if="run.muted"': "outlined",
+    # What the run records about itself: a quiet chip at the activity chip's size.
+    'class="run-status"': "tonal",
     'v-for="port in run.ports"': "outlined",
 }
 
@@ -224,7 +226,7 @@ def _quiet_row():
     line is a line, so everything in it is one text size and one emphasis.
     """
     template = _template()
-    start = template.index('<div class="d-flex flex-wrap ga-3 text-body-small')
+    start = template.index('<div class="d-flex flex-wrap align-center ga-3 text-body-small')
     return template[start:template.index("</div>", start)]
 
 
@@ -1347,63 +1349,65 @@ def test_the_row_says_what_the_run_records_about_itself():
     The chip is the *derived* state, and deriving it puts liveness first by design
     (spec D24): a live session is ``running`` whatever its state.yaml says. That is
     the right verdict and it is also how a row can read perfectly healthy while the
-    record it was derived from says something else entirely — which nothing in the
-    listing could show, because the committed status reached the payload and then
-    rendered nowhere.
+    record it was derived from says something else entirely.
 
-    It is labelled with the field it is: ``in-progress`` on its own, under a chip
-    reading ``running``, is two state-shaped words and no way to tell which is the
-    platform's and which is the run's. Same argument the identity line makes with its
-    icons.
-
-    The *phase* used to be joined onto this value and is not any more — the operator
-    asked for it plainly (2026-07-29) and it went up to the identity line, where the
-    test below pins it. The status is what is left here, and it is the half the
-    argument was always about: it is the value that contradicts the chip.
+    It is a chip with an icon and the word, so it reads without colour
+    and without a label spelled in front of it: the icon and the chip's own place
+    in the line say whose word it is.
     """
     row = _quiet_row()
-    assert "{{ committed }}" in row, (
+    assert "{{ recorded.label }}" in row, (
         "the dimmed line no longer carries what the run says about itself, so the "
         "listing shows only the state the platform derived"
     )
-
-    binding = _binding("committed")
-    assert "props.run.status" in binding, (
-        "the run's own account of itself ignores props.run.status"
+    assert ':prepend-icon="recorded.icon"' in row, (
+        "the run's own status has no icon, so it is told apart by its word alone"
     )
-    assert "status: " in binding, (
-        "the status is rendered bare; beside a state chip an unlabelled word is "
-        "indistinguishable from the state itself"
+    assert "`status: " not in _read(RUN_CARD), (
+        "the status is spelled with a label in front of it again, beside a chip that "
+        "already says what it is"
+    )
+
+    binding = _binding("recorded")
+    assert "statusView(props.run.status)" in binding, (
+        "the run's own account of itself ignores props.run.status"
     )
 
 
 def test_the_runs_own_words_stay_subordinate_to_the_state_chip():
     """Two state-shaped things in one row, and only one of them may win the glance.
 
-    The chip is the signal — the row exists to answer "which run needs me" — so the
-    committed record goes in the dimmed line *below* the identity, at that line's
-    size and emphasis, and never in a chip of its own. A second chip beside the
-    first would make the eye arbitrate between two words that disagree on purpose;
-    dimmed and small, the disagreement is there to read once the chip has made you
-    look.
+    The chip is the signal, so the committed record goes in the dimmed line *below*
+    the identity, as a chip at the activity chip's size and in its style: small,
+    tonal and unpainted. Painted or larger, it would make the eye arbitrate between
+    two words that disagree on purpose.
     """
     template = _template()
-    assert "committed" not in _first_row(), (
+    assert "recorded" not in _first_row(), (
         "the run's own status shares the signal's flex line, where it both competes "
         "with the state chip and can wrap it away from the name"
     )
-    assert template.index("toneColor(meta.tone)") < template.index("{{ committed }}"), (
+    assert template.index("toneColor(meta.tone)") < template.index("{{ recorded.label }}"), (
         "the committed record is read before the state chip"
     )
-    assert template.index("{{ run.taskdef }}") < template.index("{{ committed }}"), (
+    assert template.index("{{ run.taskdef }}") < template.index("{{ recorded.label }}"), (
         "the committed record sits above what the run IS; it is the detail you read "
         "after deciding to look at a row, not the thing that identifies it"
     )
 
     row = _quiet_row()
-    assert "<v-chip" not in row, (
-        "the run's own status is a chip now, so the row has two state-shaped chips "
-        "and the derived one no longer obviously wins"
+    chip = re.search(r"<v-chip\b[^>]*class=\"run-status\"[^>]*>", row, re.S)
+    assert chip, "the run's own status is not the chip in the dimmed line"
+    for same_as_activity in ('size="x-small"', 'variant="tonal"', "label"):
+        assert same_as_activity in chip.group(0), (
+            f"the status chip lost {same_as_activity}, which the activity chip beside "
+            "it has"
+        )
+    assert "color=" not in chip.group(0), (
+        "the run's own status is painted; colour in this row is urgency"
+    )
+    assert row.index("run-status") < row.index("<ActivityChip"), (
+        "the status chip does not come before the activity chip"
     )
     opening = row[:row.index(">") + 1]
     for quiet in ("text-body-small", "text-medium-emphasis"):
@@ -1417,31 +1421,21 @@ def test_a_run_that_has_recorded_nothing_renders_nothing():
     """The common case: null, and no slot held open for it.
 
     A session in its first seconds has no state.yaml at all, and a run dir can exist
-    before anything is written into it — so a placeholder, or a separator with
-    nothing on one side of it, would be on the row far more often than the values
-    are. The join is in the binding and the template interpolates it whole, which is
-    what makes a stray "· " unrepresentable rather than merely absent today.
+    before anything is written into it — so a placeholder would be on the row far
+    more often than the value is.
     """
     text = _read(RUN_CARD)
-    assert text.count('v-if="committed"') == 1, (
-        "the line is drawn by something other than whether there is anything to "
+    assert text.count('v-if="recorded"') == 1, (
+        "the chip is drawn by something other than whether there is anything to "
         "say, so a run that recorded nothing still pays for it"
     )
-
-    binding = _binding("committed")
-    assert ": null" in binding, (
-        "a run that has recorded no status gets '' or 'status: undefined' rather "
-        "than null; the value a listing tests has to be the value it renders"
+    status = _read(WEB / "src" / "status.js")
+    assert "return null" in status, (
+        "a run that has recorded no status gets a view rather than null; the value "
+        "a listing tests has to be the value it renders"
     )
-
-    element = re.search(
-        r'<span\b[^>]*v-if="committed"[^>]*>\{\{ committed \}\}</span>',
-        _quiet_row(), re.S,
-    )
-    assert element, (
-        "the committed record is not one span rendering the joined value; a "
-        "separator or a label spelled in the template can outlive the part it "
-        "belongs to, which is how an empty '·' ends up on a bootstrapping run"
+    assert re.search(r'<v-chip\b[^>]*v-if="recorded"', _quiet_row(), re.S), (
+        "the status chip is not the one element drawn by whether the run recorded one"
     )
 
 
@@ -1614,7 +1608,8 @@ def test_the_idle_reading_stays_subordinate_to_the_state_chip():
         "the idle reading is read before the state chip"
     )
     row = _quiet_row()
-    assert "<v-chip" not in row, "the idle reading became a chip"
+    span = re.search(r'<span\b[^>]*v-if="showIdle"[^>]*>\{\{ idle \}\}</span>', row, re.S)
+    assert span and "<v-chip" not in span.group(0), "the idle reading became a chip"
     for quiet in ("text-body-small", "text-medium-emphasis"):
         assert quiet in row[:row.index(">") + 1]
 
@@ -1628,8 +1623,9 @@ def test_a_session_that_reports_no_idleness_renders_nothing():
     "idle 0s" — which would say the harness had just done something.
     """
     text = _read(RUN_CARD)
-    assert text.count('v-if="idle"') == 1, (
-        "the span is drawn by something other than whether there is a reading"
+    assert text.count('v-if="showIdle"') == 1, (
+        "the span is drawn by something other than whether there is a reading and "
+        "the activity chip has nothing to say"
     )
 
     binding = _binding("idle")
@@ -1638,7 +1634,7 @@ def test_a_session_that_reports_no_idleness_renders_nothing():
         "listing tests is no longer the value it renders"
     )
     element = re.search(
-        r'<span\b[^>]*v-if="idle"[^>]*>\{\{ idle \}\}</span>', _quiet_row(), re.S,
+        r'<span\b[^>]*v-if="showIdle"[^>]*>\{\{ idle \}\}</span>', _quiet_row(), re.S,
     )
     assert element, (
         "the idle reading is not one span rendering the whole label; a word spelled "

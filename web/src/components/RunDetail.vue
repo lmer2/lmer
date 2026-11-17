@@ -238,21 +238,16 @@ const status = computed(() => [
   props.run.stop_reason && `(${props.run.stop_reason})`,
 ].filter(Boolean).join(' ') || null)
 
-// How long the live session's harness has been quiet (T95), in the fleet row's
-// words and from the daemon's own measurement — one monotonic clock in the process
-// that saw the output (lmer_cli.supervisor), so nothing about this device's clock
-// can turn a busy session into an idle-looking one. The row already says it; this
-// view is where the operator lands from that row, and having to go back to the
-// list to find out whether the session is still doing anything is the trip the
-// fleet view exists to save.
-//
-// Absent renders nothing, and absent is ordinary: a session the platform cannot
-// reach and one whose image predates the fact both report nothing rather than an
-// idle of zero, which would read as "just did something".
+// Time since the session's terminal last drew anything, from the daemon's own
+// monotonic clock (see the fleet row). Shown only where the activity chip cannot
+// speak: while it reads "Activity unknown". Beside a chip that says "Idle 8s" it
+// would be a second idle measurement of something else.
 const idle = computed(() => {
   const label = duration(props.run.session?.activity?.idle_seconds)
   return label ? `idle ${label}` : null
 })
+const chipBlind = ref(false)
+const showIdle = computed(() => !!idle.value && (!props.run.live || chipBlind.value))
 
 // The issue/PR/MR the target names, in the words the fleet row already uses: a
 // run gets talked about as "MR #164", and that is also what fits a header line
@@ -1019,23 +1014,19 @@ async function forget() {
                 class="mt-3"
               />
 
-              <!-- How long the harness has been quiet (T95), in the fleet row's
-                   idiom: dimmed, subordinate, no chip and no colour. The state
-                   above is derived with liveness first (spec D24), so while the
-                   run is non-terminal it reads "running" from the moment a
-                   session starts until it exits — a session that finished its
-                   work and is sitting at its prompt looks exactly like one that
-                   is working, and this is the line that tells them apart. The tooltip is the moment the container
-                   dated the output to, because a rendered age would depend on
-                   this device's clock. Nothing at all when there is no reading. -->
-              <!-- The harness's own activity; the line below is output. -->
               <div v-if="run.live" class="mt-3">
-                <ActivityChip :activity="run.session?.activity" :session-id="run.session?.id" />
+                <ActivityChip
+                  :activity="run.session?.activity"
+                  :session-id="run.session?.id"
+                  @blind="chipBlind = $event"
+                />
               </div>
               <div
-                v-if="idle"
+                v-if="showIdle"
                 class="text-body-small text-medium-emphasis mt-2"
-                :title="session.activity?.last_output_at || ''"
+                :title="session.activity?.last_output_at
+                  ? `time since the terminal last drew output, at ${session.activity.last_output_at}`
+                  : 'time since the terminal last drew output'"
               >{{ idle }}</div>
             </v-card-text>
           </v-card>
