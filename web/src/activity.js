@@ -48,6 +48,9 @@ export function elapsedLabel(seconds) {
 }
 
 // `seconds` is passed separately so a caller can tick it forward between polls.
+// `label` is always `words` followed by a space and `time` when there is one; they are
+// returned apart so a chip too narrow for all of it can give up the words and keep the
+// time, which a cut label would show as a smaller number.
 export function activityView(activity, seconds = activity?.work?.seconds) {
   const work = activity?.work
   const source = work?.source ? ` Reported by ${work.source}.` : ''
@@ -56,6 +59,7 @@ export function activityView(activity, seconds = activity?.work?.seconds) {
       const elapsed = elapsedLabel(seconds)
       return {
         state: 'working', icon: mdiProgressClock,
+        words: 'Working', time: elapsed,
         label: elapsed ? `Working ${elapsed}` : 'Working',
         title: `The harness is working${elapsed ? ` and has been for ${elapsed}` : ''}.${source}`,
       }
@@ -64,6 +68,7 @@ export function activityView(activity, seconds = activity?.work?.seconds) {
       const on = work.waiting_on === 'approval' ? 'approval' : work.waiting_on === 'input' ? 'input' : null
       return {
         state: 'waiting', icon: mdiAccountClockOutline,
+        words: on ? `Waiting for ${on}` : 'Waiting', time: null,
         label: on ? `Waiting for ${on}` : 'Waiting',
         title: `The harness is waiting${on ? ` for ${on}` : ''}${elapsedLabel(seconds) ? ` (${elapsedLabel(seconds)})` : ''}.${source}`,
       }
@@ -72,6 +77,7 @@ export function activityView(activity, seconds = activity?.work?.seconds) {
       const quiet = duration(seconds)
       return {
         state: 'idle', icon: mdiPauseCircleOutline,
+        words: 'Idle', time: quiet || null,
         label: quiet ? `Idle ${quiet}` : 'Idle',
         title: `The harness is idle at its prompt.${source}`,
       }
@@ -79,6 +85,7 @@ export function activityView(activity, seconds = activity?.work?.seconds) {
     default:
       return {
         state: 'unknown', icon: mdiHelpCircleOutline,
+        words: 'Activity unknown', time: null,
         label: 'Activity unknown',
         // No value at all is a missing reading; a value without a reason is a
         // session that does not report.

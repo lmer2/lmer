@@ -1,6 +1,6 @@
 <script setup>
-// One chip for a live session's harness activity: above the assistant's
-// input, and on the run row and drawer. Icon and words carry the state, so it reads
+// One chip for a live session's harness activity: on the assistant's send row,
+// and on the run row and drawer. Icon and words carry the state, so it reads
 // without colour; neutral like the status strip, because colour in this UI is
 // urgency and no activity state has been decided to be urgent.
 //
@@ -26,6 +26,11 @@ const props = defineProps({
   sessionId: { type: String, default: null },
   size: { type: String, default: 'small' },
 })
+
+// Whether the chip is reading "Activity unknown", which only the chip knows: it
+// lapses to unknown on its own clock, so a parent cannot work it out from the reading
+// it passed in.
+const emit = defineEmits(['blind'])
 
 const reading = ref(null)
 const readingSession = ref(undefined)
@@ -84,6 +89,8 @@ const view = computed(() => {
   }
   return activityView(reading.value, seconds.value)
 })
+
+watch(() => view.value.state === 'unknown', (blind) => emit('blind', blind), { immediate: true })
 </script>
 
 <template>
@@ -98,20 +105,50 @@ const view = computed(() => {
     label
     data-testid="activity-chip"
   >
-    <span class="activity-label">{{ view.label }}</span>
+    <span class="activity-label">
+      <span class="activity-words">{{ view.words }}</span>
+      <span v-if="view.time" class="activity-time">{{ ` ${view.time}` }}</span>
+    </span>
   </v-chip>
 </template>
 
 <style scoped>
-/* Truncate rather than wrap: above a phone-width composer a two-line chip would
-   push the input down every time the label changed. */
+/* Truncate rather than wrap: in the send row a two-line chip would push the input
+   down every time the label changed.
+
+   Two things cut a label, and Vuetify's content wrapper is why the first one used to
+   show no ellipsis: it is a flex item with `min-width: auto`, so it would not shrink
+   below its text and the chip's own `overflow: hidden` cut the label instead. Letting
+   it shrink makes the ellipsis apply, so words alone end in one.
+
+   A time must never be cut, since "12m" cut short reads as "1". So the label is a
+   one-line window on a wrapping row, with the time laid out first: when the words
+   cannot fit whole beside the time they wrap onto a second line, which the window
+   hides, and what is left is the icon and the time. */
 .activity-chip {
   max-width: 100%;
   min-width: 0;
 }
+.activity-chip :deep(.v-chip__content) {
+  min-width: 0;
+}
 .activity-label {
+  display: flex;
+  flex-direction: row-reverse;
+  flex-wrap: wrap;
+  min-width: 0;
+  height: 1.25em;
+  line-height: 1.25;
+  overflow: hidden;
+}
+.activity-words {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.activity-time {
+  order: -1;
+  white-space: pre;
 }
 </style>

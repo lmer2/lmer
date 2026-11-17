@@ -537,15 +537,15 @@ function uploadUrl(name, message) {
 const served = computed(() => messages.value.filter((message) => !message.blip))
 
 const presented = computed(() => {
-  let shown
+  let inScope
   if (props.view === 'session') {
-    shown = showInjected.value
+    inScope = showInjected.value
       ? served.value
       : served.value.filter((message) => message.kind === 'said')
   } else {
-    shown = served.value.filter((message) => inView(props.view, message))
+    inScope = served.value.filter((message) => inView(props.view, message))
   }
-  const rows = props.assistantHistory ? historyWithoutOutboundCopies(shown) : withoutOutboundCopies(shown)
+  const rows = props.assistantHistory ? historyWithoutOutboundCopies(inScope) : withoutOutboundCopies(inScope)
   return rows.map((message) => ({
     ...message,
     // A private send is drawn from `private`: its text is instructions for the agent.
@@ -564,6 +564,10 @@ function emptyWrapper(message) {
 
 const visible = computed(() => presented.value.filter((message) => !emptyWrapper(message)))
 const wrappers = computed(() => presented.value.filter(emptyWrapper))
+
+// `total` is what the server counted, blips included; only the ones loaded here
+// can be taken off it.
+const shown = computed(() => Math.max(0, total.value - messages.value.filter((m) => m.blip).length))
 
 const hiddenCount = computed(
   () => served.value.length - served.value.filter((m) => m.kind === 'said').length,
@@ -905,7 +909,7 @@ function comparable(text) {
 function settlePending() {
   if (!pending.value.length) return
   const said = messages.value.filter(
-    (message) => message.role === 'user' && message.kind === 'said',
+    (message) => message.role === 'user' && message.kind === 'said' && !message.blip,
   )
   pending.value = pending.value.filter((item) => {
     const words = comparable(item.text)
@@ -1443,7 +1447,7 @@ watch(rendererLoaded, () => {
   if (following.value) stickToBottom()
 }, { flush: 'post' })
 
-defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => composerMode.value === 'send') })
+defineExpose({ total: shown, canLoadEarlier, loadEarlier, composerOpen: computed(() => composerMode.value === 'send') })
 </script>
 
 <template>
@@ -1455,9 +1459,9 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
           reading the transcript…
         </span>
         <span
-          v-else-if="total && !fill"
+          v-else-if="shown && !fill"
           class="text-body-small text-medium-emphasis"
-        >{{ total }} messages<template v-if="assistantHistory"> loaded</template><template v-else-if="spansSessions"> across {{ sessions.length }} sessions</template></span>
+        >{{ shown }} messages<template v-if="assistantHistory"> loaded</template><template v-else-if="spansSessions"> across {{ sessions.length }} sessions</template></span>
         <!-- The conversation view says what it leaves out and where the switch
              is; the transcript view says why the muted rows look the way they do. -->
         <span
@@ -1871,12 +1875,6 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
             </div>
           </div>
 
-          <!-- What the session's harness is doing, right where the operator is about
-               to type to it. A slot so the pane that knows the session
-               decides what goes here; the run view's composer has no chip. -->
-          <div v-if="$slots['composer-above']" class="composer-above mt-3">
-            <slot name="composer-above" />
-          </div>
           <v-textarea
             v-model="draft"
             :disabled="sending"
@@ -1958,7 +1956,13 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
                 ><span class="private-label">private</span></v-btn>
               </template>
             </v-tooltip>
-            <v-spacer />
+            <v-spacer v-if="!$slots['composer-status']" />
+            <!-- What the session's harness is doing, beside the send it is about to
+                 receive. A slot, so the pane that knows the session decides what goes
+                 here; the run view's composer has none. It takes the spacer's place. -->
+            <span v-if="$slots['composer-status']" class="composer-status">
+              <slot name="composer-status" />
+            </span>
             <v-btn
               :prepend-icon="mdiSend"
               :loading="sending"
@@ -2216,6 +2220,21 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
   .private-button :deep(.v-btn__prepend) {
     margin-inline: 0;
   }
+}
+
+/* Takes the row's spare width (the spacer's job) and holds the chip to its end, beside
+   send. The basis is fixed, so the label never decides where the row wraps: a flex
+   container breaks lines by each item's basis, and a basis taken from the label
+   would flip the row between one line and two, moving the input, whenever the label
+   changed. Within its line the chip grows into what is left and truncates when that is
+   short of its label. It does not shrink below the basis, which is room for the icon
+   and a time such as "12m 06s", the part of the label that must not be cut. */
+.composer-status {
+  display: flex;
+  flex: 1 0 5.5rem;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
 }
 
 .composer-drop {

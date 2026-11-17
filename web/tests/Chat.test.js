@@ -4,7 +4,7 @@ import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 import Chat from '../src/components/Chat.vue'
-import { fetchSessionMessages } from '../src/api.js'
+import { fetchSessionMessages, sendSessionInput } from '../src/api.js'
 import { deferred, mountPane } from './mount.js'
 import { chatScrollLongMessages, chatTintOperator } from '../src/operatorChat.js'
 import { blend, contrastRatio, projectColors } from '../src/projects.js'
@@ -673,4 +673,33 @@ it('caps a long message only while scrolling long messages is on', async () => {
     chatScrollLongMessages.value = false
     wrapper.unmount()
   }
+})
+
+it('counts only the messages it shows, not the hidden connector blips among them', async () => {
+  const wrapper = await open([
+    turn({ id: 'a', seq: 0, text: 'First', tools: [] }),
+    turn({ id: 'b', seq: 1, role: 'system', text: 'slack connector delivery is retrying after an error', tools: [], blip: true }),
+    turn({ id: 'c', seq: 2, role: 'system', text: 'slack connector delivery recovered', tools: [], blip: true }),
+    turn({ id: 'd', seq: 3, text: 'Last', tools: [] }),
+  ])
+  expect(wrapper.findAll('.turn')).toHaveLength(2)
+  expect(wrapper.text()).toContain('2 messages')
+  expect(wrapper.text()).not.toContain('4 messages')
+  expect(wrapper.vm.total).toBe(2)
+})
+
+it('does not settle a pending operator bubble on a hidden blip that carries its words', async () => {
+  const words = 'Please look at this'
+  const blip = turn({ id: 'blip', seq: 0, role: 'user', text: words, tools: [], blip: true })
+  fetchSessionMessages.mockResolvedValue({ messages: [], total: 0, cursor: 0, live: true })
+  sendSessionInput.mockResolvedValue({ sent: true })
+  const wrapper = mountPane(Chat, { sessionId: 's-blip' })
+  await flushPromises()
+  await wrapper.get('textarea').setValue(words)
+  fetchSessionMessages.mockResolvedValue({ messages: [blip], total: 1, cursor: 1, live: true })
+  await wrapper.findAll('button').find((button) => button.text().trim() === 'send').trigger('click')
+  await flushPromises()
+  // The blip is never drawn, so the one bubble on screen is the operator's own, still waiting.
+  expect(wrapper.findAll('.turn').filter((row) => row.text().includes(words))).toHaveLength(1)
+  wrapper.unmount()
 })
