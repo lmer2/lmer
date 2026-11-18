@@ -25,12 +25,15 @@ else
     echo "⚠️  No .claude.json found"
 fi
 
-# Pre-trust the workspace so claude's folder-trust dialog (and, for a config
-# we have to seed, its first-run onboarding) never blocks the session (#415).
-# claude inherits this script's cwd, so that is the path it will key trust on.
-# shellcheck source=./claude-trust.sh
-source "$(dirname "$0")/claude-trust.sh"
-claude_pretrust_workspace "$CLAUDE_CONFIG_FILE" "$(pwd -P)"
+# claude_add_dir_chain / claude_pretrust_workspace (#415, #716). The legacy
+# image-baked copy (/home/developer/claude-runner.sh) has no sibling helper.
+CLAUDE_TRUST_HELPER="$(dirname "$0")/claude-trust.sh"
+if [ -f "$CLAUDE_TRUST_HELPER" ]; then
+    # shellcheck source=./claude-trust.sh
+    source "$CLAUDE_TRUST_HELPER"
+else
+    echo "⚠️  claude-trust.sh not found beside claude-runner.sh; claude gets no --add-dir and no folder pre-trust"
+fi
 
 # Check statsig directory
 if [ -d "$HOME/.claude/statsig" ]; then
@@ -119,57 +122,42 @@ exit(0 if data.get('project', {}).get('name') in ('lmer', 'lmer-cli') else 1)
         else
             echo "✅ lmer_cli resolves to $RESOLVED_LMER"
         fi
-
-        # No --add-dir: Claude only sees /workspace (the development checkout)
-        EXTRA_ARGS=""
     fi
 fi
 
-# Check for global LMER installation first
+# Folders claude gets with --add-dir. The roots are hardcoded here and only
+# here; claude_add_dir_chain takes them as parameters so tests can reach every
+# branch.
 LMER_GLOBAL_DIR="${LMER_GLOBAL_DIR:-/home/developer/.lmer}"
-if [ "$LMER_SELF_DEV" = "1" ]; then
-    # Self-dev path already handled above; skip the normal --add-dir chain
-    true
-elif [ -d "$LMER_GLOBAL_DIR" ]; then
-    echo "✅ Global LMER installation found at $LMER_GLOBAL_DIR"
-    EXTRA_ARGS="--add-dir $LMER_GLOBAL_DIR"
-    CLAUDE_GLOBAL_AGENT_FILES="$LMER_GLOBAL_DIR/agent-files/claude"
-elif [ -d "/Agents/global" ]; then
-    echo "✅ Global rules mounted at /Agents/global"
-    # Add --add-dir for global rules so Claude can access them
-    EXTRA_ARGS="--add-dir /Agents/global"
-    CLAUDE_GLOBAL_AGENT_FILES="/Agents/global/agent-files/claude"
-elif [ -d "/workspace" ] && [ -f "/workspace/AGENTS.md" ]; then
-    echo "✅ Global rules found at /workspace"
-    EXTRA_ARGS="--add-dir /workspace"
+ADD_DIRS=()
+ADD_DIR_BRANCH="none"
+if declare -F claude_add_dir_chain >/dev/null; then
+    claude_add_dir_chain "$LMER_SELF_DEV" "$LMER_GLOBAL_DIR" /Agents/global /workspace
+fi
+EXTRA_ARGS=""
+for add_dir in "${ADD_DIRS[@]}"; do
+    EXTRA_ARGS="$EXTRA_ARGS --add-dir $add_dir"
+done
 
-    if [ -d "/Agents/global" ]; then
-        EXTRA_ARGS="$EXTRA_ARGS --add-dir /Agents/global"
-        CLAUDE_GLOBAL_AGENT_FILES="/Agents/global/agent-files/claude"
-    fi
+if [ "$ADD_DIR_BRANCH" = "workspace" ] && [ $# -eq 0 ]; then
+    echo ""
+    echo "🚨 Global rules loaded at /Agents/global/AGENTS.md"
+    echo ""
+    echo "📖 Quick commands:"
+    echo "  📋 rgr        - Read all global rules"
+    echo "  🔀 rgr-git    - Read git rules only"
+    echo "  🧪 rgr-test   - Read testing rules only"
+    echo "  ✨ rgr-code   - Read code quality rules only"
+    echo ""
+    echo "💡 Start with: rgr"
+    echo ""
+fi
 
-    # If no arguments provided (interactive mode), remind about rules
-    if [ $# -eq 0 ]; then
-        echo ""
-        echo "🚨 Global rules loaded at /Agents/global/AGENTS.md"
-        echo ""
-        echo "📖 Quick commands:"
-        echo "  📋 rgr        - Read all global rules"
-        echo "  🔀 rgr-git    - Read git rules only"
-        echo "  🧪 rgr-test   - Read testing rules only"
-        echo "  ✨ rgr-code   - Read code quality rules only"
-        echo ""
-        echo "💡 Start with: rgr"
-        echo ""
-    fi
-else
-    echo "⚠️  Global rules not mounted, but ensuring access to /Agents/global if available"
-    if [ -d "/Agents/global" ]; then
-        EXTRA_ARGS="--add-dir /Agents/global"
-        CLAUDE_GLOBAL_AGENT_FILES="/Agents/global/agent-files/claude"
-    else
-        EXTRA_ARGS=""
-    fi
+# Trust claude's cwd (it inherits this script's) and every folder added above,
+# in one write, so neither the folder-trust dialog nor 2.1.326's add-dir prompt
+# blocks the session. Never "$@": only folders the runner chose.
+if declare -F claude_pretrust_workspace >/dev/null; then
+    claude_pretrust_workspace "$CLAUDE_CONFIG_FILE" "$(pwd -P)" "${ADD_DIRS[@]}"
 fi
 
 # ── Lay out commands, skills, agents, output styles, settings under ~/.claude ──

@@ -1,11 +1,14 @@
-"""Tests for the workspace pre-trust helper (issue #415).
+"""Tests for the folder pre-trust helpers (issues #415, #716).
 
 Claude Code keys folder trust per resolved project path in ~/.claude.json.
 The container's path is never the host path the user trusted, so lmer injects
-the entry itself at every session start. These tests cover the helper directly
-and its wiring into claude-runner.sh.
+the entry itself at every session start — for claude's cwd and, since Claude
+Code 2.1.326 prompts for them too, every folder the runner adds with
+--add-dir. These tests cover the helpers directly and their wiring into
+claude-runner.sh.
 """
 import json
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -18,12 +21,34 @@ HELPER = REPO_ROOT / "libexec" / "claude-trust.sh"
 RUNNER = REPO_ROOT / "libexec" / "claude-runner.sh"
 
 
-def _pretrust(config: Path, workspace: str) -> subprocess.CompletedProcess:
+def _pretrust(config: Path, workspace: str, *add_dirs: str) -> subprocess.CompletedProcess:
     """Source the helper and run claude_pretrust_workspace against a temp config."""
-    script = f'source "{HELPER}"\nclaude_pretrust_workspace "{config}" "{workspace}"\n'
+    script = f'source "{HELPER}"\nclaude_pretrust_workspace "$@"\n'
     return subprocess.run(
-        ["bash", "-c", script], capture_output=True, text=True, timeout=30
+        ["bash", "-c", script, "pretrust", str(config), workspace, *add_dirs],
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
+
+
+def _chain(self_dev: str, global_dir, agents_dir, workspace_dir) -> dict:
+    """Run claude_add_dir_chain and return what it decided."""
+    script = (
+        f'source "{HELPER}"\n'
+        'CLAUDE_GLOBAL_AGENT_FILES="unset-by-chain"\n'
+        'claude_add_dir_chain "$@" >/dev/null\n'
+        'printf "%s\\n" "$ADD_DIR_BRANCH" "$CLAUDE_GLOBAL_AGENT_FILES" "${ADD_DIRS[@]}"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", script, "chain", self_dev, str(global_dir), str(agents_dir), str(workspace_dir)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    branch, agent_files, *dirs = result.stdout.splitlines()
+    return {"branch": branch, "agent_files": agent_files, "dirs": dirs}
 
 
 def test_seeds_config_when_absent(tmp_path):
@@ -233,7 +258,260 @@ def test_runner_merges_existing_config(tmp_path):
 
 
 def test_runner_sources_the_helper():
-    """Source guard: the wiring is what makes the helper reach a session."""
+    """Source guard: the wiring is what makes the helper reach a session.
+
+    The end-to-end test below can only reach the add-dir branches outside a
+    self-dev container, so the hand-off from chain to pre-trust is pinned here
+    too.
+    """
     runner = RUNNER.read_text()
     assert "claude-trust.sh" in runner
-    assert "claude_pretrust_workspace" in runner
+    assert "claude_add_dir_chain " in runner
+    assert 'claude_pretrust_workspace "$CLAUDE_CONFIG_FILE" "$(pwd -P)" "${ADD_DIRS[@]}"' in runner
+    assert '--add-dir $add_dir' in runner
+
+
+# --- #716: every --add-dir folder needs its own trust record ---------------
+
+
+def test_trusts_every_added_dir(tmp_path):
+    """2.1.326 prompts for an added folder with no record of its own."""
+    config = tmp_path / ".claude.json"
+
+    _pretrust(config, "/workspace", "/Agents/global", "/opt/extra")
+
+    projects = json.loads(config.read_text())["projects"]
+    assert set(projects) == {"/workspace", "/Agents/global", "/opt/extra"}
+    assert all(entry["hasTrustDialogAccepted"] is True for entry in projects.values())
+
+
+def test_added_dirs_cost_one_write(tmp_path):
+    """The host config is shared by every container: one merge, not one per path."""
+    config = tmp_path / ".claude.json"
+    config.write_text(json.dumps({"numStartups": 3}))
+
+    result = _pretrust(config, "/workspace", "/Agents/global")
+
+    assert result.stdout.count("Pre-trusted for claude") == 1, result.stdout
+    data = json.loads(config.read_text())
+    assert data["numStartups"] == 3
+    assert data["projects"]["/Agents/global"]["hasTrustDialogAccepted"] is True
+
+
+def test_all_trusted_added_dirs_are_not_rewritten(tmp_path):
+    """The read-before-write guard covers the added folders too."""
+    config = tmp_path / ".claude.json"
+    config.write_text(
+        '{"projects":{"/workspace":{"hasTrustDialogAccepted":true},'
+        '"/Agents/global":{"hasTrustDialogAccepted":true}}}'
+    )
+    before = config.read_bytes()
+
+    result = _pretrust(config, "/workspace", "/Agents/global")
+
+    assert config.read_bytes() == before
+    assert "already trusted" in result.stdout
+
+
+def test_trusted_workspace_does_not_cover_an_untrusted_added_dir(tmp_path):
+    """The #716 state exactly: cwd trusted by #415, the added folder not."""
+    config = tmp_path / ".claude.json"
+    config.write_text('{"projects":{"/workspace":{"hasTrustDialogAccepted":true}}}')
+
+    _pretrust(config, "/workspace", "/Agents/global")
+
+    data = json.loads(config.read_text())
+    assert data["projects"]["/Agents/global"]["hasTrustDialogAccepted"] is True
+    assert data["projects"]["/workspace"]["hasTrustDialogAccepted"] is True
+
+
+def test_added_dirs_are_resolved_and_deduplicated(tmp_path):
+    """An added folder that is the cwd under another spelling is one key."""
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    config = tmp_path / ".claude.json"
+
+    result = _pretrust(config, str(real), f"{link}/", str(real), "")
+
+    key = str(real.resolve())
+    assert list(json.loads(config.read_text())["projects"]) == [key]
+    assert result.stdout.strip() == f"✅ Pre-trusted for claude: {key}"
+
+
+def test_option_shaped_path_cannot_rewrite_the_config(tmp_path):
+    """jq 1.6 reads a positional "-n…" as --null-input, which would drop every key.
+
+    realpath cannot resolve this one, so the raw string is what reaches jq.
+    """
+    config = tmp_path / ".claude.json"
+    config.write_text(json.dumps({"oauthAccount": {"a": 1}}))
+
+    _pretrust(config, "/workspace", "-n/missing/x")
+
+    data = json.loads(config.read_text())
+    assert data["oauthAccount"] == {"a": 1}
+    assert data["projects"]["-n/missing/x"]["hasTrustDialogAccepted"] is True
+
+
+def test_chain_self_dev_adds_nothing(tmp_path):
+    """Self-dev: /workspace is the lmer checkout, so no copy of the install."""
+    (tmp_path / "global").mkdir()
+    (tmp_path / "agents").mkdir()
+
+    got = _chain("1", tmp_path / "global", tmp_path / "agents", tmp_path)
+
+    assert got == {"branch": "self-dev", "agent_files": "unset-by-chain", "dirs": []}
+
+
+def test_chain_prefers_the_global_install(tmp_path):
+    """LMER_GLOBAL_DIR wins over the mounted /Agents/global."""
+    global_dir = tmp_path / "global"
+    global_dir.mkdir()
+    (tmp_path / "agents").mkdir()
+
+    got = _chain("0", global_dir, tmp_path / "agents", tmp_path)
+
+    assert got == {
+        "branch": "global",
+        "agent_files": f"{global_dir}/agent-files/claude",
+        "dirs": [str(global_dir)],
+    }
+
+
+def test_chain_falls_back_to_the_mounted_rules(tmp_path):
+    """No global install: the /Agents/global branch Ratchet's sessions take."""
+    agents_dir = tmp_path / "agents"
+    agents_dir.mkdir()
+
+    got = _chain("0", tmp_path / "no-global", agents_dir, tmp_path)
+
+    assert got == {
+        "branch": "agents",
+        "agent_files": f"{agents_dir}/agent-files/claude",
+        "dirs": [str(agents_dir)],
+    }
+
+
+def test_chain_adds_the_workspace_when_it_carries_the_rules(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "AGENTS.md").write_text("rules\n")
+
+    got = _chain("0", tmp_path / "no-global", tmp_path / "no-agents", workspace)
+
+    assert got == {"branch": "workspace", "agent_files": "unset-by-chain", "dirs": [str(workspace)]}
+
+
+def test_chain_adds_nothing_without_rules(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    got = _chain("0", tmp_path / "no-global", tmp_path / "no-agents", workspace)
+
+    assert got == {"branch": "none", "agent_files": "unset-by-chain", "dirs": []}
+
+
+@skip_if_npm_claude_present
+def test_runner_trusts_every_folder_it_adds(tmp_path):
+    """End to end: each --add-dir in claude's argv has a trust record.
+
+    Which branch runs depends on the host: a self-dev container (this repo at
+    /workspace) adds nothing, anywhere else LMER_GLOBAL_DIR is taken. The test
+    names the branch before checking the outcome; the chain tests above cover
+    the rest.
+    """
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    global_dir = tmp_path / "global"
+    global_dir.mkdir()
+    config = tmp_path / "claude.json"
+
+    result = run_claude_runner(
+        tmp_path,
+        {"LMER_CLAUDE_CONFIG_FILE": str(config), "LMER_GLOBAL_DIR": str(global_dir)},
+        cwd=workspace,
+    )
+
+    argv = result.argv
+    added = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"]
+    if "Self-development mode" in result.output:
+        assert added == []
+    else:
+        assert "Global LMER installation found" in result.output, result.output
+        assert added == [str(global_dir)]
+    projects = json.loads(config.read_text())["projects"]
+    for path in [str(workspace.resolve()), *added]:
+        assert projects[str(Path(path).resolve())]["hasTrustDialogAccepted"] is True
+
+
+@skip_if_npm_claude_present
+def test_runner_trusts_the_mounted_rules_folder(tmp_path):
+    """The launch path #716 was confirmed on: a worker whose workspace is not
+    the lmer repository, with no ~/.lmer, gets --add-dir /Agents/global.
+
+    /Agents/global is hardcoded in the runner, so this branch runs only on a
+    host that has it (an lmer container); elsewhere the test names the branch
+    it got instead.
+    """
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config = tmp_path / "claude.json"
+
+    result = run_claude_runner(
+        tmp_path,
+        {"LMER_CLAUDE_CONFIG_FILE": str(config), "LMER_GLOBAL_DIR": str(tmp_path / "no-global")},
+        cwd=workspace,
+    )
+
+    argv = result.argv
+    added = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"]
+    if "Self-development mode" in result.output:
+        assert added == []
+    elif "Global rules mounted at /Agents/global" in result.output:
+        assert added == ["/Agents/global"]
+    else:
+        assert not Path("/Agents/global").is_dir()
+    projects = json.loads(config.read_text())["projects"]
+    for path in [str(workspace.resolve()), *added]:
+        assert projects[str(Path(path).resolve())]["hasTrustDialogAccepted"] is True
+
+
+def test_lone_runner_copy_warns_and_still_launches(tmp_path):
+    """Legacy image-baked copy: no sibling claude-trust.sh, so no chain."""
+    lone = tmp_path / "lone"
+    lone.mkdir()
+    lone_runner = lone / "claude-runner.sh"
+    shutil.copy(RUNNER, lone_runner)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    argv_file = tmp_path / "argv.txt"
+    fake_claude = fake_bin / "claude"
+    fake_claude.write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" > "{argv_file}"\n')
+    fake_claude.chmod(0o755)
+    global_dir = tmp_path / "global"
+    global_dir.mkdir()
+
+    proc = subprocess.run(
+        ["bash", str(lone_runner)],
+        env={
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "LMER_GLOBAL_DIR": str(global_dir),
+            "LMER_CLAUDE_CONFIG_FILE": str(tmp_path / "claude.json"),
+            "LMER_SETTINGS_LOCAL_FILE": str(tmp_path / "no-settings.local.json"),
+            "LMER_MCP_LOCAL_FILE": str(tmp_path / "no-mcp.local.json"),
+        },
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    combined = proc.stdout + proc.stderr
+    assert "claude-trust.sh not found" in combined
+    assert "claude_add_dir_chain: command not found" not in combined
+    assert "claude_pretrust_workspace: command not found" not in combined
+    assert argv_file.exists()
+    assert "--add-dir" not in argv_file.read_text().splitlines()
