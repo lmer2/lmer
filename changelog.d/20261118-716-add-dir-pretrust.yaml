@@ -1,0 +1,2 @@
+fixed:
+- "Claude sessions no longer stop at Claude Code 2.1.326's trust prompt for the lmer rules folder at every start."
