@@ -11,7 +11,9 @@ from pathlib import Path
 from unittest import mock
 import pytest
 
-from lmer_cli import connector_lifecycle, gate_lock, precommit_cache, runtime, user_harnesses
+from lmer_cli import (
+    connector_lifecycle, gate_lock, precommit_cache, push_result, runtime, user_harnesses,
+)
 from lmer_cli.container import spawn_harness
 
 # Read-only toolchain lookup still uses the installed runtime root after the
@@ -85,6 +87,7 @@ _HARNESS_ENV = frozenset({
     WAIT_SCALE_ENV,
     gate_lock.LOCK_DIR_ENV,
     precommit_cache.CACHE_DIR_ENV,
+    push_result.RESULTS_DIR_ENV,
 })
 
 
@@ -713,6 +716,28 @@ def _isolate_precommit_cache(tmp_path_factory):
             os.environ.pop(precommit_cache.CACHE_DIR_ENV, None)
         else:
             os.environ[precommit_cache.CACHE_DIR_ENV] = original_env
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _isolate_gate_push_results(tmp_path_factory):
+    """Keep gate-push result records out of the live session's file (#706).
+
+    The session's stop hook reads that file, so a test push recorded there
+    would be reported to the agent running the suite as a real push.
+    """
+    directory = str(tmp_path_factory.mktemp("gate-push-results"))
+    original_default = push_result.DEFAULT_RESULTS_DIR
+    original_env = os.environ.get(push_result.RESULTS_DIR_ENV)
+    push_result.DEFAULT_RESULTS_DIR = directory
+    os.environ[push_result.RESULTS_DIR_ENV] = directory
+    try:
+        yield directory
+    finally:
+        push_result.DEFAULT_RESULTS_DIR = original_default
+        if original_env is None:
+            os.environ.pop(push_result.RESULTS_DIR_ENV, None)
+        else:
+            os.environ[push_result.RESULTS_DIR_ENV] = original_env
 
 
 @pytest.fixture(autouse=True, scope="session")

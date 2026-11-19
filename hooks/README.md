@@ -166,10 +166,11 @@ reads state and never mutates the run, the workspace, or the work repo.
 Registered as the third `Stop` hook in `agent-files/claude/settings.json`.
 In an orchestrated session (`LMER_ASK_DIR` set), it blocks a stop once when
 the turn shows an unreported milestone: a successful milestone-shaped command
-in the transcript (the `_MILESTONE_PATTERNS` list — `gate-push`,
+in the transcript (the `_MILESTONE_PATTERNS` list —
 `gitlab-review --create-mr`/`--review-file`/`--reply-thread`,
-`github-review --review-file`, `work state set --status=complete`)
-or a run record reporting itself complete, with no signal-equivalent act after
+`github-review --review-file`, `work state set --status=complete`), a
+`gate-push` result record, or a run record reporting itself complete, with no
+signal-equivalent act after
 it (a successful `lmer-signal` in one of its **milestone** forms — bare text or
 `lmer-signal milestone`; its `note`/`post`/`ask` verbs are not signals; a newer
 milestone on the session bus log (`LMER_COMMS_LOG`, falling back to a signal
@@ -198,6 +199,22 @@ failure (which drops the nudge rather than risk an uncapped one).
 Both channel-dir suppressors are bounded against baselines in the marker, so
 one signal (or one long-lived open question) cannot silence every later
 milestone in the session.
+
+`gate-push` is not matched by command text (issue #706). The hook reads the
+session's push result file (see `docs/GATE-PUSH.md`). A `pushed` record is
+accounted for by a later `lmer-signal`, placed by its transcript timestamp; a
+signal whose timestamp is missing or unparseable cannot be placed, so it does
+not count. A `blocked` or `failed` record gets its own reminder that the push
+did not happen, or did not complete. No signal clears it, because the hook
+cannot read what the signal said. Only a later record for the same target (the
+ref plus the push URLs the remote resolved to) does: a `pushed` record clears
+it, a refused one replaces it, so retries owe one reminder. An open not-pushed
+record takes the turn's one reminder ahead of any other milestone, and a
+channel-dir signal does not silence it. Each record is reminded at most once,
+inside the session cap. As a result, a piped or backgrounded push that
+was blocked no longer reads as completed work. A gate-push merely mentioned in
+a brief, a heredoc or a `git add` path is not a push, and `/gate-push` (no
+Bash `tool_use`) is seen.
 
 Adding a milestone-shaped command to lmer means adding a row to
 `_MILESTONE_PATTERNS` — the list is the single place the guard learns what a

@@ -385,6 +385,10 @@ class GateSystem:
         # different question there.
         self.in_push_gate = False
         self.push_diff_base: Optional[str] = None
+        # What bin/gate-push's verdict line and result record name (#706).
+        self.push_target_ref: Optional[str] = None
+        self.push_refusal_detail: Optional[str] = None
+        self.push_remote_urls: Tuple[str, ...] = ()
         self._passing_suite: Optional[PassingSuite] = None
 
     def run_command(self, command: List[str], check: bool = True) -> Tuple[int, str, str]:
@@ -2678,6 +2682,9 @@ class GateSystem:
         """
         self.authorized_push_urls = ()
         self.push_by_url = False
+        self.push_target_ref = None
+        self.push_refusal_detail = None
+        self.push_remote_urls = ()
 
         # `--push`, NOT the bare form: `git remote get-url <remote>` returns
         # the FETCH url, while `git push <remote>` uses
@@ -2714,7 +2721,9 @@ class GateSystem:
             # git's error) let `--remote <anything>` bypass the list.
             print(f"{Colors.RED}❌ Cannot resolve remote '{remote}' — "
                   f"refusing to push (fail closed){Colors.NC}")
+            self.push_refusal_detail = f"cannot resolve remote '{remote}'"
             return False
+        self.push_remote_urls = tuple(remote_urls)
 
         target_ref = ref
         if target_ref is None:
@@ -2733,6 +2742,7 @@ class GateSystem:
                       f"closed){Colors.NC}")
                 print("Push an explicit fully-qualified ref instead "
                       "(gate-push --ref refs/heads/<name>).")
+                self.push_refusal_detail = "cannot resolve the current branch"
                 return False
             target_ref = f"refs/heads/{branch}"
         else:
@@ -2745,8 +2755,10 @@ class GateSystem:
                       "refspecs with a fully-qualified dst; force-push (+), "
                       "deletion (:<dst>) and glob refspecs are never "
                       "authorized.")
+                self.push_refusal_detail = f"ref not authorizable: {target_ref}"
                 return False
             target_ref = resolved
+        self.push_target_ref = target_ref
 
         env_entries = push_allow.env_allow_list()
         taskdef_entries, taskdef_manifest = push_allow.taskdef_allow_source()
@@ -2760,6 +2772,7 @@ class GateSystem:
             self._report_push_refusal(remote, remote_urls, denied, target_ref,
                                       env_entries, taskdef_entries,
                                       taskdef_manifest)
+            self.push_refusal_detail = "push target not on the allow list"
             return False
 
         # Leased pushes pin these exact authorized URLs in the Git command.

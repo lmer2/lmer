@@ -8,12 +8,14 @@ import os
 import subprocess
 import argparse
 import time
+import traceback
 from contextlib import ExitStack
 
 # Add src directory to path for container compatibility
 src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, src_dir)
 
+from lmer_cli import push_result
 from lmer_cli.gates import GateSystem, Colors, receipt_argv
 from lmer_cli.push_lease import PushLease, LeaseError
 from lmer_cli.push_transport import inspect_expectation
@@ -50,14 +52,57 @@ def gate_push(verbose: bool = False, tag: str = None, ref: str = None,
     Emits exactly ONE gate receipt per invocation, at the end: `outcome`
     carries the check verdict, `exit_code` the whole command's result —
     a push that fails after passing checks is pass/exit_code!=0 (#88).
+
+    Every exit Python still runs code on goes through finish(), which
+    records the push result (receipt `data.push` and the session result
+    file) and prints the `GATE-PUSH:` verdict as the last stdout line (#706).
+    An interrupt or SystemExit is recorded and then re-raised; a SIGKILL
+    leaves no record and no verdict line.
     """
     started = time.monotonic()
 
     gate = GateSystem(verbose=verbose)
     outcome = "fail"
     source = None
+    target_ref = None
+    push_attempted = False
+    sent_sha = None
+    pushed = blocked = False
+    # Known from the arguments, so a refused lease still names its target.
+    lease_dest = (force_with_lease[0]
+                  if force_with_lease is not None and len(force_with_lease) == 2
+                  else None)
 
-    def emit(exit_code):
+    def finish(result, exit_code, *, sha=None, detail=None):
+        try:
+            record = push_result.build(
+                result, ref=gate.push_target_ref or lease_dest or target_ref,
+                remote=remote, dest=gate.push_remote_urls,
+                sha=sha, detail=detail, exit_code=exit_code)
+        except Exception:
+            record = {"result": result, "exit_code": exit_code,
+                      "ts": push_result.timestamp()}
+        emit(exit_code, record)
+        push_result.append_session_record(record)
+        print(push_result.verdict_line(record), flush=True)
+        return exit_code
+
+    def after_error(exit_code, detail):
+        result = push_result.FAILED if push_attempted else push_result.BLOCKED
+        return finish(result, exit_code, detail=detail)
+
+    def blocked_detail():
+        if gate.push_refusal_detail:
+            return gate.push_refusal_detail
+        try:
+            summary = gate.receipt_summary()
+        except Exception:
+            summary = None
+        if summary and summary.startswith("failed: "):
+            return f"checks {summary}"
+        return "checks failed"
+
+    def emit(exit_code, record):
         # Receipt assembly AND append are fail-soft: no receipt problem may
         # ever change the gate's exit code.
         try:
@@ -74,9 +119,27 @@ def gate_push(verbose: bool = False, tag: str = None, ref: str = None,
                 # exactly like a full one, and a push is the reader that
                 # most needs to tell them apart.
                 **gate.receipt_test_fields(),
+                push=record,
             )
         except Exception:
             pass
+
+    def push():
+        """Run the push; the source sha is read before it, not after."""
+        nonlocal sent_sha, push_attempted
+        if source:
+            argv, env = locks.enter_context(source.push_command(
+                gate.authorized_push_urls, gate.push_by_url))
+            print(f"{Colors.CYAN}Pushing leased ref: {source.refspec} -> "
+                  f"{_scrub_credentials(remote)}{Colors.NC}")
+            sent_sha = source.oid
+            push_attempted = True
+            result = subprocess.run(argv, check=False, env=env)
+        else:
+            sent_sha = source_oid(target_ref)
+            push_attempted = True
+            result = ordinary_push(target_ref, remote)
+        return result.returncode == 0, result
 
     with ExitStack() as locks:
         try:
@@ -97,30 +160,65 @@ def gate_push(verbose: bool = False, tag: str = None, ref: str = None,
 
             if not gate.run_push_gate(ref=target_ref, remote=remote):
                 print(f"\n{Colors.RED}Push blocked. Fix issues first.{Colors.NC}")
-                emit(1)
-                return 1
-
-            outcome = "pass"
-            print(f"\n{Colors.GREEN}You may proceed with push.{Colors.NC}")
-            if source:
-                argv, env = locks.enter_context(source.push_command(
-                    gate.authorized_push_urls, gate.push_by_url))
-                print(f"{Colors.CYAN}Pushing leased ref: {source.refspec} -> "
-                      f"{_scrub_credentials(remote)}{Colors.NC}")
-                result = subprocess.run(argv, check=False, env=env)
+                blocked = True
             else:
-                result = ordinary_push(target_ref, remote)
-
-            if result.returncode == 0:
-                print(f"{Colors.GREEN}✅ Push successful!{Colors.NC}")
-            else:
-                print(f"{Colors.RED}❌ Push failed{Colors.NC}")
-            emit(result.returncode)
-            return result.returncode
+                outcome = "pass"
+                print(f"\n{Colors.GREEN}You may proceed with push.{Colors.NC}")
+                pushed, result = push()
         except (LeaseError, OSError, subprocess.SubprocessError) as exc:
-            print(f"{Colors.RED}❌ Push refused: {_scrub_credentials(str(exc))}{Colors.NC}")
-            emit(1)
-            return 1
+            quiet_print(f"{Colors.RED}❌ Push refused: "
+                        f"{_scrub_credentials(str(exc))}{Colors.NC}")
+            return after_error(1, str(exc))
+        except Exception as exc:
+            # Exit 1 as an uncaught exception would give, but with a verdict
+            # and a receipt.
+            quiet_traceback()
+            return after_error(1, f"unexpected error: {type(exc).__name__}")
+        except BaseException as exc:
+            if isinstance(exc, SystemExit):
+                code = exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
+            else:
+                code = 130 if isinstance(exc, KeyboardInterrupt) else 1
+            try:
+                after_error(code, f"interrupted: {type(exc).__name__}")
+            except Exception:
+                pass
+            raise
+
+        # Outside the try, so a failure while reporting cannot re-enter an
+        # except branch and emit a second receipt.
+        if blocked:
+            return finish(push_result.BLOCKED, 1, detail=blocked_detail())
+        if pushed:
+            outcome_line, result_name, code, detail = (
+                f"{Colors.GREEN}✅ Push successful!{Colors.NC}", push_result.PUSHED, 0, None)
+        else:
+            outcome_line, result_name, code, detail = (
+                f"{Colors.RED}❌ Push failed{Colors.NC}", push_result.FAILED,
+                result.returncode, f"git push exit {result.returncode}")
+        try:
+            print(outcome_line)
+        except (OSError, ValueError) as exc:
+            # Exit 1, as this print failing always did; the record still
+            # says what happened to the push.
+            code = 1
+            detail = "; ".join(filter(None, [detail, f"then {type(exc).__name__}"]))
+        return finish(result_name, code, sha=sent_sha if pushed else None, detail=detail)
+
+
+def quiet_print(text):
+    """print() that cannot fail the recording of a result (closed pipe)."""
+    try:
+        print(text)
+    except (OSError, ValueError):
+        pass
+
+
+def quiet_traceback():
+    try:
+        traceback.print_exc()
+    except (OSError, ValueError):
+        pass
 
 
 def inspect_lease(remote, destination):
@@ -136,6 +234,20 @@ def inspect_lease(remote, destination):
     except (OSError, subprocess.SubprocessError):
         print("Inspection refused: operation could not complete; diagnostic output withheld")
         return 1
+
+
+def source_oid(target_ref):
+    """The object the refspec's source names just before the push: what git
+    is asked to send. Read locally, not from the remote."""
+    source = "HEAD" if target_ref is None else target_ref.split(":", 1)[0]
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", source],
+            capture_output=True, text=True, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    oid = result.stdout.strip()
+    return oid if result.returncode == 0 and oid else None
 
 
 def ordinary_push(target_ref, remote):

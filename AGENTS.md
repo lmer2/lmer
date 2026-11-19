@@ -6,6 +6,7 @@
 - **ALWAYS** write documentation for new features and APIs
 - **ALWAYS** deliver specs, plans, and reports as Markdown (`.md`) — never docx/pdf/binary documents
 - **ALWAYS** check that ALL tests pass before declaring anything complete
+- **NEVER** pipe gate commands through `tail`/`head` — a pipe hides the exit status; read gate-push's final `GATE-PUSH:` line
 - **ALWAYS** check git rules before commit
 - **NEVER** push to any repository without explicit permission (except allow list)
 - **ALWAYS** use required gates for routine commits within authorized work; respect explicit user holds
