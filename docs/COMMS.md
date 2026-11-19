@@ -2051,7 +2051,8 @@ the error, which carries the file's URL: over the size this copies in;
 download timed out; the download was cut off (Matrix); the homeserver could not
 be reached; `lmer-matrix-bridge answered HTTP <status>`; lmer-matrix-bridge
 could not be reached (no status at all); an encrypted Matrix file that could
-not be decrypted; the kind of any other transport failure
+not be decrypted (for a file the bridge says so with HTTP 422, which reads as
+this, not as a status); the kind of any other transport failure
 (`ConnectionError`, `SSLError`); and, on a connected Slack thread only, the
 missing `files:read` scope (§9). A read makes no `auth.test`, so it shows Slack's
 own answer instead.

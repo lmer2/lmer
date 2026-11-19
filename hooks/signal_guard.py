@@ -60,7 +60,7 @@ common shapes and not a proof that a turn reported everything it should.
 
 Claude-only, because only the claude harness fires lifecycle hooks; codex and
 pi runs keep the prose instruction until the daemon-side watch (issue #294)
-lands. Fan-out children (``LMER_NONINTERACTIVE``) are skipped outright — see
+lands. Fan-out children (``LMER_FANOUT_CHILD``) are skipped outright — see
 the gate in :func:`main`.
 """
 from __future__ import annotations
@@ -821,13 +821,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # Fan-out children are skipped entirely. `spawn-harness` sets
-    # LMER_NONINTERACTIVE=1 on every child it launches, and a `claude -p`
+    # LMER_FANOUT_CHILD=1 on every child it launches, and a `claude -p`
     # child's ONLY output is its last turn: a Stop block replaces that output
     # with the block reason, silently destroying the result its parent is
     # waiting for (measured twice in this project). A child also has no
     # orchestrator relationship of its own — it reports to the parent session,
     # which owns the signalling — so there is nothing here to remind it of.
-    if env_flag(os.environ.get("LMER_NONINTERACTIVE"), default=False):
+    # Not LMER_NONINTERACTIVE: a headless top-level session carries that too,
+    # and it does report to an orchestrator.
+    if env_flag(os.environ.get("LMER_FANOUT_CHILD"), default=False):
         return 0
 
     # Gate: an unorchestrated session has no orchestrator to signal, and no

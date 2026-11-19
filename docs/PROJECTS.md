@@ -648,15 +648,18 @@ queued like any other:
 - **Receipts.** It has no action receipts, and nothing is replayed. When the
   releasing project's requests on the thread have actions whose outcome is
   unknown, `handoff.uncertain_actions` lists them (`request_id`, `method`,
-  `path`, `state`) as data only. The target's instruction says to check with
-  the operator before repeating any of them.
+  `path`, `state`) as data only. It covers only the releasing project's own
+  requests: another project's requests on the same thread are not listed. The
+  target's instruction says to check with the operator before repeating any of
+  them.
 
 Every request the releasing project has for the thread changes as follows:
 
 - **Replied:** left as it was.
 - **Queued or delivered with no uncertain reply or action:** closed as
   `invalid`. Its binding is cleared, so the assistant can take its next request.
-  An uncertain source-thread notice ("Request … retained") does not stop this,
+  An uncertain source-thread notice (the project-choice prompt, or "Request …
+  retained") does not stop this,
   because closing sends nothing. The notice's state stays on the record.
 - **Uncertain reply or action:** its state and receipts stay as they are, and
   the handoff still goes ahead. A delivered request with uncertain effects still

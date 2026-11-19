@@ -85,9 +85,10 @@ API documentation, not an observed run.
 
 Codex's status carries no start time, so a state is dated from when the adapter
 first observed it, to the 5 s resolution of the observation. An observation is
-dated from when its `thread/read` was sent: the app-server answered at some moment
-after that, so the thread was in the status it reported no later than the send,
-however slow the reply. A state seen again
+dated from when its `thread/read` was sent: the thread was in the status it reported
+at some moment between the send and the answer, and the send is the earliest that
+moment can be. With a slow reply that dates a newly seen state up to the RPC's
+duration too early. A state seen again
 more than 15 s after the last successful observation starts a new period: it was
 unseen long enough to have ended and begun again. Within 15 s the status last
 seen stood throughout (see the stale bound below), failed reads or not, so the

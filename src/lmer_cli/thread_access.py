@@ -163,6 +163,9 @@ NOT_FETCHED_SLACK_SCOPE = f"{NOT_FETCHED}: the Slack app lacks the {SLACK_FILES_
 #: Seconds a file download may wait for the connection, or for its next bytes.
 FETCH_TIMEOUT = 30
 
+#: What lmer-matrix-bridge's ``/attachment/decrypt`` answers for a file it cannot decrypt.
+_BRIDGE_UNDECRYPTABLE_STATUS = 422
+
 #: A message in an encrypted thread whose room key lmer-matrix-bridge's device
 #: never received: there, but not readable to lmer.
 UNDECRYPTABLE_TEXT = "[an encrypted message lmer cannot decrypt]"
@@ -883,7 +886,10 @@ def matrix_fetch_reason(exc: BaseException) -> str:
     crypto = next((each for each in (exc, cause) if isinstance(each, CryptoError)), None)
     if crypto is not None:
         # Its status is the bridge's, not the homeserver's. An event the bridge
-        # cannot decrypt comes back as a per-event errcode, not as a status.
+        # cannot decrypt comes back as a per-event errcode, not as a status; a
+        # file it cannot decrypt comes back from /attachment/decrypt as a 422.
+        if crypto.status == _BRIDGE_UNDECRYPTABLE_STATUS:
+            return f"{NOT_FETCHED}: it could not be decrypted"
         if isinstance(crypto.status, int) and not isinstance(crypto.status, bool):
             return f"{NOT_FETCHED}: lmer-matrix-bridge answered HTTP {crypto.status}"
         if crypto.transient:

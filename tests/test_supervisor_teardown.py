@@ -49,7 +49,9 @@ def supervised(monkeypatch, tmp_path):
     fork = os.fork
     openpty = os.openpty
     build = supervisor._build_fastapi_app
-    monkeypatch.setattr(supervisor, "END_REQUEST_HANDOFF_SECONDS", HANDOFF, raising=False)
+    # raising=True: TEARDOWN_BOUND no longer catches the 6 s production handoff
+    # above wait scale 1.2, so a renamed constant must fail here instead.
+    monkeypatch.setattr(supervisor, "END_REQUEST_HANDOFF_SECONDS", HANDOFF, raising=True)
 
     def track_fork():
         pid = fork()
@@ -329,7 +331,7 @@ def test_natural_exit_waits_for_authenticated_late_subscriber(supervised, monkey
     monkeypatch.setattr(store, "PLATFORM_DIR", str(tmp_path / "platform"))
     store.write_json(config.config_path(), {"nudge_after_seconds": 0, "checkin_window_seconds": 0})
     # Exceed TEARDOWN_BOUND so waiting out the handoff would fail the duration assertion.
-    monkeypatch.setattr(supervisor, "END_REQUEST_HANDOFF_SECONDS", LATE_HANDOFF, raising=False)
+    monkeypatch.setattr(supervisor, "END_REQUEST_HANDOFF_SECONDS", LATE_HANDOFF, raising=True)
     session_id = registry.new_session_id()
     registry.register(session_id, pid=os.getpid())
     hub = platform_comms.CommsHub()

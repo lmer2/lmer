@@ -1077,13 +1077,13 @@ class TestOldPathCompatibility:
         assert [s.text for s in detect.new_signals()] == ["and the branch is pushed"]
 
 
-def _until(condition, timeout: float = 15.0) -> None:
+def _until(condition, timeout: float = 15.0, what: str = "condition") -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if condition():
             return
         time.sleep(0.02)
-    raise AssertionError("condition never held")
+    raise AssertionError(f"{what} never held")
 
 
 @pytest.mark.parametrize("kind", ["message", "note", "question", "milestone"])
@@ -1146,8 +1146,9 @@ def test_assistant_milestone_is_recorded_and_marked_from_the_real_bus(
         )
         assert message.source.channel == "uber-lmer"
         assert bool(message.meta.get("session_origin")) == bool(meta)
-        _until(lambda: hub.journal.read_since(0)[0])
-        _until(lambda: detect._signal_marks().get(session) == 1, timeout=JOIN)
+        _until(lambda: hub.journal.read_since(0)[0], timeout=JOIN, what="the hub journalling the milestone")
+        _until(lambda: detect._signal_marks().get(session) == 1, timeout=JOIN,
+               what="the milestone's signal mark")
         events = [event for event in store.read_events() if event["type"] == detect.SESSION_SIGNALLED]
         assert len(events) == 1
         assert hub.flush_digests() == 0

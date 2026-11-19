@@ -1517,6 +1517,23 @@ def test_a_young_take_over_without_a_value_switches_and_prompts(tracker, widgets
     assert kept["trigger"]["stop"] == "switch"
 
 
+def test_a_young_take_over_drops_the_old_runs_key_mark(tracker, widgets, mirror):
+    """D25.1: the new run's map value is not the person's own value for its issue.
+    Carried with the old run's ``key`` mark, the finish would remember it for #13,
+    and a later correction to the map would never be picked up."""
+    _manual(tracker, widgets, T0 - timedelta(hours=2), fields={"task_id": "mine12"}, runs=(R,))
+    tracker.stop(PERSON, None, at=T0 - timedelta(hours=1), trigger="manual")
+    assert _key_memory(ISSUE_12) == "mine12"
+    _issue_map(mirror, f"{ISSUE_13}:\n  task_id: t13\n")
+    started = _say(tracker, widgets, T0, R)
+    assert (started.timer.fields, started.timer.sources) == ({"task_id": "mine12"}, {"field:task_id": "key"})
+    taken = _say(tracker, widgets, T0 + timedelta(seconds=30), S)
+    assert (taken.outcome, taken.timer.fields) == (TAKEN_OVER, {"task_id": "t13"})
+    assert "key" not in taken.timer.sources.values()
+    tracker.stop(PERSON, None, at=T0 + timedelta(minutes=10), trigger="manual")
+    assert _key_memory(ISSUE_13) is None
+
+
 def test_a_run_less_timer_adopts_the_first_run(tracker, widgets, mirror):
     _issue_map(mirror, f"{ISSUE_12}:\n  task_id: t12\n")
     started = _say(tracker, widgets, T0)

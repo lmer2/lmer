@@ -282,9 +282,8 @@ class CodexDelivery:
         kind = status.get('type') if isinstance(status.get('type'), str) else None
         flags = status.get('activeFlags')
         flags = tuple(sorted({f for f in flags if isinstance(f, str)})) if isinstance(flags, list) else ()
-        # The app-server answered at some moment after the read was sent, so the
-        # status is dated from the send: the thread was never seen in it later
-        # than it was, however slow the reply.
+        # The thread held the status at some moment between the send and the
+        # answer. It is dated from the send, the earliest that moment can be.
         now = sent
         previous = self._status
         # Past the freshness window the state may have changed unseen: start a new

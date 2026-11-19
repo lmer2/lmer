@@ -1,0 +1,10 @@
+fixed:
+- "An encrypted Matrix file lmer-matrix-bridge cannot decrypt now reads \"it could not be decrypted\" again, not \"lmer-matrix-bridge answered HTTP 422\"."
+- "A Slack thread connector's Slack calls, including auth.test and its notices, now time out instead of hanging the connector."
+- "Switching time tracking off no longer loses the time of a message accepted just before the switch."
+- "A crashed session's attention note now names the exit code or signal its watcher recorded, and reads 137 or signal 9 as killed (out of memory likely)."
+- "The time bar's slim Start says why it is greyed out."
+- "The full-width time bar clears a phone's notch again."
+- "Answering a time prompt from the bar keeps a deliberate pick of the value it showed, and shows the answered field afterwards."
+changed:
+- "The signal reminder Stop hook now also nudges a headless session that is orchestrated (`LMER_ASK_DIR` set); only spawn-harness fan-out children are skipped."

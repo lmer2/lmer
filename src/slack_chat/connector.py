@@ -97,6 +97,10 @@ ATTACH_FROM_NOW_ENV = "LMER_CHAT_ATTACH_FROM_NOW"
 #: Initial cursor when neither a durable checkpoint nor a subscriber ack exists.
 ATTACH_SINCE_ENV = "LMER_CHAT_ATTACH_SINCE"
 
+#: Each Slack Web API call the connector makes, ``auth.test`` and its notices
+#: included: without one a stalled call holds the connector forever.
+SLACK_REQUEST_TIMEOUT = 30.0
+
 #: The two lines a connector says for itself, as said before the session's
 #: speaker tag is known; :func:`attachment_notice` and :func:`detach_notice` add
 #: it. The matrix connector imports these rather than writing its own, so the
@@ -496,7 +500,7 @@ class SlackConnector(ConnectorLifecycle):
     @property
     def slack(self) -> SlackClient:
         if self._slack is None:
-            self._slack = SlackClient(self.config.bot_token)
+            self._slack = SlackClient(self.config.bot_token, timeout=SLACK_REQUEST_TIMEOUT)
         return self._slack
 
     @property

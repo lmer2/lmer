@@ -357,6 +357,9 @@ def test_a_tampered_attachment_is_refused(bridge):
     with pytest.raises(MatrixError) as caught:
         client.download_content({"file": file})
     assert caught.value.status == 422
+    # The reason a thread read gives for it is the decryption, not the status.
+    assert thread_access.matrix_fetch_reason(caught.value) == (
+        f"{thread_access.NOT_FETCHED}: it could not be decrypted")
 
 
 # ---------------------------------------------------------------------------
@@ -498,7 +501,7 @@ async def test_mautrix_attachments_round_trip_and_refuse_tampering(mautrix_homes
     assert ciphertext != b"all green" and "url" not in file
     assert await mautrix_homeserver.decrypt_attachment(ciphertext, file) == b"all green"
     with pytest.raises(Undecryptable):
-        await mautrix_homeserver.decrypt_attachment(b"x" + ciphertext[1:], file)
+        await mautrix_homeserver.decrypt_attachment(bytes([ciphertext[0] ^ 1]) + ciphertext[1:], file)
 
 
 async def test_mautrix_refuses_crypto_before_the_store_is_open(mautrix_homeserver):

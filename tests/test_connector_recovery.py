@@ -6,7 +6,7 @@ import pytest
 from lmer_cli import comms
 from lmer_cli.connector_delivery import checkpoint_path, marker_path, receipt_path
 from lmer_cli.connector_ownership import read_json
-from tests.timing_budgets import SETTLE, STOP, XDIST_GROUP
+from tests.timing_budgets import SETTLE, STOP, XDIST_GROUP, child_evidence
 from tests.test_connector_process import child, wait_for
 from tests.connector_fakes import isolated_connectors, live_supervisor
 
@@ -18,7 +18,8 @@ def block(child, mode="unknown"):
     source, _ = child.supervisor.log.append(kind="question", text="choose next step", source=comms.Source("agent"), options=["continue", "stop"])
     owned = child.spawn()
     wait_for(lambda: owned.popen.poll() is not None, child)
-    assert owned.collect() == 4
+    code = owned.collect()
+    assert code == 4, f"the connector child exited {code}, not 4 (recovery required)\n" + child_evidence(child)
     result = child.cli("inspect")
     assert result.returncode == 0, result.stderr
     return source, json.loads(result.stdout)

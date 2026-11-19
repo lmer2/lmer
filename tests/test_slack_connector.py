@@ -13,6 +13,7 @@ import html
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from dataclasses import replace
 
 import pytest
@@ -1447,3 +1448,23 @@ class TestOutboundRedaction:
             assert _SHAPED not in repr(payload) and _ENV_VALUE not in repr(payload)
         assert sent[0][1]["text"].startswith("❓ use ***REDACTED***?\n1. yes ***REDACTED***\n2. no\n")
         assert "***REDACTED***" in sent[1][1]["blocks"][0]["text"]["text"]
+
+
+def test_the_connectors_own_slack_client_bounds_every_call(monkeypatch):
+    """auth.test and the notice posts went through a client with no timeout."""
+    config = connector.ConnectorConfig(
+        supervisor_url="http://testserver", supervisor_token="tok",
+        channel="C1", thread_ts="1699999999.000000", bot_token="xoxb-test",
+    )
+    client = connector.SlackConnector(config).slack
+    seen = []
+
+    def request(method, url, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        response = MagicMock(status_code=200, headers={})
+        response.json.return_value = {"ok": True, "user_id": "U1"}
+        return response
+
+    monkeypatch.setattr(client.session, "request", request)
+    assert client.auth_test() == "U1"
+    assert seen == [connector.SLACK_REQUEST_TIMEOUT]
