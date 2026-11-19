@@ -28,8 +28,9 @@ const QUERIES = {
   'OSC 10 with two slots': `${ESC}]10;?;?${ESC}\\`,
 }
 
-// Questions xterm 6.0.0 does not answer at all. Pinned so that a version that starts
-// answering one is noticed here, not in a harness prompt.
+// Questions xterm 6.0.0 does not answer: the window-size reports only because
+// windowOptions defaults to {}, the rest at all. Pinned so that a version or an
+// option that starts answering one is noticed here, not in a harness prompt.
 const UNANSWERED = {
   'XTVERSION': `${ESC}[>q`,
   'kitty keyboard flags': `${ESC}[?u`,

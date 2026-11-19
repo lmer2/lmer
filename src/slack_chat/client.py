@@ -317,7 +317,8 @@ class SlackClient:
             # A pre-signed URL: the bot token is not sent to it.
             response = requests.post(
                 upload_url, data=data, headers={"Content-Type": "application/octet-stream"},
-                timeout=self.timeout or _UPLOAD_TIMEOUT,
+                # A request timeout sized for API calls must not cut the file short.
+                timeout=max(self.timeout or 0.0, _UPLOAD_TIMEOUT),
             )
             response.raise_for_status()
         except requests.RequestException as exc:

@@ -481,10 +481,11 @@ hook-side session signal for sessions that fire hooks.
 A claude `spawn-harness` child does fire hooks: it shares the parent's
 settings, so it runs the same Stop hooks, and a hook that blocks its stop
 replaces the child's captured last turn with its answer to the hook (#323).
-So every lmer Stop hook stands down in a child. `run_state_guard` and
-`slack_reply_guard` key on `LMER_FANOUT_CHILD`, which only `spawn-harness`
-sets, so a headless top-level session keeps their nudges. `signal_guard` and
-the Codex `codex_ask_guard` key on `LMER_NONINTERACTIVE`.
+So every lmer Stop hook stands down in a child. `run_state_guard`,
+`slack_reply_guard` and `signal_guard` key on `LMER_FANOUT_CHILD`, which only
+`spawn-harness` sets, so a headless top-level session gets their nudges
+(`signal_guard` only when orchestrated, `LMER_ASK_DIR` set). The Codex
+`codex_ask_guard` keys on `LMER_NONINTERACTIVE`.
 `tests/test_fanout_child_stop_hooks.py` runs every Stop hook listed in
 `agent-files/claude/settings.json` in a child's environment, and fails when
 one is added there without a skip. `codex_ask_guard`'s skip is covered by its

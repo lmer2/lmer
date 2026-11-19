@@ -4,8 +4,10 @@ import os
 import shutil
 import ssl
 import subprocess
+import sys
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -115,6 +117,25 @@ def test_reaction_budget_covers_headers_dripping_body_and_rate_limits(reaction_h
     assert len(state.calls) == 1
 
 
+def _outlived(connector, elapsed):
+    """Why stop() gave up: each connector thread still alive and where it is.
+
+    stop() also refuses when its finalize raised or the deadline passed as the
+    last thread ended; then no thread is listed, and the status says which.
+    """
+    frames = sys._current_frames()
+    lines = [f"connector.stop() refused after {elapsed:.1f} s: exit_code={connector.exit_code}"
+             f" status={connector.status!r}"]
+    for thread in list(connector._threads):
+        if thread.is_alive():
+            frame = frames.get(thread.ident)
+            lines.append(f"--- {thread.name} is alive")
+            lines.append("".join(traceback.format_stack(frame)) if frame else "(no frame)")
+    if len(lines) == 1:
+        lines.append("no connector thread alive")
+    return "\n".join(lines)
+
+
 @pytest.mark.parametrize("reload", [False, True])
 @pytest.mark.parametrize("stall", ["headers", "dns", "cleanup"])
 def test_stalled_receipt_does_not_prevent_shutdown_or_reload(
@@ -162,7 +183,8 @@ def test_stalled_receipt_does_not_prevent_shutdown_or_reload(
             child = int(marker.read_text())
             assert (len(state.calls) == 1) == (stall == "cleanup")
         started = time.monotonic()
-        assert connector.stop(announce=False, release=not reload)
+        assert connector.stop(announce=False, release=not reload), _outlived(
+            connector, time.monotonic() - started)
         # Under the stalled child's 60 s sleep, with a generous cushion over
         # the 5 s production budget for a loaded host.
         assert time.monotonic() - started < 30

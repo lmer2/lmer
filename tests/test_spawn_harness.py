@@ -1527,6 +1527,25 @@ class TestNestedFanout:
             os.kill(grandchild, signal.SIGKILL)
             process.wait(timeout=15)
 
+    def test_an_ancestor_environment_this_process_cannot_read_counts_as_unmarked(self, monkeypatch):
+        """Another user's process, or one that set PR_SET_DUMPABLE to 0, denies
+        its ``/proc/<pid>/environ``; the walk passes it rather than failing."""
+        process, grandchild = self._tree("1")
+        unreadable = f"/proc/{process.pid}/environ"
+        read_bytes = Path.read_bytes
+
+        def denied(path):
+            if str(path) == unreadable:
+                raise PermissionError(13, "Permission denied", unreadable)
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", denied)
+        try:
+            assert REAL_FANOUT_CHILD_ANCESTOR(grandchild) is None
+        finally:
+            os.kill(grandchild, signal.SIGKILL)
+            process.wait(timeout=15)
+
 
 class TestStdoutTally:
     """The streaming half of the classifier's inputs (issue #152): same answer,

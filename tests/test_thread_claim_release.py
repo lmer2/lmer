@@ -265,6 +265,39 @@ def test_an_uncertain_request_keeps_its_receipts_and_does_not_block_the_handoff(
     assert project_requests.active(projects.GENERAL) is None
 
 
+def test_an_older_uncertain_request_stays_while_a_newer_settled_one_is_closed(transport_host, fleet):
+    client, _transports, _component = transport_host
+    billing, request, older, headers = general_request(transport_host, fleet, "slack")
+    newer = _post(client, _next(request))["request_id"]
+    with projects.database() as db:
+        db.execute("INSERT INTO request_actions (id,request_id,method,path,state,error) VALUES "
+                   "('uncertain-spawn',?,'POST','/api/sessions','uncertain','connection reset')", (older,))
+    handed = release(client, headers, _link(request), to="Billing")
+    assert handed.status_code == 200, handed.text
+    previous = handed.json()["previous"]
+    assert (previous["request_id"], previous["state"], previous["closed"]) == (newer, "invalid", True)
+    assert "also_closed" not in previous
+    assert f"requests park {older}" in previous["instruction"]
+    assert [project_requests.get(identity)["state"] for identity in (older, newer)] == ["delivered", "invalid"]
+    handoff = take(client, credential(billing["id"]))[0]["data"]["handoff"]
+    assert handoff["from_request"] == newer
+    assert handoff["uncertain_actions"] == [
+        {"request_id": older, "method": "POST", "path": "/api/sessions", "state": "uncertain"}]
+
+
+def test_another_threads_queued_request_survives_the_handoff(transport_host, fleet):
+    client, _transports, _component = transport_host
+    _billing, request, bound, headers = general_request(transport_host, fleet, "slack")
+    other = _post(client, body("matrix", threaded=True))["request_id"]
+    assert project_requests.get(other)["state"] == "queued"
+    handed = release(client, headers, _link(request), to="Billing")
+    assert handed.status_code == 200, handed.text
+    assert "also_closed" not in handed.json()["previous"]
+    assert project_requests.get(bound)["state"] == "invalid"
+    assert project_requests.get(other)["state"] == "queued"
+    assert [note["data"]["request_id"] for note in take(client, headers)] == [other]
+
+
 def test_a_requeued_uncertain_request_can_be_parked_after_the_handoff(transport_host, fleet):
     client, _transports, _component = transport_host
     billing, request, identity, _headers = general_request(transport_host, fleet, "slack")

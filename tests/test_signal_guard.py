@@ -837,8 +837,8 @@ GUARD_ENV_VARS = (
     # file (#407), so a stray one from anywhere in the suite decides these
     # tests' outcome instead of the fixture.
     "LMER_COMMS_LOG",
-    # A headless session running the suite exports it, and the hook skips.
-    "LMER_NONINTERACTIVE",
+    # A fan-out child running the suite exports it, and the hook skips.
+    "LMER_FANOUT_CHILD",
 )
 
 
@@ -1237,11 +1237,11 @@ class TestMainGates:
     def test_fan_out_children_are_skipped(self, tmp_path, session, empty_bin, value):
         """A `claude -p` child's only output is its last turn, so a Stop block
         replaces the result its parent is waiting for. spawn-harness marks every
-        child with LMER_NONINTERACTIVE, and a child reports to its parent rather
+        child with LMER_FANOUT_CHILD, and a child reports to its parent rather
         than to the orchestrator anyway."""
         transcript = _write_transcript(tmp_path, MILESTONE_TURN)
         env = _guard_env(empty_bin, session, _channel_dir(tmp_path))
-        env["LMER_NONINTERACTIVE"] = value
+        env["LMER_FANOUT_CHILD"] = value
         r = _run_hook({"transcript_path": transcript}, env)
         assert r.returncode == 0
         assert r.stdout.strip() == ""
@@ -1249,11 +1249,20 @@ class TestMainGates:
 
     @pytest.mark.parametrize("value", ["0", "false", "no", ""])
     def test_an_attended_session_is_not_skipped(self, tmp_path, session, empty_bin, value):
-        # Unset and falsy both mean "a human/orchestrator is on the other end",
-        # so the default must not be "skip".
+        # Unset and falsy both mean "not a fan-out child", so the default must
+        # not be "skip".
         transcript = _write_transcript(tmp_path, MILESTONE_TURN)
         env = _guard_env(empty_bin, session, _channel_dir(tmp_path))
-        env["LMER_NONINTERACTIVE"] = value
+        env["LMER_FANOUT_CHILD"] = value
+        r = _run_hook({"transcript_path": transcript}, env)
+        assert json.loads(r.stdout)["decision"] == "block"
+
+    def test_a_headless_top_level_session_is_not_skipped(self, tmp_path, session, empty_bin):
+        # LMER_NONINTERACTIVE alone is a cron or scheduled session, which reports
+        # to an orchestrator; only the fan-out marker stands the guard down.
+        transcript = _write_transcript(tmp_path, MILESTONE_TURN)
+        env = _guard_env(empty_bin, session, _channel_dir(tmp_path))
+        env["LMER_NONINTERACTIVE"] = "1"
         r = _run_hook({"transcript_path": transcript}, env)
         assert json.loads(r.stdout)["decision"] == "block"
 
@@ -1653,7 +1662,7 @@ class TestCommsLogEvidence:
             "LMER_COMMS_LOG": log,
             "LMER_SESSION_ID": f"t-{uuid.uuid4().hex}",
         }
-        env.pop("LMER_NONINTERACTIVE", None)
+        env.pop("LMER_FANOUT_CHILD", None)
         import hooks.signal_guard as guard
         monkeypatch.setattr(guard, "MARKER_TEMPLATE", str(marker).replace("marker", "{session}"))
         result = subprocess.run(

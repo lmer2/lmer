@@ -744,3 +744,22 @@ class TestRateLimitsAndVolume:
         assert client_module.recent_calls("auth.test") == 0
         clock[0] += 61
         assert client_module.recent_calls("conversations.replies") == 0
+
+
+class TestUploadTimeout:
+    def test_a_request_timeout_does_not_shorten_the_file_upload(self, monkeypatch):
+        client = SlackClient(bot_token=BOT_TOKEN, timeout=5.0)
+        replies = iter([
+            {"ok": True, "upload_url": "https://files.example.test/u", "file_id": "F1"},
+        ])
+        monkeypatch.setattr(client.session, "request",
+                            lambda method, url, **kwargs: _make_response(next(replies)))
+        seen = {}
+
+        def post(url, **kwargs):
+            seen["timeout"] = kwargs["timeout"]
+            return _make_response({})
+
+        monkeypatch.setattr(client_module.requests, "post", post)
+        assert client.upload_external(b"data", filename="a.txt") == "F1"
+        assert seen["timeout"] == client_module._UPLOAD_TIMEOUT

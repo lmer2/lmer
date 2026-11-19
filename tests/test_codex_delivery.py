@@ -1116,7 +1116,7 @@ def test_the_seen_history_keeps_the_last_distinct_statuses(adapter, monkeypatch)
 
 
 def test_a_status_is_dated_from_when_its_read_was_sent(adapter, monkeypatch):
-    """The app-server answered some time after the request: the thread was so no later than the send."""
+    """The thread held the status between the send and the answer; the send is the earliest it can be."""
     delivery, thread = adapter
     clock = [100.0]
     monkeypatch.setattr(codex_delivery.time, 'monotonic', lambda: clock[0])

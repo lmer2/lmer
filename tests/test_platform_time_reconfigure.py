@@ -8,11 +8,14 @@ which keeps the same consumer throughout.
 """
 import threading
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
-from lmer_platform import api, store, timesheet_writer, timetrack, timetrack_activity, timetrack_live
+from lmer_platform import (
+    api, projects, store, timesheet_writer, timetrack, timetrack_activity, timetrack_live,
+)
 from lmer_platform import config as cfg
 from tests.conftest import strip_lmer_env
 
@@ -143,3 +146,37 @@ def fleet_secret(platform_root):
         app = api.create_app(replace(platform), secret, state_builder=lambda *_a, **_k: {"runs": []})
         return TestClient(app, headers={"Authorization": f"Bearer {secret}"})
     return client
+
+
+def test_a_message_accepted_just_before_the_switch_off_keeps_its_time(platform_root, tracking, monkeypatch):
+    """The activity queue drains before the timers close: closing first made the
+    tracker refuse the queued message, and its time was lost."""
+    tracking.start(_loaded(people=[ALICE]))
+    projects.migrate()
+    workspace = projects.create("Docs Site")["id"]
+    activity, tracker = tracking.activity, tracking.tracker
+    monkeypatch.setattr(activity, "tick", lambda now=None: [])
+    monkeypatch.setattr(activity, "_resolve", lambda pending: (workspace, "s-1", ("s-1",), None))
+    outcomes, closed = [], []
+    note, stop_running = tracker.note_activity, tracker.stop_running
+
+    def noted(*args, **kwargs):
+        result = note(*args, **kwargs)
+        outcomes.append(result.outcome)
+        return result
+
+    def stopped(*args, **kwargs):
+        results = stop_running(*args, **kwargs)
+        closed.extend(result.entry.person for result in results)
+        return results
+
+    monkeypatch.setattr(tracker, "note_activity", noted)
+    monkeypatch.setattr(tracker, "stop_running", stopped)
+    with activity._lock:
+        activity._pending[("slack", "1.0")] = timetrack_activity._Pending(
+            "alice", "slack", None, datetime.now(timezone.utc), "s-1")
+
+    assert tracking.apply(_loaded(people=[ALICE], time_tracking=False)) == timetrack_live.STOPPED
+
+    assert outcomes == [timetrack.STARTED]
+    assert closed == ["alice"]

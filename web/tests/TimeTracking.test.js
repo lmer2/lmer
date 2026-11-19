@@ -1011,3 +1011,77 @@ it('flags an unassigned running timer in the header', async () => {
   await flushPromises()
   expect(wrapper.get('#time-tracking-bar .time-chip-missing_field').text()).toBe('needs Board task')
 })
+
+it('says beside the slim Start why it is greyed out', async () => {
+  const wrapper = mountPane(TimeTrackingBar, { status: status(), defaultProject: 'alpha' })
+  await flushPromises()
+  const start = wrapper.get('.time-start-slim')
+  expect(start.attributes('disabled')).toBeDefined()
+  expect(wrapper.get('.time-start-blocked').text()).toBe('needs Board task')
+  expect(start.attributes('aria-describedby')).toBe('time-start-blocked')
+  wrapper.getComponent('.time-field').vm.$emit('update:modelValue', 'AB-1')
+  await flushPromises()
+  expect(wrapper.get('.time-start-blocked').text()).toBe('a field is not valid')
+  wrapper.getComponent('.time-field').vm.$emit('update:modelValue', 'abc123x')
+  await flushPromises()
+  expect(wrapper.find('.time-start-blocked').exists()).toBe(false)
+  expect(wrapper.get('.time-start-slim').attributes('aria-describedby')).toBeUndefined()
+})
+
+it('sends a prompt answer\'s deliberate pick of the value it was seeded with', async () => {
+  const handler = { ...board, fields: [{ ...board.fields[0], per_issue: true },
+    { key: 'activity', label: 'Activity', required: true }] }
+  const current = status({ prompts: [prompt13] })
+  current.projects.alpha = option(projects[0], handler, ['acme'],
+    { titles: [], clients: ['acme'], fields: { task_id: ['abc123x'], activity: ['dev', 'support'] } })
+  api.fetchTimeStatus.mockResolvedValue(current)
+  const wrapper = mountApp()
+  await flushPromises()
+  await wrapper.get('#time-tracking-bar .time-chip-prompt').trigger('click')
+  await flushPromises()
+  await bar(wrapper).get('.time-field[data-field="task_id"] input').setValue('zzz999q')
+  bar(wrapper).getComponent('.time-field[data-field="activity"]').vm.$emit('update:modelValue', 'dev')
+  await flushPromises()
+  await button(bar(wrapper), 'Start').trigger('click')
+  await flushPromises()
+  expect(api.startTime.mock.calls.at(-1)[0]).toEqual({ prompt: 6, fields: { task_id: 'zzz999q', activity: 'dev' } })
+})
+
+it('shows the answered field once the running timer\'s own prompt is answered', async () => {
+  const own = { ...prompt13, id: 7, work_key: ISSUE, label: '#12', issues: [ISSUE] }
+  const before = running({ mode: 'auto', fields: {}, unassigned: ['task_id'], issues: [ISSUE], work_key: ISSUE })
+  api.fetchTimeStatus.mockResolvedValue(status({ prompts: [own], running: before }))
+  const wrapper = mountApp()
+  await flushPromises()
+  await wrapper.get('#time-tracking-bar .time-chip-prompt').trigger('click')
+  await flushPromises()
+  await bar(wrapper).get('.time-field[data-field="task_id"] input').setValue('zzz999q')
+  await flushPromises()
+  api.startTime.mockResolvedValue({ ok: true, outcome: 'updated' })
+  api.fetchTimeStatus.mockResolvedValue(status({ running: { ...before, fields: { task_id: 'zzz999q' }, unassigned: [] } }))
+  await button(bar(wrapper), 'Start').trigger('click')
+  await flushPromises()
+  expect(bar(wrapper).get('.time-field[data-field="task_id"] input').element.value).toBe('zzz999q')
+  expect(button(bar(wrapper), 'Update')).toBeUndefined()
+})
+
+it('keeps what is typed when a poll changes the running timer\'s unassigned fields', async () => {
+  const timer = running({ mode: 'auto', fields: {}, unassigned: ['task_id'], issues: [ISSUE], work_key: ISSUE })
+  const wrapper = mountPane(TimeTrackingBar, { status: status({ running: timer }), defaultProject: 'alpha' })
+  await flushPromises()
+  await wrapper.get('.time-title input').setValue('Renamed')
+  await flushPromises()
+  // Answered elsewhere (another tab, chat, a key-memory fill).
+  await wrapper.setProps({ status: status({ running: { ...timer, fields: { task_id: 'abc123x' }, unassigned: [] } }) })
+  await flushPromises()
+  expect(wrapper.getComponent('.time-title').props('modelValue')).toBe('Renamed')
+
+  // The same for an answer being typed into a prompt while the timer changes.
+  await wrapper.setProps({ status: status({ prompts: [prompt13], running: timer }), focus: { id: 'alpha', nonce: 1, prompt: prompt13 } })
+  await flushPromises()
+  await wrapper.get('.time-field[data-field="task_id"] input').setValue('zzz999q')
+  await flushPromises()
+  await wrapper.setProps({ status: status({ prompts: [prompt13], running: { ...timer, unassigned: [] } }) })
+  await flushPromises()
+  expect(wrapper.get('.time-field[data-field="task_id"] input').element.value).toBe('zzz999q')
+})

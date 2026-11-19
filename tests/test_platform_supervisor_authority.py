@@ -331,6 +331,9 @@ def mirrored(project_client, tmp_path):
         def ask(text, **kw):
             question = agent_posts(plane, "question", text, **kw)
             _until(lambda: question.id in hub.journal.question_states(session))
+            # The answer route probes /healthz on a 1 s budget for a bus; a slow
+            # probe under load sends it down the file path, which has no message_id.
+            _until(lambda: hub.supports(session))
             return question
 
         yield plane, session, assistant_headers, ask

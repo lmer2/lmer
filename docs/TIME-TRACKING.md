@@ -725,7 +725,7 @@ Every route is under the platform's usual authentication. Refusals answer
 
 | route | does |
 |---|---|
-| `GET /api/time/status?project=&record=` | The acting person's running timer (`running`: project, mode `manual`/`auto`, start, last activity, client, title, fields, `sessions`, `identity` (the entry's run, or null), `issues`, `work_key`, `title_source` (`run`, `person`, `recent` or null), `sources` (`person` for each value a person set, `key` for a field value their memory for the work item supplied), `unassigned` (required fields it runs without), `elapsed_seconds`, `idle_at`), `running_elsewhere`, `warnings` (`no_client`, `missing_field`, `handler`, `held`, `writer`), `prompts` (each `{id, workspace_id, project_key, project_name, work_key, label, run, issues, missing: [{key, label, per_issue}], at, message}`), the `pause` window, the `outbox`, `automatic` (`{on, off_since}`), `writer_refusal`, `unmapped` identities, `acting` (who, and `via`: `default_person`, `record`, `request` or `session`), the defined `handlers` and `handler_problems`, and per-project options under `projects`: handler definition, client labels, idle grace, recent titles, clients and field values, and `key_suggestions` (`[{key, matched, taken}]`, the registry short names offered for the project key; always empty for an assistant). The operator sees every active project. An assistant sees its own: `running` only when the timer is on its project (otherwise `running` is null and `running_elsewhere` is true), prompts and warnings for its project only, and no `writer_refusal` or `outbox.last_error`. |
+| `GET /api/time/status?project=&record=` | The acting person's running timer (`running`: project, mode `manual`/`auto`, start, last activity, client, title, fields, `sessions`, `identity` (the entry's run, or null), `issues`, `work_key`, `title_source` (`run`, `person`, `recent`, or `""` when the title has no source), `sources` (`person` for each value a person set, `key` for a field value their memory for the work item supplied), `unassigned` (required fields it runs without), `elapsed_seconds`, `idle_at`), `running_elsewhere`, `warnings` (`no_client`, `missing_field`, `handler`, `held`, `writer`), `prompts` (each `{id, workspace_id, project_key, project_name, work_key, label, run, issues, missing: [{key, label, per_issue}], at, message}`), the `pause` window, the `outbox`, `automatic` (`{on, off_since}`), `writer_refusal`, `unmapped` identities, `acting` (who, and `via`: `default_person`, `record`, `request` or `session`), the defined `handlers` and `handler_problems`, and per-project options under `projects`: handler definition, client labels, idle grace, recent titles, clients and field values, and `key_suggestions` (`[{key, matched, taken}]`, the registry short names offered for the project key; always empty for an assistant). The operator sees every active project. An assistant sees its own: `running` only when the timer is on its project (otherwise `running` is null and `running_elsewhere` is true), prompts and warnings for its project only, and no `writer_refusal` or `outbox.last_error`. |
 | `POST /api/time/start` `{project, client?, title?, fields?, record?, prompt?}` | Start by hand. `project` is the workspace id. `prompt` (an id from `status`) answers that prompt instead, and `project` may then be left out. `422 time_refused` with `missing` while a required field has no valid value. |
 | `POST /api/time/stop` `{project?, record?}` | Stop by hand, opening the pause window when `time_pause_hours` gives it a length. With `project`, only when the running timer is on it. |
 | `PATCH /api/time/current` `{client?, title?, fields?, record?, base?}` | Edit the running timer. An omitted value is left as it is; `""` clears it. A change after time has accrued splits the entry (outcome `split`). `base` holds the values the caller's form loaded: a value equal to it is not an edit. |
@@ -874,14 +874,18 @@ process, outside lmer.
     elapsed time and mode, or with no timer the project a Start would track.
     Then the warning chips (no client, a missing handler field, entries held by
     sync, entries not written, a suppressed automatic start), then Start or
-    Stop, and **Edit**. A held chip opens the entries page filtered to held
+    Stop, and **Edit**. A greyed-out Start says why beside it (no project, the
+    required fields still missing, or a field that fails its pattern). A held chip opens the entries page filtered to held
     entries; a prompt chip opens the editor on that project.
   - **Edit** adds the controls: project, client and title (comboboxes with the
     project's labels and recent titles), one input per handler field (label,
     `*` when required, hint, recent values, pattern check), then Start, Update
     (when the running timer's values were edited), Stop, **View entries** and
     the **Automatic** switch, which turns the person's automatic tracking on or
-    off. Start stays disabled until every required field is valid. Missing
+    off. Start stays disabled until every required field is valid. Answering
+    a prompt, the fields it lacks start empty and the others show the
+    project's recent value; Start sends what was typed or picked, a pick of
+    the shown value included, and leaves the rest for the daemon to fill. Missing
     fields, a missing client, a handler warning, automatic tracking being off,
     and the pause window are shown here. **Done** returns to slim.
 - **Sidebar.** The project that is tracking carries a timer icon: plain for

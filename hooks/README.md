@@ -190,7 +190,7 @@ Fires once per distinct milestone, capped at 3 per session via a `/tmp`
 marker keyed on `LMER_SESSION_ID` and written atomically (a torn marker reads
 as corrupt, which would disable the guard for the session). Kill switch:
 `LMER_SIGNAL_GUARD` with `get_bool_env` semantics. Fan-out children
-(`LMER_NONINTERACTIVE`) are skipped entirely — a `claude -p` child's only
+(`LMER_FANOUT_CHILD`) are skipped entirely — a `claude -p` child's only
 output is its last turn, so a Stop block would replace the result its parent
 is waiting for. Fails open on every error path, including a marker write
 failure (which drops the nudge rather than risk an uncapped one).

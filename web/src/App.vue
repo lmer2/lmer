@@ -1849,6 +1849,13 @@ onUnmounted(() => {
   width: auto !important;
 }
 
+/* The app bar's notch padding (style.css) is not in --v-layout-top, which is where
+   the framework places this item, so without the margin the bar's lower edge covers
+   it. The bar pads its own content clear of a landscape notch. */
+.time-bar-slot {
+  margin-top: env(safe-area-inset-top, 0px);
+}
+
 .app-narrow .time-bar-slot {
   left: var(--app-inset) !important;
   right: var(--app-inset) !important;

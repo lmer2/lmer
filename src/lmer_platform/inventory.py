@@ -287,6 +287,12 @@ STALL_PATHS = ("unanswered", "api_error", "backstop")
 #: record — so typing ``/usage`` into a healthy run manufactured a halt.
 INPUT_ROLES = ("user", transcripts.MONITOR_ROLE, transcripts.PLATFORM_ROLE)
 
+#: SIGKILL, as a shell-style exit status (passed through from the container) and
+#: as the launcher's own ``process.wait()`` reports it. The OOM killer is its
+#: usual sender.
+_KILLED_EXIT_CODE = 137
+_SIGKILL = 9
+
 
 @dataclass(frozen=True)
 class Attention:
@@ -1046,6 +1052,25 @@ def _was_wound_down(session: Optional[dict]) -> bool:
     return lifecycle.get("verb") == VERB_WIND_DOWN
 
 
+def _crash_note(session: Optional[dict], otherwise: str) -> str:
+    """The exit code a watcher recorded for a dead session, else *otherwise*.
+
+    The code is the host launcher's, which mostly but not always passes the
+    container's through, so the note names the session, not the container.
+    """
+    exited = (session or {}).get("exited")
+    code = exited.get("code") if isinstance(exited, dict) else None
+    if not isinstance(code, int) or isinstance(code, bool) or code == 0:
+        return otherwise
+    if code == -_SIGKILL:
+        return f"the session was killed by signal {_SIGKILL} (out of memory likely)"
+    if code < 0:
+        return f"the session was killed by signal {-code}"
+    if code == _KILLED_EXIT_CODE:
+        return f"killed (out of memory likely), the session exited with code {code}"
+    return f"the session exited with code {code}"
+
+
 def _observed_bad_exit(session: Optional[dict]) -> bool:
     """Did a watcher see this session's process exit badly?
 
@@ -1213,7 +1238,7 @@ def _derive(
         # leftover entry with a dead PID means something actually died.
         return "crashed", Attention(
             reason="crashed",
-            note="session process is gone with no recorded stop reason",
+            note=_crash_note(session, "session process is gone with no recorded stop reason"),
             since=(session or {}).get("started_at"),
         )
 
@@ -1308,7 +1333,7 @@ def _view_from_session(
     if not live and not wound_down:
         attention = Attention(
             reason="crashed",
-            note="session process is gone and its run state is not in the mirror",
+            note=_crash_note(entry, "session process is gone and its run state is not in the mirror"),
             since=entry.get("started_at"),
         )
     elif live and questions and attention is None:

@@ -9,6 +9,7 @@ serves text a scrub would have masked.
 
 import pathlib
 import sqlite3
+import threading
 
 import pytest
 
@@ -53,19 +54,25 @@ def _save_spool(notes):
 
 
 class _Reads:
-    """Counts sqlite opens and file reads while it is installed."""
+    """Counts sqlite opens and file reads on this thread while it is installed.
+
+    This thread only: the patches are process-wide, and a spawn watcher an earlier
+    test left running reads its session's registry entry when that child exits,
+    which would land in whichever load was being counted.
+    """
 
     def __init__(self, monkeypatch):
         self.connects = 0
         self.files = 0
+        self.thread = threading.get_ident()
         connect, read_text = sqlite3.connect, pathlib.Path.read_text
 
         def counting_connect(*args, **kwargs):
-            self.connects += 1
+            self.connects += threading.get_ident() == self.thread
             return connect(*args, **kwargs)
 
         def counting_read_text(path, *args, **kwargs):
-            self.files += 1
+            self.files += threading.get_ident() == self.thread
             return read_text(path, *args, **kwargs)
 
         monkeypatch.setattr(sqlite3, "connect", counting_connect)
@@ -110,6 +117,19 @@ def test_a_large_spool_costs_the_same_reads_as_a_small_one(fleet, monkeypatch):
     assert large == small
     connects, files = large
     assert connects < 10 and files < 10
+
+
+def test_the_read_count_leaves_out_other_threads(fleet, monkeypatch):
+    """Another thread's read during a load is not the load's cost."""
+    other = pathlib.Path(store.PLATFORM_DIR) / "other.txt"
+    other.write_text("x")
+    with monkeypatch.context() as patch:
+        reads = _Reads(patch)
+        reader = threading.Thread(target=other.read_text)
+        reader.start()
+        reader.join()
+        other.read_text()
+    assert reads.files == 1
 
 
 def test_a_warm_spool_load_scrubs_nothing(fleet, monkeypatch):

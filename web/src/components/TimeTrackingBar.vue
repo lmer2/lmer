@@ -43,6 +43,10 @@ const text = (value) => (typeof value === 'string' ? value.trim() : value == nul
 
 // Set when something is typed into the form, cleared when it is seeded or sent.
 let touched = false
+// What was typed or picked, by name (`client`, `title`, a field key): a prompt's
+// answer sends these even when one equals its seed, so a deliberate pick of the
+// shown value is the person's (D25.1), and leaves the untouched seeds to the daemon.
+const picked = new Set()
 // The form as a prompt seeded it.
 let seed = null
 
@@ -63,16 +67,21 @@ watch(() => props.focus?.nonce, () => {
 }, { immediate: true })
 const prompt = computed(() => (answering.value?.workspace_id === selectedId.value ? answering.value : null))
 
-// Re-seeded only when the project or the running timer changes: the status poll
-// replaces `status` every few seconds, and a seed on every reply would wipe what is
-// being typed. Separate sources, because a getter returning an array is a new
-// array every time and would count every reply as a change.
-watch([selectedId, runningHere, () => running.value?.start, () => prompt.value?.id], () => {
+// Re-seeded when the project, the running timer or the prompt being answered
+// changes, not on every status poll, which would wipe what is being typed.
+watch([selectedId, runningHere, () => running.value?.start, () => prompt.value?.id], reseed, { immediate: true })
+// An answer to the running timer's own prompt keeps its start and shows only here.
+// The change can also come from another tab, chat or a key-memory fill, so it never
+// replaces what is being typed. Joined, because a fresh array would count every poll.
+watch(() => (running.value?.unassigned || []).join(), () => { if (!touched) reseed() })
+
+function reseed() {
   touched = false
+  picked.clear()
   error.value = null
   // An answer is the prompt's, whatever runs in its project: what it lacks starts
-  // empty, the rest shows what the daemon fills in itself, and only what is typed
-  // over that is sent.
+  // empty, the rest shows the project's recent value as the likely fill, and only
+  // what is typed or picked is sent.
   if (prompt.value) {
     const lacking = new Set(prompt.value.missing.map(item => item.key))
     form.value = { client: project.value?.clients?.[0] || null, title: null,
@@ -94,14 +103,16 @@ watch([selectedId, runningHere, () => running.value?.start, () => prompt.value?.
   // reuses a recent value on its own (D19); the recent values are offered below.
   form.value = { client: project.value?.clients?.[0] || null, title: null,
     fields: Object.fromEntries(handlerFields.value.map(item => [item.key, ''])) }
-}, { immediate: true })
+}
 
 function edit(change) {
   touched = true
+  Object.keys(change).filter(name => name !== 'fields').forEach(name => picked.add(name))
   form.value = { ...form.value, ...change }
 }
 function editField(key, value) {
   edit({ fields: { ...form.value.fields, [key]: value ?? '' } })
+  picked.add(`field:${key}`)
 }
 
 // Python's re.fullmatch, which is what the daemon checks a value with. A pattern
@@ -131,6 +142,13 @@ const dirty = computed(() => runningHere.value && !!base.value
   && JSON.stringify(sent()) !== JSON.stringify(base.value))
 const canStart = computed(() => ready.value && !busy.value
   && (!!prompt.value || !(runningHere.value && running.value.mode === 'manual')))
+// Why the slim line's Start is greyed out, said beside it: the fields are out of sight there.
+const startBlocked = computed(() => {
+  if (busy.value || canStart.value) return ''
+  if (!project.value) return 'no project'
+  if (missingFields.value.length) return `needs ${missingFields.value.map(item => item.label).join(', ')}`
+  return handlerFields.value.some(item => fieldProblems.value[item.key]) ? 'a field is not valid' : ''
+})
 
 async function act(call) {
   busy.value = true
@@ -148,10 +166,11 @@ async function act(call) {
 const start = () => act(async () => {
   if (prompt.value) {
     const now = sent()
-    const typed = (value, was) => (value && value !== was ? value : undefined)
-    const fields = Object.fromEntries(Object.entries(now.fields).filter(([key, value]) => typed(value, seed.fields[key])))
-    await startTime({ prompt: prompt.value.id, client: typed(now.client, seed.client),
-      title: typed(now.title, seed.title), fields })
+    const typed = (name, value, was) => (value && (value !== was || picked.has(name)) ? value : undefined)
+    const fields = Object.fromEntries(Object.entries(now.fields)
+      .filter(([key, value]) => typed(`field:${key}`, value, seed.fields[key])))
+    await startTime({ prompt: prompt.value.id, client: typed('client', now.client, seed.client),
+      title: typed('title', now.title, seed.title), fields })
   } else {
     await startTime({ client: text(form.value.client) || undefined, title: text(form.value.title) || undefined,
       fields: fieldValues.value, project: selectedId.value })
@@ -237,8 +256,11 @@ onBeforeUnmount(() => { observer?.disconnect() })
         size="small" variant="flat" :color="chip.kind === 'held' || chip.kind === 'writer' ? 'error' : 'warning'"
         :prepend-icon="mdiAlertOutline" :title="chip.title" @click="choose(chip)">{{ chip.text }}</v-chip>
       <span class="time-slim-actions">
+        <span v-if="!editing && !running && startBlocked" id="time-start-blocked"
+          class="time-start-blocked text-body-small">{{ startBlocked }}</span>
         <v-btn v-if="!editing && !running" class="time-start time-start-slim" color="primary" variant="flat" size="small"
-          :prepend-icon="mdiPlay" :disabled="!canStart" :loading="busy" @click="start">Start</v-btn>
+          :prepend-icon="mdiPlay" :disabled="!canStart" :loading="busy"
+          :aria-describedby="startBlocked ? 'time-start-blocked' : undefined" @click="start">Start</v-btn>
         <v-btn v-if="!editing && running" class="time-stop time-stop-slim" variant="tonal" size="small"
           :prepend-icon="mdiStop" :disabled="busy" @click="stop">Stop</v-btn>
         <v-btn class="time-edit" variant="text" size="small" :prepend-icon="editing ? mdiChevronUp : mdiPencilOutline"
@@ -306,7 +328,7 @@ onBeforeUnmount(() => { observer?.disconnect() })
 .time-tracking-bar {
   max-height: calc(100dvh - var(--v-layout-top, 64px) - env(safe-area-inset-top, 0px));
   overflow-y: auto;
-  padding: 6px 12px;
+  padding: 6px calc(12px + env(safe-area-inset-right, 0px)) 6px calc(12px + env(safe-area-inset-left, 0px));
   border-radius: 0;
 }
 .time-bar-slim {
@@ -346,6 +368,10 @@ onBeforeUnmount(() => { observer?.disconnect() })
 .time-chip :deep(.v-chip__content) {
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.time-start-blocked {
+  opacity: .8;
   white-space: nowrap;
 }
 .time-slim-actions {

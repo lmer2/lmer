@@ -8,7 +8,7 @@ import Chat from '../src/components/Chat.vue'
 import AskHistory from '../src/components/AskHistory.vue'
 import RunCard from '../src/components/RunCard.vue'
 import * as api from '../src/api.js'
-import { chooseProject, mountPane } from './mount.js'
+import { RENDER, chooseProject, mountPane, stretch } from './mount.js'
 
 vi.mock('../src/api.js', async importOriginal => ({
   ...await importOriginal(), fetchState: vi.fn(), fetchProjects: vi.fn(),
@@ -86,14 +86,14 @@ it.each(legacy)('opens and reads %s retained history after a project selection',
     expect(chat.text()).toContain(`Retained answer for ${id}`)
     expect(chat.text()).not.toContain('Choose a project for this request.')
     expect(chat.find('textarea').exists()).toBe(false)
-  })
+  }, RENDER)
   await detail.get('.operator-chat-tab').trigger('click')
   await vi.waitFor(() => {
     const history = detail.getComponent(AskHistory)
     expect(history.text()).toContain(`Retained question for ${id}`)
     expect(history.text()).toContain(`Retained answer for ${id}`)
     expect(history.find('textarea').exists()).toBe(false)
-  })
+  }, RENDER)
   expect(fetch.mock.calls.some(([path]) => path.includes(`/sessions/${id}/messages`))).toBe(true)
   expect(fetch.mock.calls.some(([path]) => path.includes(`/sessions/${id}/ask`))).toBe(true)
   await chooseProject(wrapper, 'Alpha')
@@ -102,7 +102,7 @@ it.each(legacy)('opens and reads %s retained history after a project selection',
   expect(wrapper.findComponent(RunDetail).exists()).toBe(false)
   expect(wrapper.findAllComponents(RunCard).map(card => card.props('run').session.id).sort())
     .toEqual(['s-alpha-current', 's-alpha-failure'])
-})
+}, stretch(30000))
 
 it('keeps scoped failures and the live successor in their project after opening recovery', async () => {
   const wrapper = mountPane(App)

@@ -2666,3 +2666,25 @@ def test_a_uid_session_with_no_record_is_its_own_row(tmp_path):
     )
     assert sorted(run.uid for run in inv.runs) == [UID_ONE, UID_TWO]
     assert {run.slug for run in inv.runs} == {"chat"}
+
+
+@pytest.mark.parametrize("exited, note", [
+    ({"code": 137, "clean": False}, "killed (out of memory likely), the session exited with code 137"),
+    ({"code": -9, "clean": False}, "the session was killed by signal 9 (out of memory likely)"),
+    ({"code": -15, "clean": False}, "the session was killed by signal 15"),
+    ({"code": 2, "clean": False}, "the session exited with code 2"),
+    (None, None),
+    ({"code": "137"}, None),
+], ids=["sigkill status", "launcher sigkilled", "launcher signalled", "another code",
+        "nothing recorded", "an unreadable code"])
+def test_a_crash_names_the_exit_code_a_watcher_recorded(tmp_path, exited, note):
+    """The launcher log said "container exited with code 137" while the digest
+    said only that the process was gone."""
+    extra = {} if exited is None else {"exited": exited}
+    ref = plant_run(tmp_path, "r1", state_yaml=state_yaml(status="in-progress"))
+    with_dir = inventory.build_inventory([ref], [session("r1", live=False, **extra)]).runs[0]
+    without = inventory.build_inventory([], [session("r1", live=False, **extra)]).runs[0]
+
+    assert with_dir.state == without.state == "crashed"
+    assert with_dir.attention.note == (note or "session process is gone with no recorded stop reason")
+    assert without.attention.note == (note or "session process is gone and its run state is not in the mirror")
