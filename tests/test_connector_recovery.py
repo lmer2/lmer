@@ -1,10 +1,11 @@
 """Operator recovery goes through the executable CLI and durable lease."""
 import json
+from types import SimpleNamespace
 
 import pytest
 
-from lmer_cli import comms
-from lmer_cli.connector_delivery import checkpoint_path, marker_path, receipt_path
+from lmer_cli import comms, connector_recovery, thread_posts
+from lmer_cli.connector_delivery import RecoveryRequired, checkpoint_path, marker_path, receipt_path
 from lmer_cli.connector_ownership import read_json
 from tests.timing_budgets import SETTLE, STOP, XDIST_GROUP, child_evidence
 from tests.test_connector_process import child, wait_for
@@ -291,3 +292,26 @@ def test_interrupted_receipt_cli_resumes_saved_confirmation_without_send(child):
         assert child.supervisor.log.read_since(0)[0][0].id == source.id
     finally:
         resumed.stop(timeout=STOP)
+
+
+@pytest.mark.parametrize("footer", [None, "Sent by run-a · box/ab12"])
+@pytest.mark.parametrize("transport", ["slack", "matrix"])
+def test_a_receipt_verifies_the_text_with_its_sent_by_line(transport, footer):
+    """#626: what a send put in the thread is its text and the line under it;
+    a receipt compared against the text alone refused every signed send."""
+    payload = {"text": "hello world", **({"footer": footer} if footer else {})}
+    posted = thread_posts.signed(payload["text"], footer)
+    stub = SimpleNamespace(key=SimpleNamespace(transport=transport, conversation="C1", root="1.0"))
+    if transport == "slack":
+        message = {"ts": "9.9", "user": "UBOT", "thread_ts": "1.0", "text": posted}
+        remote = SimpleNamespace(get_replies=lambda conversation, root: [message], auth_test=lambda: "UBOT")
+    else:
+        event = {"event_id": "$e", "sender": "@bot:example.org", "type": "m.room.message",
+                 "content": {"body": posted, "m.relates_to": {"rel_type": "m.thread", "event_id": "1.0"}}}
+        remote = SimpleNamespace(get_event=lambda conversation, reference: event)
+    reference = "9.9" if transport == "slack" else "$e"
+    connector_recovery.Recovery._verify_remote(stub, reference, payload, remote, "@bot:example.org")
+    with pytest.raises(RecoveryRequired):
+        connector_recovery.Recovery._verify_remote(
+            stub, reference, {**payload, "text": "something else"}, remote, "@bot:example.org",
+        )

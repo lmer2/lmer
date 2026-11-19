@@ -43,7 +43,7 @@ from slack_chat.client import SlackClient
 from slack_chat.permalink import slack_thread_link
 
 from . import dm_access, dm_parents
-from .thread_posts import Poster, slack_file_name, tagged
+from .thread_posts import Poster, slack_file_name, speaker_line
 from .threads import (
     CHANNEL_MATRIX, CHANNEL_SLACK, ChannelRef, ThreadError, ThreadRef,
     parse_channel, parse_thread,
@@ -68,10 +68,8 @@ __all__ = [
 DAEMON_ENVIRONMENT = "the daemon's environment"
 CLI_ENVIRONMENT = "this lmer process's environment"
 
-#: What one post carries. Slack's own limit is 40 000 characters; a thread reply
-#: is read on a phone, and the connectors already hold themselves to this. A post
-#: over it is sent clipped and **says so** — see :func:`_clip`.
-MAX_POST_CHARS = 3500
+#: A post over this is sent clipped and **says so** — see :func:`_clip`.
+MAX_POST_CHARS = thread_posts.MAX_POST_CHARS
 
 #: Bytes of one thread file copied into the upload store. A read of a thread is
 #: a convenience, not a mirror of somebody's file share.
@@ -1016,31 +1014,30 @@ def post_thread(
         raise ThreadError("a post needs text", status=400)
     if ref is None or client is None:
         ref, client, _fetched = resolve_thread(permalink, env=env, where=where)
-    composed = tagged(label, body, slack_markup=ref.channel == CHANNEL_SLACK)
+    footer = speaker_line(label, slack_markup=ref.channel == CHANNEL_SLACK) or None
     named = list(attachments or [])
     if ref.channel == CHANNEL_SLACK:
-        posted = _post_slack(ref, client, composed, named, store=store, poster=poster, label=label)
+        posted = _post_slack(ref, client, body, named, store=store, poster=poster, footer=footer)
     else:
-        posted = _post_matrix(ref, client, composed, named, store=store, env=env, poster=poster, label=label)
+        posted = _post_matrix(ref, client, body, named, store=store, env=env, poster=poster, footer=footer)
     return {"thread": _thread_summary(ref), "posted": posted}
 
 
-def _clip(text: str) -> tuple[str, bool]:
-    """The text a thread will take, and whether anything was left behind.
+def _clip(text: str, footer: Optional[str] = None) -> tuple[str, bool]:
+    """The text a thread will take, and whether anything was left behind. The
+    "Sent by" line under it counts against the same limit (#626).
 
     Reported rather than done quietly: the bus record keeps the whole message, so
     a caller told "posted" while the thread got two thirds of it has no way to
     find out — which is the shape of failure this feature's own honesty rules are
     written against.
     """
-    if len(text) <= MAX_POST_CHARS:
-        return text, False
-    return text[: MAX_POST_CHARS - 1] + "…", True
+    return thread_posts.fit(text, footer, MAX_POST_CHARS)
 
 
 def _post_slack(
     ref: ThreadRef, client, text: str, attachments: list, *,
-    store: Optional[UploadStore] = None, poster: Optional[Poster] = None, label: Optional[str] = None,
+    store: Optional[UploadStore] = None, poster: Optional[Poster] = None, footer: Optional[str] = None,
 ) -> dict:
     # deferred: import cost — matrix_bridge.scrub -> lmer_platform.transcripts adds ~270 ms
     from matrix_bridge.scrub import scrub_text
@@ -1049,10 +1046,11 @@ def _post_slack(
         name = item.get("name") if isinstance(item, dict) else None
         if name:
             text += f"\n📎 {slack_file_name(name)}"
-    body, clipped = _clip(scrub_text(text))
+    footer = scrub_text(footer) if footer else None
+    body, clipped = _clip(scrub_text(text), footer)
     channel, thread_ts = ref.key["channel"], ref.key["thread_ts"]
     try:
-        ts = client.post_message(channel, thread_ts, body)
+        ts = client.post_message(channel, thread_ts, body, footer=footer)
     except Exception as exc:
         raise _slack_failure(exc, channel) from None
     if poster is not None:
@@ -1081,14 +1079,11 @@ def _post_slack(
         try:
             note_ts = client.post_message(
                 channel, thread_ts,
-                tagged(
-                    label,
-                    "\n".join(
-                        withheld_note(item["name"], item["reason"], slack_markup=True)
-                        for item in withheld
-                    ),
-                    slack_markup=True,
+                "\n".join(
+                    withheld_note(item["name"], item["reason"], slack_markup=True)
+                    for item in withheld
                 ),
+                footer=footer,
             )
         except Exception as exc:
             logger.warning("thread_post_note_failed channel=%s error=%s", channel, exc)
@@ -1106,7 +1101,7 @@ def _post_slack(
 def _post_matrix(
     ref: ThreadRef, client, text: str, attachments: list, *,
     store: Optional[UploadStore], env: Optional[dict], poster: Optional[Poster] = None,
-    label: Optional[str] = None,
+    footer: Optional[str] = None,
 ) -> dict:
     # deferred: import cost — matrix_bridge.scrub -> lmer_platform.transcripts adds ~310 ms
     from matrix_bridge.scrub import scrub_text
@@ -1114,11 +1109,12 @@ def _post_matrix(
     from matrix_chat.connector import AUTHENTICATED_MEDIA_ENV
 
     room, event = ref.key["room"], ref.key["event"]
-    body, clipped = _clip(scrub_text(text))
+    footer = scrub_text(footer) if footer else None
+    body, clipped = _clip(scrub_text(text), footer)
     # On the event, not in a registry: matrix hands the content back verbatim.
     stamp = thread_posts.matrix_content(poster)
     try:
-        event_id = client.send_thread_text(room, event, body, extra=stamp)
+        event_id = client.send_thread_text(room, event, body, extra=stamp, footer=footer)
     except Exception as exc:
         raise _matrix_failure(exc, room) from None
     authenticated = get_bool_env(
@@ -1136,15 +1132,11 @@ def _post_matrix(
         if reason:
             withheld.append({"name": name, "reason": reason})
     if withheld:
-        with_note = tagged(
-            label,
-            "\n".join(withheld_note(item["name"], item["reason"]) for item in withheld),
-            slack_markup=False,
-        )
+        with_note = "\n".join(withheld_note(item["name"], item["reason"]) for item in withheld)
         try:
             client.send_thread_text(
                 room, event, with_note, last_event_id=event_id, msgtype="m.notice",
-                extra=stamp,
+                extra=stamp, footer=footer,
             )
         except Exception as exc:
             logger.warning("thread_post_note_failed room=%s error=%s", room, exc)

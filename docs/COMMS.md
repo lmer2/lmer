@@ -1010,7 +1010,7 @@ is never blindly replayed. The connector runs until stopped:
   and records from its own channel, and posts the rest (a question with numbered options,
   an answer from another channel with who gave it, milestones with a
   glyph, other channels' messages tagged `💬 [<channel> · <author>] …`; what the
-  session says itself carries its speaker tag, below), and acks its
+  session says itself carries a "Sent by" line under it, below), and acks its
   position under a per-thread subscriber name (`slack:<hash>` / `matrix:<hash>`).
   Every posted text, Slack's and matrix's alike, goes through the shared
   value-and-shape credential scrub *before* it is clipped, so options display
@@ -1317,59 +1317,90 @@ because the alternative is that this failure looks exactly like the one it
 replaced (nothing, anywhere), and a single line per connector would be spent on
 the first benign expiry and silent about a stamp that broke an hour later.
 
-### Who is speaking: the speaker tag
+### Who is speaking: the "Sent by" line
 
 Several sessions can share one thread through one Slack app or one matrix bot
 account, so the app's name says nothing about which session wrote a post
-(#574). Every post a session makes into a thread therefore starts with one
-**speaker tag**:
+(#574). Sessions on different machines can share a thread too, and two of them
+can have the same run slug. Every post a session makes into a thread therefore
+ends with one muted **"Sent by" line**, under the text and kept apart from it
+(#626):
 
-| speaker | tag |
+| speaker | line |
 |---|---|
-| a run | `[<run title>]`, else `[<run slug>]`, else `[lmer session <id>]` |
-| Ratchet | `[Ratchet · <project>]`, or `[Ratchet]` when the daemon runs no projects; the configured name (`LMER_PLATFORM_ASSISTANT_NAME`) replaces `Ratchet` |
+| a run | `Sent by <run> · <taskdef> · <project> · <host>/<sid>` |
+| Ratchet | `Sent by Ratchet · <project> · <host>`; the configured name (`LMER_PLATFORM_ASSISTANT_NAME`) replaces `Ratchet`, and a daemon running no projects leaves the project out |
+| a shell `lmer chat` | `Sent by lmer session <id> · <host>`, or `lmer <task> · <host>` |
+| the platform's own post | `Sent by <assistant · project, or the operator> · <host>`; a stall notice reads `Sent by lmer platform · <host>` |
 
-For a platform session it is the same tag on every path into a thread: a
-connected thread's mirror of the session's own records (`❓ [run] question`,
-`🏁 [run] milestone`, `[run] message`), `lmer-signal post --thread`,
-`lmer-ctl thread post`, and the project Ratchet's reply to a conversation
-request. The attach and detach notices name
-the session too: `🔗 lmer is listening in this thread as [run].` A connector
-posts the untagged notice only while its supervisor has not yet said which
-session it serves. On both transports, an attachment that is withheld is
-reported in a note of its own, which is tagged too (`[run] 📎 report.txt
-withheld: …`), and so is the notice for an inbound post the bus refused
-(`[run] This message didn't reach the session: …`); an uploaded file carries
-the poster stamp, not a tag.
+- **run** is the run's title, else its slug, else `lmer session <id>`.
+- **taskdef** is left out when the name shown is the taskdef or starts with it followed by `-`, as `develop-issue-12` does.
+- **project** is the platform project the session lives in. A run outside any platform project has no project part: the line never names the repository host or path, since the thread may be in another company's workspace.
+- **host** is `LMER_HOST`, else the first DNS label of the daemon's hostname (docs/LMER-CLI.md).
+- **sid** is the last four characters of the platform session id, which is what the run page shows. It is left out when the name already holds the whole id (`lmer session <id>`).
 
-Only what the session itself said is tagged: its agent records and, for
+A part that is not known is left out, never guessed. Example:
+
+```
+🏁 Pushed MR !512: login timeout fix, gate green.
+Sent by auth fix · develop · Alpha · box1/2985
+```
+
+On Slack the text goes in `section` blocks and the line in a `context` block,
+which Slack shows small and grey. The plain `text` that notifications and
+history readers get ends with the same line. A text over a section's 3000
+characters is split at line ends, or inside a line where no link, entity or
+backtick run is cut. A code fence split in two is closed and reopened. On matrix
+the plain `body` ends with the line. A `formatted_body` (`org.matrix.custom.html`)
+shows it in `<sub>` with Element's muted grey, after the escaped text; a post
+whose content would pass 40000 bytes with it is sent plain only, so a homeserver
+does not refuse it. The text itself is never read as HTML.
+
+The line counts toward the post's length cap: a mirrored post is cut so that
+text and line together fit 3500 characters on Slack and 3000 on matrix, before
+the pair is committed, so a retry re-sends what was committed.
+
+It is the same line on every path into a thread:
+
+- a connected thread's mirror of the session's own records (questions,
+  milestones and messages);
+- `lmer-signal post --thread`;
+- `lmer-ctl thread post`;
+- the project Ratchet's reply to a conversation request;
+- the attach and detach notices;
+- the note reporting a withheld attachment, signed as the record it belongs to;
+- the notice for an inbound post the bus refused.
+
+A connector posts its notices without the line only while its supervisor has
+not yet said which session it serves. An uploaded file carries the poster
+stamp, not a line.
+
+Only what the session itself said is signed: its agent records and, for
 Ratchet, the records its supervisor marks `meta.session_origin`. Ratchet also
 writes onto a worker's bus (channel `uber-lmer`, through the platform), and in
-the worker's thread that still reads `💬 [Ratchet] …`, never as the worker.
+the worker's thread that still reads `💬 [Ratchet] …`, with no line naming the
+worker.
 
-A shell `lmer chat` has no platform run, so its connector tags the mirror
-`[lmer session <id>]` while its `lmer-signal post --thread` keeps the label the
-CLI gives it (`lmer <task>`, or `lmer session <--session>`).
-
-The tag is resolved host-side from platform state
+The line is resolved host-side from platform state
 (`lmer_platform.session_threads.speaker_label`) and re-read at most once a
 minute, because a run is usually titled after its connector starts. It is looked
 up by the platform's session id, which the daemon gives each connector it starts
-(`LMER_CHAT_PLATFORM_SESSION`); the supervisor reports only the container's own
+(`LMER_CHAT_PLATFORM_SESSION`). The supervisor reports only the container's own
 session id, which the registry does not know. A shell `lmer chat` connector has
-no platform id and looks up its supervisor's. A re-read
-that cannot identify the session keeps the tag the connector already has: a
-rotated Ratchet's registry entry is gone before its last posts are. A send that
-failed and is retried re-sends the text it first committed to rather than a new
-rendering, since delivery refuses changed content (CONNECTOR-RECOVERY.md). On
-Slack the tag is HTML-escaped on every path, so a title cannot ping; matrix
-carries it as plain text, because a bot account has one display name for every
-event.
+no platform id and looks up its supervisor's.
 
-The tag is for people. Sessions still attribute each other's posts from the
-host-stamped poster above, never from the tag. A project Ratchet's request
+A re-read that cannot identify the session keeps the line the connector already
+has, because a rotated Ratchet's registry entry is gone before its last posts
+are. A send that failed and is retried re-sends the text and line it first
+committed to rather than a new rendering, since delivery refuses changed content
+(CONNECTOR-RECOVERY.md). On Slack the line is HTML-escaped, so a title cannot
+ping. The line is scrubbed for credentials on every path.
+
+The line is for people. Sessions still attribute each other's posts from the
+host-stamped poster above, never from the line. A project Ratchet's request
 reply is stamped too, so a session connected to that thread receives it as
-`[slack · platform · Ratchet · <project>]` and does not skip it.
+`[slack · platform · Ratchet · <project>]` and does not skip it. The stamp
+carries no host; only the line does.
 
 ### Connecting and disconnecting a thread while a run is up
 
@@ -1869,8 +1900,8 @@ lmer-signal read <permalink> [--limit N] [--json] [--timeout S]
 lmer-signal post --thread <permalink> "<text>" [--attach PATH]
 ```
 
-A post carries at most 3500 characters into the thread — what the connectors
-already hold themselves to — and a longer one is sent clipped and **says so**,
+A post carries at most 3500 characters into the thread, its "Sent by" line
+included, and a longer one is sent clipped and **says so**,
 while the record on the session's own bus keeps the whole text.
 
 `read` keeps its existing default of 20 messages and maximum of 200; larger

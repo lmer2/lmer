@@ -1,0 +1,4 @@
+changed:
+- "Slack and Matrix thread posts now name their session in a muted \"Sent by\" line under the text, including host and short session id, instead of a leading tag."
+added:
+- "`LMER_HOST` names the machine in thread posts' \"Sent by\" line; it defaults to the short hostname and is passed into containers."

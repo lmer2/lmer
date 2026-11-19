@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -14,7 +15,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from lmer_cli import runref
+from lmer_cli import runref, thread_posts
 
 
 # Maximum number of times to retry after an HTTP 429 response.
@@ -27,6 +28,13 @@ CONNECTION_NOTICE_BLOCK_PREFIX = "lmer-connection-status:"
 # The files.* upload methods take form fields, not the JSON body the session defaults to.
 _FORM_HEADERS = {"Content-Type": "application/x-www-form-urlencoded"}
 _UPLOAD_TIMEOUT = 120.0
+#: Slack refuses a section block whose text is longer than this.
+MAX_SECTION_CHARS = 3000
+_FENCE = "```"
+#: Room kept in each piece to close a code fence it leaves open.
+_FENCE_ROOM = len(_FENCE) + 1
+#: What a section cut must not split: a link, an entity, a backtick run.
+_UNCUTTABLE = re.compile(r"<[^<>\n]*>|&#?\w+;|`+")
 # files.completeUploadExternal's documented errors that refuse the request; the
 # share step also takes verified_rejection's. Left out: internal_error and
 # fatal_error ("part of the operation may have succeeded"), the temporary ones,
@@ -69,6 +77,60 @@ def recent_calls(endpoint: str, window: float = CALL_WINDOW_SECONDS) -> int:
     since = time.monotonic() - min(window, CALL_WINDOW_SECONDS)
     with _CALLS_LOCK:
         return sum(1 for at in _CALLS.get(endpoint, ()) if at >= since)
+
+
+def _cut_at(line: str, limit: int) -> int:
+    """Where to cut an over-long *line*: never inside a ``<url|label>``, an
+    ``&amp;`` or a run of backticks, which a cut would leave as raw characters
+    or as a fence nobody opened. Only a span longer than a whole piece is cut."""
+    spans = [match.span() for match in _UNCUTTABLE.finditer(line)]
+    cut = limit
+    while True:
+        inside = [start for start, end in spans if start < cut < end]
+        if not inside:
+            return cut
+        if min(inside) == 0:
+            return limit
+        cut = min(inside)
+
+
+def _section_texts(text: str) -> list:
+    """*text* in pieces a section block takes, cut at line ends where it can be.
+
+    A piece that leaves a code fence open is closed and the next reopened, since
+    each section renders on its own. Always at least one piece: a section with
+    no text is refused too.
+    """
+    limit = MAX_SECTION_CHARS - 2 * _FENCE_ROOM
+    pieces, current = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if current:
+                pieces.append(current)
+                current = ""
+            cut = _cut_at(line, limit)
+            pieces.append(line[:cut])
+            line = line[cut:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            pieces.append(current)
+            current = line
+        else:
+            current = candidate
+    pieces.append(current)
+    pieces = [piece for piece in pieces if piece.strip()] or [text.strip() or " "]
+    if len(pieces) == 1:
+        return pieces
+    balanced, open_fence = [], False
+    for piece in pieces:
+        if open_fence:
+            piece = f"{_FENCE}\n{piece}"
+        if piece.count(_FENCE) % 2:
+            piece, open_fence = f"{piece}\n{_FENCE}", True
+        else:
+            open_fence = False
+        balanced.append(piece)
+    return balanced
 
 
 def strip_run_references(text: str) -> str:
@@ -264,6 +326,7 @@ class SlackClient:
         thread_ts: str,
         text: str,
         *,
+        footer: Optional[str] = None,
         connection_notice: bool = False,
     ) -> str:
         """Post a message to a channel thread.
@@ -272,6 +335,8 @@ class SlackClient:
             channel: Slack channel ID.
             thread_ts: Thread timestamp to reply in.
             text: Message text.
+            footer: The "Sent by" line, shown small and grey under the text
+                (#626); the plain ``text`` notifications show ends with it too.
             connection_notice: Mark a connector lifecycle notice for later attach snapshots.
 
         Returns:
@@ -280,19 +345,23 @@ class SlackClient:
         Raises:
             SlackError: On Slack API errors.
         """
+        # The single egress: converting per caller would leave the next
+        # poster added here a surface that leaks raw markdown (#241).
+        body = strip_run_references(text)
+        footer = strip_run_references(footer) if footer else None
         payload = {
             "channel": channel,
             "thread_ts": thread_ts,
-            # The single egress: converting per caller would leave the next
-            # poster added here a surface that leaks raw markdown (#241).
-            "text": strip_run_references(text),
+            "text": thread_posts.signed(body, footer),
         }
-        if connection_notice:
-            payload["blocks"] = [{
-                "type": "section",
-                "block_id": CONNECTION_NOTICE_BLOCK_PREFIX + uuid.uuid4().hex,
-                "text": {"type": "mrkdwn", "text": payload["text"]},
-            }]
+        if connection_notice or footer:
+            blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": part}}
+                      for part in _section_texts(body)]
+            if connection_notice:
+                blocks[0]["block_id"] = CONNECTION_NOTICE_BLOCK_PREFIX + uuid.uuid4().hex
+            if footer:
+                blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": footer}]})
+            payload["blocks"] = blocks
         data = self._request("POST", "chat.postMessage", json=payload)
         ts = data.get("ts")
         if ts is None:

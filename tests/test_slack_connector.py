@@ -74,10 +74,12 @@ class FakeSlack:
     def auth_test(self):
         return self.bot_user_id
 
-    def post_message(self, channel, thread_ts, text, *, connection_notice=False):
+    def post_message(self, channel, thread_ts, text, *, footer=None, connection_notice=False):
         self.attempts += 1
         if self.fail_post:
             raise SlackError("rate limited", code="ratelimited")
+        # What a reader sees as plain text: the footer is the last line.
+        text = thread_posts.signed(text, footer)
         ts = f"{1700000000 + len(self.posted)}.000100"
         self.posted.append((channel, thread_ts, text))
         # The bot's own post shows up in the thread, like the real thing.
@@ -1273,7 +1275,8 @@ def test_assistant_reply_reaches_slack_and_human_reply_reaches_its_pty(rig):
     rig.connector.start()
     try:
         rig.agent("message", "hello from the assistant")
-        rig.wait_until(lambda: any("[Ratchet] hello from the assistant" in text for _, _, text in rig.slack.posted))
+        rig.wait_until(lambda: any(text == "hello from the assistant\nSent by Ratchet"
+                                   for _, _, text in rig.slack.posted))
         rig.slack.human_says("hello back")
         rig.wait_until(lambda: b"hello back" in b"".join(rig.sink))
         assert b"[slack \xc2\xb7 tester] hello back" in b"".join(rig.sink)

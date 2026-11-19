@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -40,7 +41,7 @@ __all__ = [
     "RELAYED_KINDS", "CHANNEL_AGENT", "CHANNEL_TERMINAL", "CHANNEL_PLATFORM",
     "CHANNEL_UBER", "CHANNEL_SLACK", "CHANNEL_MATRIX", "CHANNEL_LABELS",
     "ASSISTANT_NAME_ENV", "DEFAULT_ASSISTANT_NAME", "LEGACY_ASSISTANT_NAME",
-    "assistant_display_name", "assistant_label_aliases",
+    "assistant_display_name", "assistant_label_aliases", "HOST_ENV", "host_label",
     "CHANNEL_SUPERVISOR", "EVENT_SESSION_END_REQUESTED", "PLATFORM_SUBSCRIBER",
     "COMMAND_CHANNELS", "MAX_TEXT_CHARS", "MAX_OPTIONS", "MAX_OPTION_CHARS",
     "MAX_OPEN_QUESTIONS", "MAX_AGENT_ENTRIES", "ACCEPTED_NEW",
@@ -97,6 +98,23 @@ DEFAULT_ASSISTANT_NAME = "Ratchet"
 #: What sessions started before the rename still type; accepted on read.
 LEGACY_ASSISTANT_NAME = "uber lmer"
 MAX_ASSISTANT_NAME_CHARS = 40
+
+
+#: The short name of the machine sessions run on (#626). Set on the host to
+#: override the hostname; the launcher forwards the resolved value into every
+#: container, which cannot see the host's own name.
+HOST_ENV = "LMER_HOST"
+MAX_HOST_CHARS = 40
+
+
+def host_label(environ: Optional[Mapping[str, str]] = None) -> str:
+    """``LMER_HOST`` when set, else the first DNS label of this machine's name:
+    short enough to sit in a line a person reads on a phone."""
+    env = os.environ if environ is None else environ
+    raw = " ".join((env.get(HOST_ENV) or "").split())
+    if not raw:
+        raw = socket.gethostname().split(".", 1)[0]
+    return raw[:MAX_HOST_CHARS]
 
 
 def assistant_display_name(environ: Optional[Mapping[str, str]] = None) -> str:

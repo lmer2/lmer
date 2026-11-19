@@ -8,8 +8,10 @@ or refused; there is no plaintext fallback.
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -17,6 +19,8 @@ from typing import Optional
 from urllib.parse import quote
 
 import requests
+
+from lmer_cli import thread_posts
 
 from .crypto import UNDECRYPTABLE, BridgeCrypto, CryptoError
 
@@ -26,6 +30,12 @@ __all__ = ["MatrixError", "MatrixAccount", "MatrixClient", "DEFAULT_SYNC_TIMEOUT
 
 DEFAULT_SYNC_TIMEOUT_MS = 25000
 _REQUEST_TIMEOUT = 30.0
+#: Element's muted timeline grey. The Matrix spec's HTML tag list has no
+#: ``<small>``, and ``<sub>`` without a colour reads as a footnote.
+FOOTER_COLOR = "#8d97a5"
+#: Largest content that keeps its ``formatted_body``. A homeserver refuses an
+#: event over 64 KiB, and an encrypted one grows by about a third in base64.
+MAX_FORMATTED_CONTENT_BYTES = 40000
 
 
 class MatrixError(RuntimeError):
@@ -56,6 +66,28 @@ class MatrixAccount:
     @property
     def base(self) -> str:
         return self.homeserver.rstrip("/")
+
+
+def _with_footer_html(text: str, footer: str) -> dict:
+    """``format``/``formatted_body`` for *text* with *footer* muted under it.
+    The text is escaped, never interpreted: the plain body has never carried
+    HTML, and a post is not to start doing so by accident."""
+    body = "<br>".join(_html_line(line) for line in text.split("\n"))
+    line = html.escape(footer, quote=False)
+    return {
+        "format": "org.matrix.custom.html",
+        "formatted_body": (
+            f'{body}<br><sub><font data-mx-color="{FOOTER_COLOR}" color="{FOOTER_COLOR}">'
+            f"{line}</font></sub>"
+        ),
+    }
+
+
+def _html_line(line: str) -> str:
+    """One line of plain text as HTML that shows it as the plain body did: HTML
+    collapses runs of spaces, which would flatten indented output and tables."""
+    escaped = html.escape(line.expandtabs(4), quote=False)
+    return re.sub(r"(?:^ +| {2,})", lambda match: "&nbsp;" * len(match.group()), escaped)
 
 
 def _q(value: str) -> str:
@@ -405,13 +437,15 @@ class MatrixClient:
 
     def send_thread_text(self, room_id: str, root_event_id: str, text: str, *,
                          last_event_id: Optional[str] = None, msgtype: str = "m.text",
-                         extra: Optional[dict] = None) -> str:
+                         extra: Optional[dict] = None, footer: Optional[str] = None) -> str:
         """*extra* adds custom content keys — how a post says which lmer session
-        made it (:mod:`lmer_cli.thread_posts`), since the bot account is shared."""
+        made it (:mod:`lmer_cli.thread_posts`), since the bot account is shared.
+        *footer* is the "Sent by" line (#626): the last line of the plain body,
+        and small and grey in the HTML clients render."""
         content = {
             **(extra or {}),
             "msgtype": msgtype,
-            "body": text,
+            "body": thread_posts.signed(text, footer),
             "m.relates_to": {
                 "rel_type": "m.thread",
                 "event_id": root_event_id,
@@ -419,6 +453,11 @@ class MatrixClient:
                 "m.in_reply_to": {"event_id": last_event_id or root_event_id},
             },
         }
+        if footer:
+            formatted = {**content, **_with_footer_html(text, footer)}
+            # Too big, the plain body alone still ends with the line.
+            if len(json.dumps(formatted).encode("utf-8")) <= MAX_FORMATTED_CONTENT_BYTES:
+                content = formatted
         return self.send_message(room_id, content)
 
     def send_thread_file(self, room_id: str, root_event_id: str, *, mxc: Optional[str] = None,

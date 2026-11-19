@@ -30,7 +30,7 @@ from lmer_cli.util import get_bool_env
 from matrix_bridge.scrub import scrub_text
 from slack_chat.connector import (
     ATTACH_ACK, ATTACH_ACK_ENV, ATTACH_FROM_NOW_ENV, ATTACH_SINCE_ENV, DETACH_NOTE, detach_notice,
-    _int_env, _with_references, answer_binding, attachment_notice, option_for,
+    _int_env, _with_references, answer_binding, attachment_notice, option_for, outbound_speaker,
     post_replay_notice, render_outbound as _render_slack, replay_stamp,
 )
 
@@ -180,9 +180,7 @@ class ConnectorConfig:
                              bridge_url=self.bridge_url)
 
 
-def render_outbound(
-    record: dict, questions: Optional[dict] = None, *, speaker: Optional[str] = None,
-) -> Optional[str]:
+def render_outbound(record: dict, questions: Optional[dict] = None) -> Optional[str]:
     """Thread text, or ``None`` for quiet notes and matrix's own records.
 
     The same rendering the Slack connector uses (numbered options, who answered
@@ -191,7 +189,7 @@ def render_outbound(
     bridge scrubs everything it posts. A ``close`` renders as ``None`` here too:
     it stays on the bus, the platform and the transcript (issue #579).
     """
-    text = _render_slack(record, questions, own_channel=CHANNEL, speaker=speaker, slack_markup=False)
+    text = _render_slack(record, questions, own_channel=CHANNEL, slack_markup=False)
     if text is None:
         return None
     text = scrub_text(text)
@@ -223,6 +221,8 @@ def resolve_thread_root(event: dict) -> str:
 
 
 class MatrixConnector(ConnectorLifecycle):
+    _scrub = staticmethod(scrub_text)
+    MAX_POST_CHARS = MAX_BODY_CHARS
     _transport_fields = ("_seen", "_next_batch", "_last_event_id", "_question_events", "_undecrypted")
     _bus_poll_seconds = BUS_POLL_SECONDS
 
@@ -359,21 +359,21 @@ class MatrixConnector(ConnectorLifecycle):
 
     def _post_outbound(self, record, questions):
         self._ensure_ready()
-        text = self._pending_text(record) or render_outbound(
-            record, questions, speaker=self._speaker_label(),
-        )
-        if text is None:
+        rendered = self._rendered(record, lambda item: render_outbound(item, questions), outbound_speaker)
+        if rendered is None:
             return True
+        text, footer = rendered
         def remember(receipt):
             self._seen.add(receipt)
             self._posters.wrote(receipt)
             self._last_event_id = receipt
             if record.get("kind") == "question" and record.get("id"):
                 self._question_events[record["id"]] = receipt
-        self._deliver_part(record, "text", {"text": text},
+        self._deliver_part(record, "text", {"text": text, **({"footer": footer} if footer else {})},
                            lambda: self.matrix.send_thread_text(
                                self.room_id, self.config.thread_event, text,
-                               last_event_id=self._last_event_id, extra=self._mirror_content()), remember)
+                               last_event_id=self._last_event_id, extra=self._mirror_content(),
+                               footer=footer), remember)
         if (record.get("meta") or {}).get("thread"):
             return True  # its files went to the thread it names
         for index, item in enumerate(record.get("attachments") or []):
@@ -409,8 +409,11 @@ class MatrixConnector(ConnectorLifecycle):
                     else:
                         clean = prepared.data
                 if note is not None:
-                    note = thread_posts.tagged(self._speaker_label(), note, slack_markup=False)
                     payload = {"text": note, "index": index}
+                    footer = (self._footer() if record is None
+                              else self._record_footer(record, outbound_speaker))
+                    if footer:
+                        payload["footer"] = footer
                 else:
                     identity = {"index": index, "name": name, "sha256": hashlib.sha256(clean).hexdigest(),
                                 "size": len(clean), "media_type": media_type}
@@ -432,7 +435,8 @@ class MatrixConnector(ConnectorLifecycle):
                 if "text" in payload:
                     return self.matrix.send_thread_text(
                         self.room_id, self.config.thread_event, payload["text"],
-                        last_event_id=self._last_event_id, msgtype="m.notice")
+                        last_event_id=self._last_event_id, msgtype="m.notice",
+                        footer=payload.get("footer"))
                 if "file" in payload:
                     return self.matrix.send_thread_file(
                         self.room_id, self.config.thread_event, file=payload["file"], name=payload["name"],
@@ -772,10 +776,11 @@ class MatrixConnector(ConnectorLifecycle):
         logger.warning("matrix_connector_operator_only_refused question=%s reason=%s unset",
                        question_id, OPERATOR_USERS_ENV)
         try:
-            receipt = self._send_notice(self._tagged_notice(
+            receipt = self._send_notice(
                 f"Replies here can't answer an operator-only question: {OPERATOR_USERS_ENV} is not "
-                "set where this connector runs. Answer it on Slack or the platform."
-            ))
+                "set where this connector runs. Answer it on Slack or the platform.",
+                footer=self._footer(),
+            )
             with self._state.lock:
                 self._remember_notice(receipt)
                 self._state.save()
@@ -867,18 +872,15 @@ class MatrixConnector(ConnectorLifecycle):
             self._acquire(ThreadKey(CHANNEL, self.room_id, self.config.thread_event))
 
     def _attachment_notice(self):
-        return attachment_notice(self._launch_settings, slack_markup=False, speaker=self._speaker_label())
+        return attachment_notice(self._launch_settings, slack_markup=False)
 
     def _detach_notice(self):
-        return detach_notice(self._speaker_label(), slack_markup=False)
+        return detach_notice()
 
-    def _send_notice(self, text):
+    def _send_notice(self, text, footer=None):
         return self.matrix.send_thread_text(self.room_id, self.config.thread_event, text,
                                            last_event_id=self._last_event_id, msgtype="m.notice",
-                                           extra={"net.20c.lmer.connection": True})
-
-    def _tagged_notice(self, text):
-        return thread_posts.tagged(self._speaker_label(), text, slack_markup=False)
+                                           extra={"net.20c.lmer.connection": True}, footer=footer)
 
     def _remember_notice(self, receipt):
         self._seen.add(receipt)

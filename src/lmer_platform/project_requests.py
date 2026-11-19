@@ -295,26 +295,27 @@ def _queue(db, row, project_id, ownership):
                (project_id, json.dumps(ownership), json.dumps(payload), row["id"]))
 
 
-def _reply_source(row, text, client=None, *, poster=None):
+def _reply_source(row, text, client=None, *, poster=None, speaker=None):
     payload = row["payload"]
     if client is None:
         ref, client, _ = thread_access.resolve_thread(payload["permalink"])
+    line = thread_posts.speaker_line(speaker, slack_markup=row["transport"] == "slack")
+    footer = scrub_credentials(line) or None
     if row["transport"] == "slack":
-        ts = client.post_message(row["conversation"], row["root"], text)
+        ts = client.post_message(row["conversation"], row["root"], text, footer=footer)
         if poster is not None:
             thread_posts.record(row["conversation"], ts, poster)
         return ts
     return client.send_thread_text(row["conversation"], row["root"], text,
-                                   extra=thread_posts.matrix_content(poster))
+                                   extra=thread_posts.matrix_content(poster), footer=footer)
 
 
 def _reply_as_assistant(row, text, client=None):
     """The project's assistant answering in the source thread, tagged and
     stamped like its ``lmer-ctl thread post`` (#574, #427)."""
     label = session_threads.assistant_label(row["project_id"])
-    tagged = thread_posts.tagged(label, text, slack_markup=row["transport"] == "slack")
-    return _reply_source(row, tagged, client,
-                         poster=thread_posts.Poster.for_platform(label))
+    return _reply_source(row, text, client, poster=thread_posts.Poster.for_platform(label),
+                         speaker=session_threads.on_this_host(label))
 
 
 def _notice(row, text, client=None):

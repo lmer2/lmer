@@ -126,9 +126,9 @@ def routing_call(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def untagged_speaker(monkeypatch):
-    """Connectors post without a speaker tag unless a test asks for one, so what
-    a record or notice says does not depend on platform state; the tag has its
-    own tests (tests/test_thread_speaker.py)."""
+    """Connectors post without a "Sent by" line unless a test asks for one, so
+    what a record or notice says does not depend on platform state; the line has
+    its own tests (tests/test_thread_speaker.py)."""
     monkeypatch.setattr(connector_lifecycle, "resolve_speaker", lambda session, **kwargs: None)
 
 

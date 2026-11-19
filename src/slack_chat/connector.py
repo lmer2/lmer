@@ -101,10 +101,9 @@ ATTACH_SINCE_ENV = "LMER_CHAT_ATTACH_SINCE"
 #: included: without one a stalled call holds the connector forever.
 SLACK_REQUEST_TIMEOUT = 30.0
 
-#: The two lines a connector says for itself, as said before the session's
-#: speaker tag is known; :func:`attachment_notice` and :func:`detach_notice` add
-#: it. The matrix connector imports these rather than writing its own, so the
-#: two transports cannot drift.
+#: The two lines a connector says for itself; the "Sent by" line under them
+#: names the session once it is known. The matrix connector imports these rather
+#: than writing its own, so the two transports cannot drift.
 ATTACH_ACK = "🔗 lmer is listening in this thread."
 DETACH_NOTE = "🔌 lmer has stopped listening in this thread."
 #: Said in the thread, by the connector or by the listener that spawned it, when
@@ -119,16 +118,9 @@ def files_unreadable(scopes: Optional[Iterable[str]]) -> bool:
     return scopes is not None and thread_access.SLACK_FILES_READ not in scopes
 
 
-def _as_speaker(line: str, speaker: Optional[str], slack_markup: bool) -> str:
-    tag = thread_posts.speaker_tag(speaker, slack_markup=slack_markup)
-    return f"{line[:-1]} as {tag}." if tag else line
-
-
-def attachment_notice(
-    launch_settings: Optional[dict], *, slack_markup: bool = True, speaker: Optional[str] = None,
-) -> str:
+def attachment_notice(launch_settings: Optional[dict], *, slack_markup: bool = True) -> str:
     """Format launch labels for Slack markup or a Matrix plain-text body."""
-    ack = _as_speaker(ATTACH_ACK, speaker, slack_markup)
+    ack = ATTACH_ACK
     if launch_settings is None:
         return ack
 
@@ -142,15 +134,14 @@ def attachment_notice(
     return ack + f" Preset: {label('preset', 'none')}; model: {label('model', 'harness default')}."
 
 
-def detach_notice(speaker: Optional[str] = None, *, slack_markup: bool = True) -> str:
-    return _as_speaker(DETACH_NOTE, speaker, slack_markup)
+def detach_notice() -> str:
+    return DETACH_NOTE
 
 
 #: The supervisor caps a long-poll at 30 s.
 BUS_POLL_SECONDS = 25.0
 
-#: Slack's own limit is 40 000 characters; a thread reply is read on a phone.
-MAX_SLACK_CHARS = 3500
+MAX_SLACK_CHARS = thread_posts.MAX_POST_CHARS
 
 _OPTION_NUMBER_RE = re.compile(r"^\s*(\d{1,2})[.)]?\s*$")
 
@@ -257,17 +248,37 @@ def _head(text: str, limit: int = 80) -> str:
     return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
+def _own(record: dict) -> bool:
+    """The session itself speaking: a worker's agent channel, or the assistant's
+    own records, which the supervisor alone marks — the assistant also writes
+    onto worker buses as "uber-lmer", and those are not the worker speaking."""
+    source = record.get("source") or {}
+    return source.get("channel") in (None, "agent") or (record.get("meta") or {}).get("session_origin") is True
+
+
+def outbound_speaker(record: dict, speaker: Optional[str] = None) -> Optional[str]:
+    """Who the "Sent by" line under *record*'s post names (#574, #626): the
+    session's own *speaker* on what it said itself, nothing on what it relays."""
+    if not _own(record):
+        return None
+    if speaker:
+        return speaker
+    # Before the speaker is known, the assistant still goes by its display name.
+    source = record.get("source") or {}
+    return None if source.get("channel") in (None, "agent") else _who(source)
+
+
 def render_outbound(
     record: dict, questions: Optional[dict] = None, *, own_channel: str = CHANNEL,
-    speaker: Optional[str] = None, slack_markup: bool = True,
+    slack_markup: bool = True,
 ) -> Optional[str]:
     """The thread text for one bus record, or ``None`` when the record came from
     the thread this render is for, or is a quiet progress note.
 
     *questions* maps question id → record, for the answer lines. *own_channel*
     is whose thread is being rendered: the matrix connector renders with the
-    same code and must skip matrix's records, not Slack's. *speaker* is the
-    session's own tag (#574), put on what the session itself said.
+    same code and must skip matrix's records, not Slack's. Who spoke is not
+    rendered here: it goes in the post's footer (:func:`outbound_speaker`).
 
     A ``close`` is bookkeeping the humans in the thread already know about (they
     are the ones who answered), so it is skipped too — it stays on the bus, the
@@ -282,16 +293,9 @@ def render_outbound(
     text = str(record.get("text") or "")
     meta = record.get("meta") or {}
     agent = source.get("channel") in (None, "agent")
-    # The session itself speaking: a worker's agent channel, or the assistant's
-    # own records, which the supervisor alone marks — the assistant also writes
-    # onto worker buses as "uber-lmer", and those are not the worker speaking.
-    own = agent or meta.get("session_origin") is True
-    # Before the speaker is known, the assistant still goes by its display name.
-    fallback = None if agent else _who(source)
-    tag = thread_posts.speaker_tag(speaker or fallback, slack_markup=slack_markup) if own else ""
-    said = f"{tag} {text}" if tag else text
+    own = _own(record)
     if kind == "question":
-        lines = [f"❓ {said}"]
+        lines = [f"❓ {text}"]
         options = record.get("options") or []
         for index, option in enumerate(options, start=1):
             lines.append(f"{index}. {option}")
@@ -309,14 +313,14 @@ def render_outbound(
         else:
             body = f"✅ answered{about} from {_who(source)}: {text}"
     elif kind == "milestone":
-        body = f"🏁 {said}"
+        body = f"🏁 {text}"
     elif kind == "command":
         body = f"⌨️ [{_who(source)}] {text}"
     elif kind == "message":
         label = _who(source)
         if meta.get("fidelity") in ("reconstructed", "confirmed"):
             label += " · typed"
-        body = said if own else f"💬 [{label}] {text}"
+        body = text if own else f"💬 [{label}] {text}"
         # Where it went, when it went somewhere else (issue #414): the record is
         # on this session's bus because the run said it, but it was posted into a
         # thread this session is not connected to, and a reader here would
@@ -324,7 +328,7 @@ def render_outbound(
         if agent and meta.get("thread"):
             body = f"↗️ posted into {meta['thread']}:\n{body}"
     else:
-        body = f"{tag} [{kind}] {text}".lstrip() if own else f"[{_who(source)}] {kind}: {text}"
+        body = f"[{kind}] {text}" if own else f"[{_who(source)}] {kind}: {text}"
     for item in record.get("attachments") or []:
         name = item.get("name") if isinstance(item, dict) else None
         if name:
@@ -441,6 +445,9 @@ def _share_refused(exc: Exception) -> bool:
 
 class SlackConnector(ConnectorLifecycle):
     """Two loops on two threads, one thread in Slack. See the module docstring."""
+
+    SLACK_MARKUP = True
+    _scrub = staticmethod(scrub_text)
 
     _transport_fields = ("_cursor_ts", "_accepted_inbound")
     _bus_poll_seconds = BUS_POLL_SECONDS
@@ -747,7 +754,7 @@ class SlackConnector(ConnectorLifecycle):
         self._acquire(ThreadKey(CHANNEL, self.config.channel, self.config.thread_ts))
 
     def _attachment_notice(self):
-        notice = attachment_notice(self._launch_settings, speaker=self._speaker_label())
+        notice = attachment_notice(self._launch_settings)
         try:
             self._identify()
         except Exception as exc:
@@ -758,18 +765,15 @@ class SlackConnector(ConnectorLifecycle):
         return notice
 
     def _detach_notice(self):
-        return detach_notice(self._speaker_label())
+        return detach_notice()
 
-    def _send_notice(self, text):
+    def _send_notice(self, text, footer=None):
         text = scrub_text(text)
         return self.slack.post_message(self.config.channel, self.config.thread_ts, text,
-                                       connection_notice=True)
+                                       footer=footer, connection_notice=True)
 
     def _remember_notice(self, receipt):
         self._mirrored(receipt)
-
-    def _tagged_notice(self, text):
-        return thread_posts.tagged(self._speaker_label(), text, slack_markup=True)
 
     def _inert(self, text):
         # Slack's three control characters: escaped, a quoted <!channel> or
@@ -778,13 +782,16 @@ class SlackConnector(ConnectorLifecycle):
 
     def _send_record(self, record):
         self._ensure_ready()
-        text = self._pending_text(record) or render_outbound(
-            record, self._questions, speaker=self._speaker_label(),
+        rendered = self._rendered(
+            record, lambda item: render_outbound(item, self._questions), outbound_speaker,
         )
-        if text is None:
+        if rendered is None:
             return
-        self._deliver_part(record, "text", {"text": text},
-                           lambda: self.slack.post_message(self.config.channel, self.config.thread_ts, text),
+        text, footer = rendered
+        payload = {"text": text, **({"footer": footer} if footer else {})}
+        self._deliver_part(record, "text", payload,
+                           lambda: self.slack.post_message(self.config.channel, self.config.thread_ts, text,
+                                                           footer=footer),
                            self._mirrored)
         if (record.get("meta") or {}).get("thread"):
             return  # its files went to the thread it names
@@ -835,12 +842,11 @@ class SlackConnector(ConnectorLifecycle):
                     if upload is not None:
                         payload = {**identity, "file_id": upload["file_id"]}
                 if payload is None:
-                    note = thread_posts.tagged(
-                        self._speaker_label(),
-                        withheld_note(prepared.name, prepared.withheld, slack_markup=True),
-                        slack_markup=True,
-                    )
+                    note = withheld_note(prepared.name, prepared.withheld, slack_markup=True)
                     payload = {"text": scrub_text(note), "index": index}
+                    footer = self._record_footer(record, outbound_speaker)
+                    if footer:
+                        payload["footer"] = footer
             if "file_id" in payload:
                 self._uploaded.add(payload["file_id"])
                 poster = thread_posts.Poster.for_session(self._posters.session)
@@ -849,7 +855,8 @@ class SlackConnector(ConnectorLifecycle):
 
             def send():
                 if "text" in payload:
-                    return self.slack.post_message(self.config.channel, self.config.thread_ts, payload["text"])
+                    return self.slack.post_message(self.config.channel, self.config.thread_ts, payload["text"],
+                                                   footer=payload.get("footer"))
                 return self.slack.complete_upload(payload["file_id"], self.config.channel,
                                                   self.config.thread_ts, title=payload["name"])
 
@@ -865,12 +872,18 @@ class SlackConnector(ConnectorLifecycle):
                 if reason is None:
                     raise
                 committed = pending["parts"].get(part + ":note")
-                note = committed["payload"]["text"] if committed else scrub_text(thread_posts.tagged(
-                    self._speaker_label(), withheld_note(payload["name"], reason, slack_markup=True), slack_markup=True,
-                ))
+                if committed:
+                    note = committed["payload"]
+                else:
+                    note = {"text": scrub_text(withheld_note(payload["name"], reason, slack_markup=True)),
+                            "index": index}
+                    footer = self._record_footer(record, outbound_speaker)
+                    if footer:
+                        note["footer"] = footer
                 self._deliver_part(
-                    record, part + ":note", {"text": note, "index": index},
-                    lambda: self.slack.post_message(self.config.channel, self.config.thread_ts, note),
+                    record, part + ":note", note,
+                    lambda: self.slack.post_message(self.config.channel, self.config.thread_ts, note["text"],
+                                                    footer=note.get("footer")),
                     self._mirrored,
                 )
 

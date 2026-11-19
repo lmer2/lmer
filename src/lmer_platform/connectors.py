@@ -1071,7 +1071,7 @@ class ThreadConnectors:
         if isinstance(cursor, int) and not isinstance(cursor, bool):
             env[ATTACH_SINCE_ENV] = str(cursor)
         env["LMER_SUPERVISOR_URL"] = f"http://{endpoint.host}:{endpoint.port}"
-        # The speaker tag is looked up by this id; the supervisor knows only the
+        # The "Sent by" line is looked up by this id; the supervisor knows only the
         # container's own (#574).
         env[PLATFORM_SESSION_ENV] = session_id
         # In the environment and not in argv: argv is readable from /proc by
