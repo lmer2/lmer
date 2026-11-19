@@ -3344,6 +3344,7 @@ def emit_gate_event(
     test_cache_verdict: Optional[str] = None,
     test_cache_reason: Optional[str] = None,
     ci_baseline: Optional[dict] = None,
+    push: Optional[dict] = None,
 ) -> None:
     """Record a gate command outcome ('pass' | 'fail' | 'bypass') on the
     current run, as a machine-written receipt (issue #88): the `data`
@@ -3366,7 +3367,11 @@ def emit_gate_event(
 
     `ci_baseline` is the CI evidence a `gate-baseline` receipt rests on (#452):
     project, full sha, every attempt of every required job, and the local
-    smoke result — the provenance of a baseline the local suite never ran."""
+    smoke result — the provenance of a baseline the local suite never ran.
+
+    `push` is gate-push's result record (#706, `lmer_cli.push_result`):
+    pushed / blocked / failed, with the ref, remote and pushed sha. `outcome`
+    alone cannot say whether anything left the machine."""
     try:
         rdir = run_dir()
         if rdir is None or _state_path(rdir) is None:
@@ -3403,6 +3408,8 @@ def emit_gate_event(
         if ci_baseline is not None:
             data["ci_baseline"] = json.loads(
                 redact_secrets(json.dumps(ci_baseline, default=str)))
+        if push is not None:
+            data["push"] = json.loads(redact_secrets(json.dumps(push, default=str)))
         append_event(rdir, "gate", note=f"{gate}: {outcome}", data=data)
     except Exception:
         pass

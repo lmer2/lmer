@@ -1,0 +1,2 @@
+fixed:
+- "A blocked gate-push no longer reads as success when piped: it ends with a GATE-PUSH verdict line, and the signal reminder calls it blocked."
