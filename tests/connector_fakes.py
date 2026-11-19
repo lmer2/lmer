@@ -190,9 +190,12 @@ class Remote:
             once.write_text("reached")
             raise RuntimeError("remote accepted but its response was lost")
         return ref
-    def post_message(self, room, thread, text, **kwargs): return self.send(text)
-    def send_thread_text(self, room, thread, text, *, msgtype="m.text", extra=None, **kwargs):
-        return self.send(text, msgtype, extra)
+    # The remote holds what the real clients post as plain text: the text and
+    # the "Sent by" line under it (#626), which recovery receipts compare against.
+    def post_message(self, room, thread, text, *, footer=None, **kwargs):
+        return self.send(thread_posts.signed(text, footer))
+    def send_thread_text(self, room, thread, text, *, msgtype="m.text", extra=None, footer=None, **kwargs):
+        return self.send(thread_posts.signed(text, footer), msgtype, extra)
     def upload(self, data, **kwargs):
         name = hashlib.sha256(data).hexdigest()
         (root / name).write_bytes(data)

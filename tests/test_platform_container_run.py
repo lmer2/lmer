@@ -221,6 +221,12 @@ def test_work_repo_and_target_repo_tokens_are_forwarded_by_name(host):
         assert value not in run.notes
 
 
+def test_the_sent_by_host_override_is_forwarded(host):
+    """The daemon names its host under every thread post (#626)."""
+    run = host.run(env={"LMER_HOST": "box1"})
+    assert "LMER_HOST" in run.env_names, run.argv
+
+
 def test_an_env_request_for_an_unset_variable_is_noted(host):
     """Silently dropping it looks exactly like a variable that arrived."""
     run = host.run("--env", "SOME_UNSET_VARIABLE")

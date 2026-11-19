@@ -62,9 +62,9 @@ class FakeSlack:
 
         raise SlackError(self.fail, code=self.code)
 
-    def post_message(self, channel, thread_ts, text):
+    def post_message(self, channel, thread_ts, text, *, footer=None):
         self._maybe_fail()
-        self.posted.append((channel, thread_ts, text))
+        self.posted.append((channel, thread_ts, thread_posts.signed(text, footer)))
         return "1712345679.000100"
 
     def workspace(self):
@@ -144,8 +144,8 @@ class FakeMatrix:
         return self.events
 
     def send_thread_text(self, room_id, root, text, last_event_id=None, msgtype="m.text",
-                         extra=None):
-        self.sent.append((text, msgtype))
+                         extra=None, footer=None):
+        self.sent.append((thread_posts.signed(text, footer), msgtype))
         self.stamps.append(extra or {})
         return "$posted"
 
@@ -617,11 +617,12 @@ class TestFiles:
 class TestPosting:
     def test_a_post_is_attributed_to_the_run_and_names_its_files(self, slack):
         result = post_thread(
-            SLACK_LINK, "the review is posted", label="unified comms (agents/global/…)",
+            SLACK_LINK, "the review is posted", label="unified comms (group/project/…)",
             env=SLACK_ENV, attachments=[{"name": "review.md"}],
         )
         _channel, _ts, text = slack.posted[0]
-        assert text.startswith("[unified comms (agents/global/…)] the review is posted")
+        assert text.startswith("the review is posted")
+        assert text.endswith("\nSent by unified comms (group/project/…)")
         assert "📎 `review.md`" in text
         assert result["posted"]["ref"].endswith(":1712345679.000100")
 
@@ -892,6 +893,11 @@ class TestSlackEgressRedaction:
         assert self.SHAPED not in slack.posted[0][2]
         assert "***REDACTED***" in slack.posted[0][2]
 
+    def test_the_sent_by_line_is_redacted_too(self, slack):
+        post_thread(SLACK_LINK, "done", label=f"run {self.SHAPED}", env=SLACK_ENV)
+        assert self.SHAPED not in slack.posted[0][2]
+        assert slack.posted[0][2].startswith("done\nSent by run ")
+
     def test_a_credential_cut_by_the_clip_is_still_redacted(self, slack):
         lead = "x " * ((thread_access.MAX_POST_CHARS - 12) // 2)
         post_thread(SLACK_LINK, lead + self.SHAPED, label="r", env=SLACK_ENV)
@@ -1044,7 +1050,7 @@ class TestServicer:
         assert read["ok"] is True and len(read["messages"]) == 1
         posted = servicer.handle({"op": "post", "permalink": SLACK_LINK, "text": "done"})
         assert posted["ok"] is True
-        assert slack.posted[0][2].startswith("[the run] done")
+        assert slack.posted[0][2] == "done\nSent by the run"
 
     def test_the_label_is_read_per_post_so_a_run_can_be_named_later(self, slack):
         title = {"value": ""}
@@ -1052,8 +1058,8 @@ class TestServicer:
         servicer.handle({"op": "post", "permalink": SLACK_LINK, "text": "one"})
         title["value"] = "the unified comms run"
         servicer.handle({"op": "post", "permalink": SLACK_LINK, "text": "two"})
-        assert slack.posted[0][2].startswith("[untitled run]")
-        assert slack.posted[1][2].startswith("[the unified comms run]")
+        assert slack.posted[0][2].endswith("\nSent by untitled run")
+        assert slack.posted[1][2].endswith("\nSent by the unified comms run")
 
     def test_a_post_says_which_session_and_which_run_made_it(self, slack, monkeypatch):
         servicer = self._servicer(

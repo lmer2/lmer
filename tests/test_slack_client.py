@@ -131,6 +131,81 @@ class TestPostMessage:
         else:
             assert "blocks" not in body
 
+    def _posted(self, monkeypatch, **kwargs):
+        client = SlackClient(bot_token=BOT_TOKEN)
+        bodies = []
+
+        def fake_request(method, url, **request):
+            bodies.append(request.get("json"))
+            return _make_response({"ok": True, "ts": "1.2", "channel": "C1"})
+
+        monkeypatch.setattr(client.session, "request", fake_request)
+        client.post_message(channel="C1", thread_ts="1.0", **kwargs)
+        body, = bodies
+        return body
+
+    @pytest.mark.parametrize("connection_notice", [False, True])
+    def test_a_footer_is_a_muted_context_block_under_the_text(self, monkeypatch, connection_notice):
+        """#626: the speaker goes under the post, small and grey; notifications
+        and history readers get the plain text, which ends with the same line."""
+        body = self._posted(monkeypatch, text="Pushed *MR*", footer="Sent by run · box/1a2b",
+                            connection_notice=connection_notice)
+        assert body["text"] == "Pushed *MR*\nSent by run · box/1a2b"
+        *sections, context = body["blocks"]
+        assert [block["text"] for block in sections] == [{"type": "mrkdwn", "text": "Pushed *MR*"}]
+        assert context == {"type": "context", "elements": [{"type": "mrkdwn", "text": "Sent by run · box/1a2b"}]}
+        assert sections[0].get("block_id", "").startswith("lmer-connection-status:") is connection_notice
+
+    def test_a_long_text_is_split_into_sections_at_line_ends(self, monkeypatch):
+        """Slack refuses a section over 3000 characters; a thread post may run to 3500."""
+        lines = [f"{index:04d} " + "x" * 95 for index in range(35)]
+        body = self._posted(monkeypatch, text="\n".join(lines), footer="Sent by run")
+        sections = [block["text"]["text"] for block in body["blocks"] if block["type"] == "section"]
+        assert len(sections) == 2
+        assert all(len(text) <= 3000 for text in sections)
+        assert "\n".join(sections) == "\n".join(lines)
+        assert body["blocks"][-1]["type"] == "context"
+
+    def _sections(self, monkeypatch, text):
+        body = self._posted(monkeypatch, text=text, footer="Sent by run")
+        return [block["text"]["text"] for block in body["blocks"] if block["type"] == "section"]
+
+    def test_a_single_over_long_line_is_cut(self, monkeypatch):
+        sections = self._sections(monkeypatch, "y" * 3500)
+        assert all(len(text) <= 3000 for text in sections)
+        assert "".join(sections) == "y" * 3500
+
+    def test_a_cut_never_lands_inside_an_entity_or_a_link(self, monkeypatch):
+        text = "x" * 2988 + "&amp;" + "<https://example.org|a link>" + "z" * 600
+        sections = self._sections(monkeypatch, text)
+        assert "".join(sections) == text
+        assert sections[0].endswith("x") and sections[1].startswith("&amp;<https://example.org|a link>")
+
+    def test_a_code_fence_cut_in_two_is_closed_and_reopened(self, monkeypatch):
+        code = "\n".join(f"line {index:04d} " + "c" * 80 for index in range(40))
+        sections = self._sections(monkeypatch, f"before\n```\n{code}\n```\nafter")
+        assert len(sections) == 2
+        assert all(text.count("```") % 2 == 0 for text in sections)
+        assert all(len(text) <= 3000 for text in sections)
+        assert sections[0].endswith("\n```") and sections[1].startswith("```\n")
+
+    @pytest.mark.parametrize("text, second", [
+        ("x" * 2964 + "<https://e.com/search?a=1&b=2&c=3|results>", "<https://e.com/search?a=1&b=2&c=3|results>"),
+        ("x" * 2850 + "<https://example.org/" + "a" * 150 + "|label>", "<https://example.org/" + "a" * 150 + "|label>"),
+        ("z" * 2991 + "```code```", "```code```"),
+    ], ids=["raw-ampersand-in-link", "link-opened-far-back", "fence-delimiter"])
+    def test_a_cut_keeps_a_link_or_a_backtick_run_whole(self, monkeypatch, text, second):
+        """Review of !490: a ``&`` inside a link, a link opened long before the
+        cut, and a cut through a fence delimiter each left raw characters."""
+        sections = self._sections(monkeypatch, text)
+        assert sections == [text[: -len(second)], second]
+
+    def test_a_post_that_fits_one_section_gains_no_fence(self, monkeypatch):
+        """An odd fence count in a short post is the author's: closing it here
+        would show part of the sentence as code the plain text does not."""
+        text = "wrap the output in ``` fences please"
+        assert self._sections(monkeypatch, text) == [text]
+
     def test_post_message_returns_ts(self, monkeypatch):
         """post_message returns the ts field from the Slack response."""
         _require_impl()

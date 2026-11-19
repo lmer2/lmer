@@ -227,7 +227,8 @@ def test_platform_registry_identity_is_not_the_supervisor_identity(child, monkey
         again.reconcile()
         child.supervisor.log.append(kind="milestone", text="after restart", source=comms.Source("agent"))
         wait_for(lambda: len(child.events()) >= 2, child)
-        messages = [event["text"] for event in child.events()]
+        # The first line: a "Sent by" line under it names the session (#626).
+        messages = [event["text"].split("\n")[0] for event in child.events()]
         assert len(messages) == 2
         assert messages[0].endswith("before restart")
         assert messages[1].endswith("after restart")

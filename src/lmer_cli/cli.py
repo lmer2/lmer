@@ -184,6 +184,7 @@ from .tokens import (
     _convert_ssh_to_https_if_token_available,
     _inject_gitlab_token_if_available,
 )
+from .comms import host_label
 from .util import get_bool_env, resolve_human_identity
 from .targets import SlackThreadTargets, partition_targets, special_target_env
 
@@ -417,8 +418,10 @@ def _thread_post_label(ns, task_id: str | None) -> str:
     run, so it says the session id it was given, else its task."""
     session = (getattr(ns, "session", None) or "").strip()
     if session:
-        return f"lmer session {session}"
-    return f"lmer {task_id}" if task_id else "an lmer session"
+        name = f"lmer session {session}"
+    else:
+        name = f"lmer {task_id}" if task_id else "an lmer session"
+    return f"{name} · {host_label()}"
 
 
 def _start_thread_servicer(
@@ -3729,6 +3732,9 @@ def main(argv: list[str] | None = None) -> int:
         # in-container by libexec/masterplan-enable.sh.
         "LMER_MASTERPLAN_MIRROR_CANDIDATES": os.environ.get("LMER_MASTERPLAN_MIRROR_CANDIDATES"),
         "LMER_HUMAN_IDENTITY": resolve_human_identity(),
+        # For tools in the session that name the machine (#626). Resolved here:
+        # a container sees only its own hostname.
+        "LMER_HOST": host_label(),
         # Optional git identity overrides for commits made inside the container.
         # When set, entrypoint.sh exports them as GIT_AUTHOR_*/GIT_COMMITTER_*
         # (session-scoped; the mounted ~/.gitconfig is left untouched). Either

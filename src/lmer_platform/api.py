@@ -5079,7 +5079,8 @@ def create_app(
                 ref, client, _ = thread_access.resolve_thread(body.get("permalink"))
                 private = assistant_conversation.private_thread(ref, client)
             result = thread_access.post_thread(
-                body.get("permalink"), body.get("text") or "", label=label,
+                body.get("permalink"), body.get("text") or "",
+                label=session_threads.on_this_host(label),
                 ref=ref, client=client,
                 # Stamped like a run's own post (#427), so a connector watching
                 # that thread relays this instead of taking it for its own echo.

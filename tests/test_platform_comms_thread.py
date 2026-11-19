@@ -168,6 +168,10 @@ class TestFilesOnARead:
 
 
 class TestPosting:
+    @pytest.fixture(autouse=True)
+    def _host(self, monkeypatch):
+        monkeypatch.setenv("LMER_HOST", "box")
+
     def test_the_operator_posts_as_the_operator(self, client, slack):
         posted = client.post(
             "/api/comms/thread",
@@ -175,7 +179,7 @@ class TestPosting:
             headers=auth(),
         )
         assert posted.status_code == 200, posted.text
-        assert slack.posted[0][2] == "[operator] merged as 7ce6360"
+        assert slack.posted[0][2] == "merged as 7ce6360\nSent by operator · box"
 
     def test_the_assistant_posts_as_uber_lmer(self, client, slack):
         minted = cfg.mint_assistant_credential()
@@ -184,7 +188,7 @@ class TestPosting:
             json={"permalink": SLACK_LINK, "text": "the review is posted"},
             headers=bearer(minted),
         )
-        assert slack.posted[0][2] == "[Ratchet] the review is posted"
+        assert slack.posted[0][2] == "the review is posted\nSent by Ratchet · box"
 
     def test_the_body_cannot_choose_who_the_thread_thinks_wrote_it(self, client, slack):
         client.post(
@@ -192,7 +196,7 @@ class TestPosting:
             json={"permalink": SLACK_LINK, "text": "ship it", "author": "tester", "label": "tester"},
             headers=auth(),
         )
-        assert slack.posted[0][2] == "[operator] ship it"
+        assert slack.posted[0][2] == "ship it\nSent by operator · box"
 
     @pytest.mark.parametrize("headers, label", [
         (auth(), "operator"),

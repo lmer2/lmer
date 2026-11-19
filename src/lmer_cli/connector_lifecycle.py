@@ -11,7 +11,7 @@ import time
 from typing import Optional
 
 from ask_channel import bus
-from . import comms
+from . import comms, thread_posts
 from .connector_delivery import DeliveryState, IdentityUnavailable, RecoveryRequired, verified_rejection
 from .connector_ownership import Lease, same_process
 from .connector_receipts import ReceiptReactions
@@ -44,6 +44,9 @@ HEALTH_STATE_KEY = comms.META_CONNECTOR_STATE
 #: the container's own session id, a different namespace, and the platform's
 #: registry and runs index know only this one. Unset for a shell ``lmer chat``.
 PLATFORM_SESSION_ENV = "LMER_CHAT_PLATFORM_SESSION"
+#: :meth:`ConnectorLifecycle._footer`'s "this session", as against ``None``,
+#: which is a record no session of ours said.
+_OWN = object()
 
 
 def resolve_speaker(session: str, *, known_only: bool = False) -> Optional[str]:
@@ -54,6 +57,13 @@ def resolve_speaker(session: str, *, known_only: bool = False) -> Optional[str]:
 
 
 class ConnectorLifecycle:
+    #: Whether this transport's text is Slack mrkdwn, which escapes labels.
+    SLACK_MARKUP = False
+    #: What every posted text goes through; a footer is posted text too.
+    _scrub = staticmethod(lambda text: text)
+    #: One post, its "Sent by" line included.
+    MAX_POST_CHARS = thread_posts.MAX_POST_CHARS
+
     def _init_lifecycle(self):
         module = sys.modules[self.__class__.__module__]
         self._entrypoint = getattr(getattr(module, "__spec__", None), "name", module.__name__)
@@ -123,7 +133,8 @@ class ConnectorLifecycle:
             self._seeded = True
 
     def _speaker_label(self):
-        """This session's speaker tag (#574), or ``None`` while it is unknown."""
+        """Who this session's "Sent by" line names (#574, #626), or ``None``
+        while it is unknown."""
         now = time.monotonic()
         if self._speaker is not None and now - self._speaker_at < SPEAKER_REFRESH_SECONDS:
             return self._speaker
@@ -141,16 +152,42 @@ class ConnectorLifecycle:
                 self._speaker, self._speaker_at = label, now
         return self._speaker
 
-    def _pending_text(self, record):
-        """The text an unfinished send of *record* already committed to: a retry
-        must not re-render, since the speaker tag may have changed meanwhile and
-        delivery refuses changed content."""
+    def _footer(self, label=_OWN):
+        """The "Sent by" line for *label* (#626), by default this session's, in
+        the transport's markup; ``None`` for no label, as on a relayed record
+        or while the session is unknown."""
+        if label is _OWN:
+            label = self._speaker_label()
+        line = thread_posts.speaker_line(label, slack_markup=self.SLACK_MARKUP)
+        return self._scrub(line) if line else None
+
+    def _pending_post(self, record):
+        """``(text, footer)`` an unfinished send of *record* already committed
+        to: a retry must not re-render, since the speaker may have changed
+        meanwhile and delivery refuses changed content."""
         pending = self._state.data.get("pending") if self._state and self._state.data else None
         if pending and pending.get("source") == record:
             part = pending["parts"].get("text")
-            if part:
-                return part["payload"].get("text")
+            if part and part["payload"].get("text") is not None:
+                return part["payload"]["text"], part["payload"].get("footer") or None
         return None
+
+    def _record_footer(self, record, speaker_of):
+        """The footer under every post for *record*, its withheld-file notes
+        included: whoever *speaker_of* says spoke, or nobody."""
+        return self._footer(speaker_of(record, self._speaker_label()))
+
+    def _rendered(self, record, render, speaker_of):
+        """``(text, footer)`` for *record*: the committed pair on a retry, else
+        *render*'s text, cut so that it and the footer fit one post."""
+        committed = self._pending_post(record)
+        if committed is not None:
+            return committed
+        text = render(record)
+        if text is None:
+            return None
+        footer = self._record_footer(record, speaker_of)
+        return thread_posts.fit(text, footer, self.MAX_POST_CHARS)[0], footer
 
     def _ensure_ready(self):
         self._prepare()
@@ -186,7 +223,7 @@ class ConnectorLifecycle:
                 return
             pending = self._state.data.get("pending")
             if pending and pending["source"].get("notice"):
-                self._notice(pending["source"]["text"], pending["source"]["notice"])
+                self._resume_notice(pending["source"])
             self._announce_attached()
             with self._threads_lock:
                 if self._stop.is_set():
@@ -355,7 +392,7 @@ class ConnectorLifecycle:
         records, cursor = self.bus.messages(self._bus_cursor, timeout=self._bus_poll_seconds)
         pending = self._state.data.get("pending")
         if pending and pending["source"].get("notice"):
-            self._notice(pending["source"]["text"], pending["source"]["notice"])
+            self._resume_notice(pending["source"])
             pending = None
         if pending and not any(record == pending["source"] for record in records):
             raise RecoveryRequired("pending source record is unavailable or changed")
@@ -426,9 +463,10 @@ class ConnectorLifecycle:
         words = " ".join(str((pending.get("request") or {}).get("text") or "").split())
         head = words if len(words) <= REFUSED_HEAD_CHARS else words[:REFUSED_HEAD_CHARS - 1] + "…"
         try:
-            receipt = self._send_notice(self._tagged_notice(
-                f"This message didn't reach the session: {self._inert(repr(head))} ({self._inert(str(exc))})."
-            ))
+            receipt = self._send_notice(
+                f"This message didn't reach the session: {self._inert(repr(head))} ({self._inert(str(exc))}).",
+                footer=self._footer(),
+            )
             with self._state.lock:
                 self._remember_notice(receipt)
                 self._state.save()
@@ -440,11 +478,6 @@ class ConnectorLifecycle:
         without acting on it: a quoted mention must not ping anyone again."""
         return text
 
-    def _tagged_notice(self, text):
-        """*text*, a notice about one session's traffic, with that session's
-        speaker tag in the transport's markup: the thread may hold several (#574)."""
-        return text
-
     def _resume_pending_inbound(self):
         with self._state.lock:
             pending = list(self._pending_inbound)
@@ -452,20 +485,27 @@ class ConnectorLifecycle:
             self._post_prepared(ref, lambda: None, lambda: self._accept_inbound(ref))
         return len(pending)
 
-    def _notice(self, text, kind):
+    def _notice(self, text, kind, footer=None):
         source = {"notice": kind, "text": text}
-        self._deliver_part(source, "notice", {"text": text, "notice": kind},
-                           lambda: self._send_notice(text), self._remember_notice)
+        payload = {"text": text, "notice": kind}
+        if footer:
+            # In the source too: a resumed notice is rebuilt from it alone.
+            source["footer"] = payload["footer"] = footer
+        self._deliver_part(source, "notice", payload,
+                           lambda: self._send_notice(text, footer=footer or None), self._remember_notice)
         self._state.finish(lambda: setattr(self, "_announced", kind == "attached")
                            if kind in ("attached", "detached") else None)
 
+    def _resume_notice(self, source):
+        self._notice(source["text"], source["notice"], source.get("footer"))
+
     def _announce_attached(self):
         if self.config.attach_ack and not self._announced and not self._state.data.get("pending"):
-            self._notice(self._attachment_notice(), "attached")
+            self._notice(self._attachment_notice(), "attached", self._footer())
 
     def _announce_detached(self):
         if self._announced and self._state and not self._state.blocked and not self._state.data.get("pending"):
-            self._notice(self._detach_notice(), "detached")
+            self._notice(self._detach_notice(), "detached", self._footer())
 
     def stop(self, timeout=DRAIN_SECONDS, *, release=True, announce=True):
         self._stop.set()

@@ -23,7 +23,7 @@ import logging
 from typing import Optional
 
 from lmer_cli import runref, thread_access
-from lmer_cli.comms import assistant_display_name
+from lmer_cli.comms import assistant_display_name, host_label
 from lmer_cli.thread_posts import Poster
 from lmer_cli.threads import ThreadError
 
@@ -37,12 +37,16 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "BY_AGENT", "SessionThreads", "connect", "disconnect", "disconnect_link",
     "open_for", "root_message", "run_label", "speaker_label", "assistant_label",
+    "on_this_host",
 ]
 
 #: What a connection made by the run itself is recorded as having been made by.
 #: The bus's own name for the session's side of a conversation, so a record's
 #: ``by`` reads the same as the source tag of everything else it said.
 BY_AGENT = "agent"
+#: How much of the platform session id the speaker line shows: the tail the run
+#: page's id ends in, enough to tell one host's sessions apart by eye.
+SHORT_SESSION_CHARS = 4
 
 
 @session_operation
@@ -166,10 +170,10 @@ def run_label(session_id: str) -> str:
 
     Not :func:`lmer_platform.connectors._run_label`, whose repository
     coordinates are composed for an operator reading a refusal in their own
-    fleet view. This is the name that goes on **every** mirrored line — the
-    ``[label]`` prefix of each post — where the key would be noise repeated all
-    day. A thread's root says the key once instead (:func:`root_message`), which
-    is what makes the thread traceable to a run at all.
+    fleet view. This is the name that goes under **every** mirrored post — the
+    "Sent by" line — where the key would be noise repeated all day. A thread's
+    root says the key once instead (:func:`root_message`), which is what makes
+    the thread traceable to a run at all.
     """
     try:
         return _run_name(session_id)
@@ -206,13 +210,25 @@ def _assistant_name(workspace_id: Optional[str], speaker: str) -> str:
     return f"{speaker} · {name}" if name else speaker
 
 
+def on_this_host(label: object, session_id: Optional[str] = None) -> str:
+    """*label* with this host (and *session_id*'s short tail) appended, the end
+    of every speaker line (#626): two machines' posts in one thread differ even
+    when their runs share a slug. No tail when the label already names the
+    session, as ``lmer session <id>`` does."""
+    where = host_label()
+    text = " ".join(str(label or "").split())
+    if session_id and str(session_id) not in text:
+        where = f"{where}/{str(session_id)[-SHORT_SESSION_CHARS:]}"
+    return f"{text} · {where}" if text else where
+
+
 def speaker_label(session_id: str, *, known_only: bool = False) -> Optional[str]:
-    """The ``[speaker]`` tag every post this session makes into a thread
-    carries (#574): :func:`assistant_label` for the assistant, :func:`run_label`
-    for a run.
+    """Who the "Sent by" line under each of this session's thread posts names
+    (#574, #626): ``<run> · <taskdef> · <project> · <host>/<sid>`` for a run,
+    ``<assistant> · <project> · <host>`` for the assistant.
 
     A lookup that fails falls back to a guess. With *known_only* it returns
-    ``None`` instead, so a caller already holding a good tag can keep it: a
+    ``None`` instead, so a caller already holding a good line can keep it: a
     rotated assistant's entry is gone before its last posts are.
     """
     try:
@@ -220,16 +236,48 @@ def speaker_label(session_id: str, *, known_only: bool = False) -> Optional[str]
     except Exception:
         entry = None
     if entry is None:
-        return None if known_only else run_label(session_id)
+        return None if known_only else on_this_host(run_label(session_id), session_id)
     assistant = entry.get("kind") == registry.ASSISTANT_KIND
     try:
         if assistant:
-            return _assistant_name(projects.session_home(session_id), assistant_display_name())
-        return _run_name(session_id)
+            return on_this_host(
+                _assistant_name(projects.session_home(session_id), assistant_display_name())
+            )
+        return on_this_host(_run_line(session_id, entry), session_id)
     except Exception:
         if known_only:
             return None
-        return assistant_display_name() if assistant else f"lmer session {session_id}"
+        if assistant:
+            return on_this_host(assistant_display_name())
+        return on_this_host(f"lmer session {session_id}", session_id)
+
+
+def _run_line(session_id: str, entry: dict) -> str:
+    """``<title or slug> · <taskdef> · <project>``, each part only when known;
+    the taskdef only when the name shown does not already say it, as
+    ``develop-issue-12`` does."""
+    parts = [_run_name(session_id)]
+    task = entry.get("task")
+    taskdef = (task.get("taskdef") if isinstance(task, dict) else None) or ""
+    taskdef = taskdef.strip() if isinstance(taskdef, str) else ""
+    if taskdef and not (parts[0] == taskdef or parts[0].startswith(f"{taskdef}-")):
+        parts.append(taskdef)
+    project = _project_name(session_id)
+    if project:
+        parts.append(project)
+    return " · ".join(" ".join(part.split()) for part in parts)
+
+
+def _project_name(session_id: str) -> str:
+    """The platform project the session lives in, or nothing. Never the
+    repository path: the thread may be in another company's workspace."""
+    try:
+        home = projects.session_home(session_id)
+        if home:
+            return " ".join(str(projects.get(home)["name"]).split())
+    except Exception as exc:
+        logger.debug("speaker_project_unknown session=%s error=%s", session_id, exc)
+    return ""
 
 
 def _identity(session_id: str):

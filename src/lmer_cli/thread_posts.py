@@ -36,8 +36,12 @@ __all__ = [
     "matrix_content", "poster_from_matrix", "poster_from_slack", "record",
     "lookup", "REGISTRY_DIR", "ENTRY_TTL_SECONDS", "MAX_ENTRIES",
     "Attribution", "INGEST", "SKIP", "WAIT", "GRACE_SECONDS", "HELD_LIMIT",
-    "WROTE_LIMIT", "speaker_tag", "tagged", "relay_meta",
+    "WROTE_LIMIT", "speaker_line", "signed", "fit", "MAX_POST_CHARS", "relay_meta",
 ]
+
+#: What one thread post carries, its "Sent by" line included. Slack's own limit
+#: is 40 000 characters; a thread reply is read on a phone.
+MAX_POST_CHARS = 3500
 
 #: A run said it, through its thread servicer.
 ORIGIN_SESSION = "session"
@@ -159,18 +163,31 @@ def relay_meta(poster: Optional[Poster], human: bool) -> dict:
     return {META_POSTER: POSTER_HUMAN if human else POSTER_BOT}
 
 
-def speaker_tag(label: object, *, slack_markup: bool) -> str:
-    """``[label]``, the visible half of a post's attribution (#574): one line,
-    and escaped for Slack, where a title holding ``<!channel>`` would ping."""
+def speaker_line(label: object, *, slack_markup: bool) -> str:
+    """``Sent by <label>``, the visible half of a post's attribution (#574),
+    shown muted under the post (#626): one line, and escaped for Slack, where a
+    title holding ``<!channel>`` would ping. Empty for no label."""
     text = " ".join(str(label or "").split())
+    if not text:
+        return ""
     if slack_markup:
         text = html.escape(text, quote=False)
-    return f"[{text}]" if text else ""
+    return f"Sent by {text}"
 
 
-def tagged(label: object, text: str, *, slack_markup: bool) -> str:
-    tag = speaker_tag(label, slack_markup=slack_markup)
-    return f"{tag} {text}" if tag else text
+def signed(text: str, footer: Optional[str]) -> str:
+    """The post as plain text: what a notification, a history reader or a
+    client without blocks or HTML shows."""
+    return f"{text}\n{footer}" if footer else text
+
+
+def fit(text: str, footer: Optional[str], limit: int = MAX_POST_CHARS) -> tuple[str, bool]:
+    """*text* cut so that :func:`signed` of it and *footer* is at most *limit*,
+    and whether it was cut."""
+    room = limit - (len(footer) + 1 if footer else 0)
+    if len(text) <= room:
+        return text, False
+    return text[: room - 1] + "…", True
 
 
 def slack_file_name(name: object) -> str:

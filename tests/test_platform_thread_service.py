@@ -131,16 +131,17 @@ class TestTheSet:
 
 class TestTheLabel:
     def test_a_run_named_after_it_starts_still_posts_under_its_name(
-        self, platform_root, servicers
+        self, platform_root, servicers, monkeypatch
     ):
+        monkeypatch.setenv("LMER_HOST", "box")
         register("s-1")
         runs.track("gitlab.example.com", "agents/global", "develop-414")
         services = thread_service.ThreadServices(environ={})
         services.reconcile()
         label = servicers[0].kw["label"]
-        assert label() == "develop-414"
+        assert label() == "develop-414 · box/s-1"
         meta.write("gitlab.example.com", "agents/global", "develop-414", title="the #414 run")
-        assert label() == "the #414 run"
+        assert label() == "the #414 run · box/s-1"
 
     def test_the_label_carries_no_repository_coordinates(self, platform_root, servicers):
         """This string is read by whoever is in the thread, which may be another

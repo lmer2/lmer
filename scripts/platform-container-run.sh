@@ -70,6 +70,9 @@ FORWARD_EXTRA=(
     UV_CACHE_DIR
     XDG_CACHE_HOME
     SSH_AUTH_SOCK
+    # The host the "Sent by" line under every thread post names (#626); the
+    # container's own hostname replaces an exported override without it.
+    LMER_HOST
 )
 
 # LMER_PLATFORM_* variables that must NOT be forwarded: both name a *host*

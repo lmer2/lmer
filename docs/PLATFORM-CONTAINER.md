@@ -173,6 +173,12 @@ loads `~/.lmer/.env` at startup (`_load_env_files`,
 in the invoking shell instead, the helper forwards them **by name** — the value
 is copied by the runtime and never appears in an argument list.
 
+`LMER_HOST` is forwarded by name too. The "Sent by" line under every thread
+post names the host the daemon runs on (docs/COMMS.md), and in here that is the
+container's hostname: with `--network=host` usually the machine's own, but an
+override exported in the invoking shell would be lost without the forward.
+Putting it in `~/.lmer/.env` works as well.
+
 ### Credential paths outside `~/.lmer`
 
 Most of what lmer reads is already under the state directory —

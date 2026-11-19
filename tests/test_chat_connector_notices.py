@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import pytest
 
+from lmer_cli import thread_posts
+
 from matrix_chat import connector as matrix_connector
 from slack_chat import connector as slack_connector
 from slack_chat import sessions as slack_sessions
@@ -55,10 +57,10 @@ class FakeSlack:
         self.granted_scopes = self._scopes
         return "UBOT"
 
-    def post_message(self, channel, thread_ts, text, *, connection_notice=False):
+    def post_message(self, channel, thread_ts, text, *, footer=None, connection_notice=False):
         if self.fail:
             raise SlackError("slack said no")
-        self.posted.append(text)
+        self.posted.append(thread_posts.signed(text, footer))
         return f"ts-{len(self.posted)}"
 
 
