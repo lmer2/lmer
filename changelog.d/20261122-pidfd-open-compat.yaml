@@ -1,0 +1,2 @@
+fixed:
+- "Treat absent os.pidfd_open or signal.pidfd_send_signal (e.g. standalone Python builds) as unavailable pidfd signaling instead of raising AttributeError during orphan connector reclamation."

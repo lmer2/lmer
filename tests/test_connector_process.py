@@ -1,16 +1,18 @@
 """Real connector children, real supervisor sockets, and joined ownership lifetimes."""
 import json
 import os
+import signal
 import time
 
 import pytest
 
-from lmer_cli import comms
+from lmer_cli import comms, connector_process
 from lmer_cli.connector_delivery import RecoveryRequired, checkpoint_path, marker_path
 from lmer_cli.connector_ownership import (
     DEFAULT_HANDOFF_SECONDS, HANDOFF_SECONDS_ENV, LEASE_FD_ENV, READY_FD_ENV, Lease, OwnershipBusy,
-    OwnershipError, handoff_seconds, read_json,
+    OwnershipError, ThreadKey, handoff_seconds, read_json, write_json,
 )
+from lmer_cli.connector_process import reclaim_orphan
 from tests.connector_fakes import ChildHarness, isolated_connectors, live_supervisor
 from tests.timing_budgets import (
     CHILD_DRAIN_EXPIRED, DRAIN_DEADLINE, PROBE, PROBE_KILL, REAP, SETTLE, SHUTDOWN, STOP,
@@ -528,3 +530,28 @@ def test_a_real_child_takes_its_handoff_wait_from_the_harness_budget(child, monk
     assert str(child.log_paths[-1]) in notes
     assert child.events() == []
     assert not child.key.busy()
+
+
+@pytest.mark.parametrize("missing_attr", ["pidfd_open", "pidfd_send_signal"])
+def test_reclaim_orphan_treats_missing_pidfd_api_as_unavailable(monkeypatch, missing_attr):
+    key = ThreadKey("slack", "C1", "1.0")
+    write_json(key.owner_path, {
+        "thread": key.parts,
+        "session": "sess-1",
+        "parent_pid": 0,
+        "parent_start": "dead-parent",
+        "child_pid": 4242,
+        "child_start": "live-child",
+    })
+    monkeypatch.setattr(ThreadKey, "busy", lambda self: True)
+    monkeypatch.setattr(
+        connector_process,
+        "same_process",
+        lambda pid, identity: pid == 4242 and identity == "live-child",
+    )
+    if missing_attr == "pidfd_open":
+        monkeypatch.delattr(os, "pidfd_open", raising=False)
+    else:
+        monkeypatch.delattr(signal, "pidfd_send_signal", raising=False)
+    with pytest.raises(OwnershipBusy, match="pidfd signaling unavailable"):
+        reclaim_orphan(key, session="sess-1", canonical="https://example.slack.com/archives/C1/p1")
