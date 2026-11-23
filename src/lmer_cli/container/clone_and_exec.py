@@ -3891,10 +3891,26 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
             return dispatch_runner(["bash", runner])
 
-    # Otherwise, treat tokens as a command to exec via bash -lc
-    cmd_str = " ".join(shlex.quote(t) for t in cmd_tokens)
-    os.execv("/bin/bash", ["/bin/bash", "-lc", cmd_str])
+    argv = exec_command_argv(cmd_tokens)
+    os.execv(argv[0], argv)
     return 0
+
+
+def exec_command_argv(cmd_tokens: list[str]) -> list[str]:
+    """The argv that runs an ``--exec`` command, on both exec paths (#655).
+
+    The rule depends only on how many tokens there are, never on what they
+    contain. One token is a command line (``bash -lc "$token"``), so
+    ``--exec -- 'make test && echo OK'`` works and ``--exec -- bash`` is still
+    an interactive shell on a TTY. Several tokens are quoted one by one, so
+    their argv boundaries survive the shell.
+
+    The host CLI imports this for the ``--no-task``/``--no-clone`` path, which
+    is why it lives here: this module may only use the stdlib.
+    """
+    if len(cmd_tokens) == 1:
+        return ["/bin/bash", "-lc", cmd_tokens[0]]
+    return ["/bin/bash", "-lc", " ".join(shlex.quote(t) for t in cmd_tokens)]
 
 
 if __name__ == "__main__":

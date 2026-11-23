@@ -41,6 +41,7 @@ from .clone_cache import (
     read_cached_repo_file_status,
 )
 from .container import sources as container_sources
+from .container.clone_and_exec import exec_command_argv
 from .container_home import ensure_container_home
 from .env_sources import (
     DEFAULT_SOURCES_ENV,
@@ -3164,6 +3165,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # Build docker/podman run args
     exec_mode = bool(ns.exec_mode)
+    if exec_mode and not rest and ns.no_task and ns.task is not None:
+        # Under --no-task a bound `task` positional is discarded, so this is a
+        # command written without `--`: the container would open a default bash
+        # and exit 0 with the command never run (#655). A bare
+        # `--no-task --exec` binds nothing and is the documented way to get bash.
+        warning(f"⚠️  {ns.task!r} is not run: without `--` a positional is read as a task, "
+                "which --no-task ignores, so the container will open bash. "
+                "Write the command after `--` (lmer ... --exec -- <cmd>).")
     run: list[str] = []
     # Resolved once and both announced and passed (issue #453), so the
     # diagnostic below cannot describe a launch other than the one that
@@ -4142,9 +4151,10 @@ def main(argv: list[str] | None = None) -> int:
         # and MR branch handling — only --no-clone/--no-task skip it entirely.
         use_clone_script = not (ns.no_clone or ns.no_task)
         if not use_clone_script:
-            # Skip clone script entirely, run command directly
+            # Skip clone script entirely, run command directly — with the same
+            # argv rule clone_and_exec applies, so both --exec paths agree.
             cmd_tokens = rest if rest else ["bash"]
-            run += cmd_tokens
+            run += exec_command_argv(cmd_tokens)
         else:
             # Call the container clone+exec script from mounted repo
             clone_script = "/Agents/global/src/lmer_cli/container/clone_and_exec.py"

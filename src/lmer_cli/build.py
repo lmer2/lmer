@@ -39,6 +39,7 @@ DEV_IMAGE_BUILD_INPUTS = (
     ".mcp.json",
     "Ctl/container/entrypoint.sh",
     "Ctl/container/container-limits.sh",
+    "Ctl/container/venv-guard.sh",
     "agent-files/codex/requirements.toml",
 )
 

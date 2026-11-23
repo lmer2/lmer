@@ -76,13 +76,21 @@ fi
 echo ""
 echo "🐍 Activating container Python virtual environment..."
 
-# The container has its own venv at /Agents/global/.venv built during image creation
-# This venv is NOT mounted from the host - it uses the container's Python version
+# Venv activation goes through venv-guard.sh, which ~/.bashrc sources too, so
+# a host-built venv refused here stays refused in every later shell (#655).
+# shellcheck source=Ctl/container/venv-guard.sh
+. /home/developer/venv-guard.sh
+
+# The image builds its own venv at /Agents/global/.venv. Normal launches never
+# mount over it (mounts.build_global_mount leaves .venv out), but a --mount-dir
+# of a host checkout can, so probe it rather than trust it. The python3
+# fallback is a PATH lookup, which skips the refused venv's dangling python3.
+lmer_python="/Agents/global/.venv/bin/python3"
 if [ -f /Agents/global/.venv/bin/activate ]; then
-    source /Agents/global/.venv/bin/activate
-    echo "✅ Activated /Agents/global/.venv"
+    lmer_activate_venv /Agents/global/.venv || lmer_python="python3"
 else
     echo "⚠️  Container venv not found at /Agents/global/.venv"
+    lmer_python="python3"
 fi
 
 # Also add mounted src to PYTHONPATH for latest code from host
@@ -92,16 +100,10 @@ export PYTHONPATH="/Agents/global/src:${PYTHONPATH}"
 # are not affected by the workspace-venv activation that may follow. A project's
 # /workspace/.venv typically lacks lmer's deps like jinja2 and would otherwise
 # shadow `python3` via PATH for every infra invocation.
-export LMER_PYTHON="/Agents/global/.venv/bin/python3"
+export LMER_PYTHON="$lmer_python"
 
 # Check for workspace venv (project-specific)
-if [ -f /workspace/.venv/bin/activate ]; then
-    echo "✅ Found workspace virtual environment"
-    source /workspace/.venv/bin/activate
-elif [ -f /workspace/venv/bin/activate ]; then
-    echo "✅ Found workspace venv directory"
-    source /workspace/venv/bin/activate
-fi
+lmer_activate_workspace_venv || true
 
 # Verify Python can use FIPS-compliant crypto
 echo ""

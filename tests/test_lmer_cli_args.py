@@ -13,6 +13,7 @@ from lmer_cli.cli import (
     _continuation_env,
     _launch_session_metadata,
     _validate_parsed_args,
+    exec_command_argv,
     parse_args,
 )
 
@@ -716,3 +717,144 @@ class TestRootUsernsRuntimeGate:
         ensure = MagicMock(return_value=ImageReadiness(available=True))
         assert self._run_main("podman", 1000, ensure) == 0
         ensure.assert_called_once()
+
+
+class TestExecCommandParsing:
+    """`--exec` takes its command after `--`; earlier positionals stay targets.
+
+    A command written without `--` binds to `task`/`target` instead, so the
+    container opens a default `bash` — which is why main() warns when no
+    command follows `--exec` (#655). Existing launches rely on a target after
+    `--exec` (`--exec true <slack-url>`), so positionals cannot be reassigned.
+    """
+
+    def test_the_command_after_the_separator_is_the_command(self):
+        ns, rest = parse_args(["--no-task", "--exec", "--", "bash", "-lc", "ls"])
+        assert ns.task is None
+        assert rest == ["bash", "-lc", "ls"]
+
+    def test_no_command_leaves_rest_empty(self):
+        ns, rest = parse_args(["--no-task", "--exec"])
+        assert ns.task is None
+        assert rest == []
+
+    def test_a_positional_without_the_separator_stays_a_target(self):
+        ns, rest = parse_args(
+            ["--no-task", "--exec", "true", "https://example.com/x/y"]
+        )
+        assert ns.task == "true"
+        assert ns.target == ["https://example.com/x/y"]
+        assert rest == []
+
+    def test_an_option_between_exec_and_the_separator_is_not_the_command(self):
+        ns, rest = parse_args(
+            ["--no-task", "--exec", "--repo", "https://x/y", "--", "true"]
+        )
+        assert ns.repo == "https://x/y"
+        assert rest == ["true"]
+
+
+class TestExecCommandArgv:
+    """The container argv an `--exec` command becomes, on both exec paths.
+
+    The rule depends on the token count only: one token is a command line, and
+    several tokens are quoted one by one (#655, !451 review).
+    """
+
+    def test_a_single_plain_token_is_a_login_shell_command_line(self):
+        """`bash -lc bash` is still an interactive shell on a TTY."""
+        assert exec_command_argv(["bash"]) == ["/bin/bash", "-lc", "bash"]
+
+    def test_a_single_compound_token_is_a_command_line(self):
+        command = 'python -c "import pytest" && echo PYTEST_OK'
+        assert exec_command_argv([command]) == ["/bin/bash", "-lc", command]
+
+    def test_a_single_token_with_spaces_is_a_command_line(self):
+        assert exec_command_argv(["echo hi"]) == ["/bin/bash", "-lc", "echo hi"]
+
+    def test_several_tokens_are_quoted_individually(self):
+        assert exec_command_argv(["python", "-c", "import pytest"]) == [
+            "/bin/bash",
+            "-lc",
+            "python -c 'import pytest'",
+        ]
+
+    def test_both_exec_paths_use_the_same_function(self):
+        """The direct path (cli.py) and the clone path must not drift apart."""
+        from lmer_cli import cli
+        from lmer_cli.container import clone_and_exec
+
+        assert cli.exec_command_argv is clone_and_exec.exec_command_argv
+
+    def test_the_clone_path_execs_through_the_shared_function(self):
+        """The !451 finding: clone_and_exec quoted a lone token itself, so
+        `make test && echo OK` ran a program by that name. Its exec must go
+        through the shared rule, not a private copy of the quoting."""
+        import inspect
+
+        from lmer_cli.container import clone_and_exec
+
+        source = inspect.getsource(clone_and_exec.main)
+        assert "exec_command_argv(cmd_tokens)" in source
+        assert "shlex.quote" not in source
+
+
+class TestExecLaunch:
+    """main() builds the container argv from the --exec command, warns when a
+    command was swallowed by the `task` positional, and returns the container's
+    exit status. CI-runnable: no container is started (#655, !451 review)."""
+
+    def _run_main(self, argv, *, container_rc=0):
+        from unittest.mock import MagicMock, patch as _patch
+
+        from tests.test_lmer_cli_slack_target import _BASE_ENV, _make_main_mocks
+
+        created = []
+
+        def fake_create(runtime, run, cid_file, **kwargs):
+            created.append(list(run))
+            return 0, "fake-container", "fake-name"
+
+        warn = MagicMock()
+        with _patch.dict(os.environ, _BASE_ENV, clear=True):
+            with _make_main_mocks():
+                with _patch("lmer_cli.cli.create_container", side_effect=fake_create), \
+                     _patch("lmer_cli.cli.follow_container", return_value=container_rc), \
+                     _patch("lmer_cli.cli.warning", warn):
+                    from lmer_cli.cli import main
+
+                    rc = main(argv)
+        warnings = [" ".join(str(a) for a in c.args) for c in warn.call_args_list]
+        return rc, created, warnings
+
+    def test_a_compound_command_runs_as_a_command_line(self):
+        rc, created, _ = self._run_main(
+            ["--no-task", "--no-clone", "--exec", "--", "echo hi && exit 7"]
+        )
+        assert rc == 0
+        assert len(created) == 1
+        assert created[0][-3:] == ["/bin/bash", "-lc", "echo hi && exit 7"]
+
+    def test_several_tokens_are_quoted_into_one_command_line(self):
+        _, created, _ = self._run_main(
+            ["--no-task", "--no-clone", "--exec", "--", "python", "-c", "import sys"]
+        )
+        assert created[0][-3:] == ["/bin/bash", "-lc", "python -c 'import sys'"]
+
+    def test_the_container_exit_status_is_lmer_s_exit_status(self):
+        rc, _, _ = self._run_main(
+            ["--no-task", "--no-clone", "--exec", "--", "exit 7"], container_rc=7
+        )
+        assert rc == 7
+
+    def test_a_command_without_the_separator_is_warned_about(self):
+        _, created, warnings = self._run_main(["--no-task", "--no-clone", "--exec", "echo hi"])
+        assert any("'echo hi'" in w and "--exec -- <cmd>" in w for w in warnings), warnings
+        # The command really was dropped: the container opens bash.
+        assert created[0][-3:] == ["/bin/bash", "-lc", "bash"]
+
+    def test_a_bare_exec_opens_bash_without_a_warning(self):
+        """`lmer --no-task --no-clone --exec` is the documented way to get bash."""
+        _, created, warnings = self._run_main(["--no-task", "--no-clone", "--exec"])
+        assert not any("is not run" in w for w in warnings), warnings
+        assert created[0][-3:] == ["/bin/bash", "-lc", "bash"]
