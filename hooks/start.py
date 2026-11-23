@@ -975,8 +975,9 @@ def check_task_context():
     repo_url = os.environ.get('LMER_REPO_URL')
     task_target = os.environ.get('LMER_TASK_TARGET')
     task = os.environ.get('LMER_TASK') or os.environ.get('LMER_TASKDEF')
+    push_warning = (os.environ.get('LMER_PUSH_ALLOW_WARNING') or '').strip()
 
-    if any([repo_url, task_target, task]):
+    if any([repo_url, task_target, task, push_warning]):
         print("\n📊 Task Context:")
         if task:
             print(f"  • Task: {task}")
@@ -984,6 +985,12 @@ def check_task_context():
             print(f"  • Repository: {_redact_url_credentials(repo_url)}")
         if task_target:
             print(f"  • Target: {task_target}")
+        if push_warning:
+            redacted_warning = redact_secrets(
+                re.sub(r"(://)[^/\s]*@", r"\1", push_warning),
+                secret_values=[],
+            )
+            print(f"  • ⚠️ Push allow-list notice: {redacted_warning}")
         print()
 
 

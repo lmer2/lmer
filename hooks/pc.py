@@ -48,14 +48,16 @@ def _split_bracketed(authority):
     The bracket is the host's boundary, so the address's own colons are
     not the `host:path` delimiter; the normalized host is the address
     WITHOUT brackets, which is what urlsplit reports on the lmer_cli side.
-    Only `:path`, `/path` or nothing may follow the `]`; an unclosed or
-    empty bracket names no host.
+    Only `:path`, `/path` or nothing may follow the `]`; an unclosed, empty,
+    or malformed bracket names no host.
     """
+    if not authority.startswith("["):
+        return "", ""
     close = authority.find("]")
     if close < 0:
         return "", ""
     host = authority[1:close]
-    if not host:
+    if not host or "/" in host or "[" in host:
         return "", ""
     tail = authority[close + 1:]
     if tail == "":
