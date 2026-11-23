@@ -176,6 +176,7 @@ from lmer_cli.mounts import (
     MOUNT_LINKS_ENV,
     format_mount_links,
 )
+from lmer_cli.push_allow import PUSH_ALLOW_WARNING_ENV, check_spawn_push_allow
 from lmer_cli.resolve import is_likely_url
 from lmer_cli.supervisor import (
     CONTAINER_SESSION_LOG_DIR,
@@ -812,6 +813,9 @@ class SpawnRequest:
     #: set when the caller is not the operator: then it may only narrow.
     supervisor_authority: Optional[str] = None
     supervisor_authority_capped: bool = True
+    #: Explicit opt-in allowing a push-delivering task to launch even when
+    #: ``LMER_PUSH_ALLOW_LIST`` / taskdef ``push_allow`` do not authorize it (#196).
+    allow_unlisted_push: bool = False
     #: The muted run this launch continues (#458), as ``(host, project, key
     #: segment)``: a schema-2 resume or answer founds a new uid-keyed run, and the
     #: operator's mute must hold on it from its first record. Like ``answer``, no
@@ -2932,6 +2936,8 @@ def _build_command(
         cmd += [f"{ANSWER_FLAG}={request.answer}"]
     if launch_uid:
         cmd += [f"{LAUNCH_UID_FLAG}={launch_uid}"]
+    if request.allow_unlisted_push:
+        cmd += ["--allow-unlisted-push"]
     cmd += [str(arg) for arg in request.extra_args]
     return cmd
 
@@ -3979,6 +3985,24 @@ def _spawn_session(
         concurrent_sessions_note(host, project, request.target)
         if launch_uid is not None else None
     )
+    push_check = None
+    if (
+        kind == registry.WORKER_KIND
+        and not request.no_repo
+        and (repo_url or identity_url)
+    ):
+        push_check = check_spawn_push_allow(
+            repo_url or identity_url,
+            taskdef=request.taskdef,
+            allow_list=os.environ.get("LMER_PUSH_ALLOW_LIST", ""),
+        )
+        if (
+            not push_check.allowed
+            and push_check.push_delivering
+            and push_check.configured
+            and not request.allow_unlisted_push
+        ):
+            raise SpawnError(push_check.warning)
     command = _build_command(config, request, launch_uid=launch_uid)
 
     # Before anything is created on disk, so a range with no free port leaves no
@@ -4039,6 +4063,15 @@ def _spawn_session(
             ),
             "LMER_PLATFORM_ASSISTANT_NAME": config.assistant_name,
             authority.ENV: supervisor_level,
+            PUSH_ALLOW_WARNING_ENV: (
+                push_check.warning
+                if (
+                    push_check is not None
+                    and not push_check.allowed
+                    and (push_check.push_delivering or push_check.configured)
+                )
+                else ""
+            ),
             # Blank when the seed was read, never absent, so the child's .env
             # seeding cannot supply one of its own.
             CODEX_SEED_ERROR_ENV: seed_error,

@@ -134,6 +134,7 @@ from .presets import (
     select_preset_name,
     task_preset_env_name,
 )
+from .push_allow import PUSH_ALLOW_WARNING_ENV, check_spawn_push_allow
 from .container_follow import (
     create as create_container,
     follow as follow_container,
@@ -684,6 +685,12 @@ def parse_args(
     # Use parse_known_args so we can capture the command after --exec
     parser.add_argument("--no-task", dest="no_task", action="store_true", help="Run without selecting a task (exec mode only)")
     parser.add_argument("--skip-build", dest="skip_build", action="store_true", help="Do not auto-build or pull the container image if missing")
+    parser.add_argument(
+        "--allow-unlisted-push",
+        dest="allow_unlisted_push",
+        action="store_true",
+        help="Allow launching a push-delivering task even if the target repository is not in LMER_PUSH_ALLOW_LIST / taskdef push_allow",
+    )
     # Supervisor / FastAPI controls (consumed inside the container by lmer-supervisor)
     parser.add_argument("--fastapi", dest="fastapi", action="store_true", help="Expose a FastAPI endpoint to read/write the claude process (POST /input, GET /output)")
     parser.add_argument("--no-thread-connectors", dest="no_thread_connectors", action="store_true", help="This session's host side belongs to another process: set the container's chat context for any Slack/matrix thread targets, but run no connector for them, claim no thread in the host registry, prepare no chat upload store, and run no thread servicer (issue #414). The platform daemon passes this for every session it spawns, because it owns all of those itself — the connectors so they can be added and removed while the session runs (issue #412). Nothing else should: without a connector the thread neither hears the session nor reaches it, and without a servicer the session cannot read or post a thread at all.")
@@ -3729,6 +3736,9 @@ def main(argv: list[str] | None = None) -> int:
         # live in. Both are read where the gates run — in the container.
         "LMER_GATE_NO_CACHE": os.environ.get("LMER_GATE_NO_CACHE"),
         "LMER_GATE_NO_PARALLEL": os.environ.get("LMER_GATE_NO_PARALLEL"),
+        **({"LMER_PUSH_ALLOW_LIST": os.environ["LMER_PUSH_ALLOW_LIST"]}
+           if "LMER_PUSH_ALLOW_LIST" in os.environ else {}),
+        PUSH_ALLOW_WARNING_ENV: None,
         "LMER_TESTS_WAIT_SCALE": os.environ.get("LMER_TESTS_WAIT_SCALE"),
         "LMER_GATE_CACHE_DIR": os.environ.get("LMER_GATE_CACHE_DIR"),
         "LMER_PRECOMMIT_CACHE_DIR": os.environ.get("LMER_PRECOMMIT_CACHE_DIR"),
@@ -4041,6 +4051,34 @@ def main(argv: list[str] | None = None) -> int:
     else:
         searched = [str(cwd_env_file), str(state_env_file)]
         success(f"⚠️  .env file not found at: {' or '.join(searched)}")
+
+    if (
+        repo_url
+        and not no_repo_session
+        and not no_repo_env
+        and not exec_mode
+        and not ns.no_task
+    ):
+        push_check = check_spawn_push_allow(
+            repo_url,
+            taskdef=task_id,
+            allow_list=env.get("LMER_PUSH_ALLOW_LIST") or "",
+            taskdef_paths=external_taskdef_host_paths,
+        )
+        if not push_check.allowed:
+            if (
+                push_check.push_delivering
+                and push_check.configured
+                and not ns.allow_unlisted_push
+            ):
+                error(
+                    f"❌ {push_check.warning}\n"
+                    "   Pass --allow-unlisted-push to start anyway (e.g. for local/patch delivery)."
+                )
+                return 2
+            if push_check.push_delivering or push_check.configured:
+                warning(f"⚠️  {push_check.warning}")
+                env[PUSH_ALLOW_WARNING_ENV] = push_check.warning
 
     # Publish the FastAPI port so the endpoint is reachable from the host.
     # Only that one port is published (rather than the whole range) so multiple

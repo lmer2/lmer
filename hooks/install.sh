@@ -217,7 +217,9 @@ split_bracketed() {
     _sb_rest=${1#\[}
     _sb_tail=${_sb_rest#*\]}
     _sb_host=${_sb_rest%%\]*}
-    [ -n "$_sb_host" ] || return 0
+    case $_sb_host in
+        ''|*/*|*\[*) _sb_host=""; _sb_path=""; return 0 ;;
+    esac
     case $_sb_tail in
         '')    _sb_path="" ;;
         :*|/*) _sb_path=${_sb_tail#?} ;;
@@ -358,36 +360,41 @@ normalize_url() {
 # spelled with a different prefix. Path-only grants remain valid for
 # CONFIGURED remotes, whose URL came from the operator's git config.
 url_entry_authorizes() {
-    _normalized=$(normalize_url "$2")
-    [ -n "$_normalized" ] || return 1
-    _candidate=$(trim "$1")
-    case $_candidate in
-        *://*|*@*) _candidate=$(normalize_url "$_candidate") ;;
-        \[*)
-            # A bracketed IPv6 ENTRY (`[addr]`, `[addr]/path`). The URL side
-            # normalizes to the address WITHOUT brackets, so the entry must
-            # too or the two sides can never compare equal — and a bare
-            # `[addr]` host entry has no path for normalize_url to accept.
-            split_bracketed "$_candidate"
-            [ -n "$_sb_host" ] || return 1
-            if [ -n "$_sb_path" ]; then
-                _candidate="$_sb_host/$_sb_path"
-            else
-                _candidate=$_sb_host
-            fi
-            _candidate=${_candidate%/}
-            case $_candidate in *.git) _candidate=${_candidate%.git} ;; esac
-            _candidate=$(printf '%s' "$_candidate" | tr '[:upper:]' '[:lower:]') ;;
+    _ua_normalized=$(normalize_url "$2")
+    [ -n "$_ua_normalized" ] || return 1
+    split_target "$2"
+    _ua_url_host=$_st_host
+    _ua_url_path=$_st_path
+    [ -n "$_ua_url_host" ] && [ -n "$_ua_url_path" ] || return 1
+
+    _ua_entry=$(trim "$1")
+    [ -n "$_ua_entry" ] || return 1
+    # Path-only entries have no host, so they never authorize push-by-URL.
+    _ua_first=${_ua_entry%%/*}
+    case $_ua_entry in
+        *://*) ;;
         *)
-            _candidate=${_candidate#/}
-            _candidate=${_candidate%/}
-            case $_candidate in *.git) _candidate=${_candidate%.git} ;; esac
-            _candidate=$(printf '%s' "$_candidate" | tr '[:upper:]' '[:lower:]') ;;
+            case $_ua_first in
+                *@*|*:*) ;;
+                *)
+                    case $_ua_entry in
+                        */*)
+                            case $_ua_first in
+                                *.*|localhost|\**) ;;
+                                *) return 1 ;;
+                            esac ;;
+                    esac ;;
+            esac ;;
     esac
-    [ -n "$_candidate" ] || return 1
-    _url_host=${_normalized%%/*}
-    [ "$_candidate" = "$_normalized" ] ||
-        [ "$_candidate" = "$_url_host" ]
+    split_target "$_ua_entry"
+    _ua_entry_host=$_st_host
+    _ua_entry_path=$_st_path
+    [ -n "$_ua_entry_host" ] || return 1
+    case $_ua_entry_host in
+        \**) return 1 ;;
+    esac
+    [ "$_ua_entry_host" = "$_ua_url_host" ] || return 1
+    [ -z "$_ua_entry_path" ] || [ "$_ua_entry_path" = "$_ua_url_path" ]
 }
 
 # split_target TEXT: sets $_st_host (lowercased) and $_st_path (original

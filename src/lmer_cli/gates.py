@@ -2397,37 +2397,10 @@ class GateSystem:
     def _parse_push_allow_entry(self, entry: str) -> Optional[Tuple[str, str]]:
         """Parse one allow-list entry into (repo, ref_pattern).
 
-        An entry is either a bare repo spec or ``repo|refpattern``:
-
-        - ``repo`` is matched by the :mod:`lmer_cli.push_allow` grammar —
-          exact repo, whole host, ``*.domain`` wildcard, host + project
-          prefix, or a legacy host-less project path (#107). It replaced
-          the original unanchored substring rule, which also matched a
-          host that merely EMBEDDED the allowed path. That module's
-          docstring is the authoritative statement of the repo half.
-        - ``refpattern`` is an fnmatch pattern tested against the
-          fully-qualified target ref, e.g. ``refs/tags/*`` or
-          ``refs/heads/main``.
-        - The delimiter is ``|`` (PUSH_ALLOW_REF_DELIMITER): ``:`` is
-          already taken inside the repo half by SSH remote URLs
-          (``git@host:group/proj``) and by ``https://host:port``, and ``,``
-          separates entries, so ``|`` is the unambiguous choice.
-
-        Backward-compatibility rule: a BARE entry authorizes branch refs
-        only (``refs/heads/*``). Tag pushes must be granted explicitly with
-        ``repo|refs/tags/*`` — no pre-existing allow list silently gains
-        tag-push rights.
-
-        Malformed entries — empty repo half, empty ref half, or more than
-        one delimiter — return None and are IGNORED by the caller: an
-        unparseable grant must never fail open and widen what is allowed.
+        See :func:`lmer_cli.push_allow.parse_allow_entry` for the full grammar
+        and fail-closed rules.
         """
-        if PUSH_ALLOW_REF_DELIMITER not in entry:
-            return (entry, "refs/heads/*")
-        parts = entry.split(PUSH_ALLOW_REF_DELIMITER)
-        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
-            return None
-        return parts[0].strip(), parts[1].strip()
+        return push_allow.parse_allow_entry(entry)
 
     def _normalize_remote_url(self, url: str) -> Optional[str]:
         """``host/path`` for a git remote URL, or None when it is not one.
@@ -2498,11 +2471,9 @@ class GateSystem:
                 # never ones sitting inside the path.
                 r"^(?:[^@/]+@)?([^:/]+):(.+)$", rest)
             if bracketed:
-                bracket = re.fullmatch(r"\[([^\[\]/]+)\](?:[:/](.*))?",
-                                       authority)
-                if bracket is None:
+                host, path = push_allow._split_bracketed(authority)
+                if not host:
                     return None
-                host, path = bracket.group(1), bracket.group(2) or ""
             elif match is not None:
                 host, path = match.group(1), match.group(2)
             else:

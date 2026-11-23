@@ -455,6 +455,13 @@ URL_CASES = [
     ("[2001:db8::1]", "https://[2001:db8::1]/group/project", True),
     ("https://[2001:db8::1]/group/project",
      "https://[2001:db8::1]/group/project", True),
+    ("https://[2001:db8::1]", "https://[2001:db8::1]/group/project", True),
+    ("2001:db8::1", "https://[2001:db8::1]/group/project", False),
+    ("2001:db8::1", "git@[2001:db8::1]:group/project.git", False),
+    ("2001:db8::1/group/project",
+     "https://[2001:db8::1]:8443/group/project", False),
+    ("*.example.com", "https://gitlab.example.com/group/project", False),
+    ("gitlab.example.com/group", "https://gitlab.example.com/group/project", False),
     ("[2001:db8::1]/group/project",
      "https://[2001:db8::9999]/group/project", False),
     ("[2001:db8::9999]", "https://[2001:db8::1]/group/project", False),
@@ -515,6 +522,10 @@ URL_IDENTITIES = [
     # host `[` carrying the path `group/project`.
     ("https://[::1/group/project", None),
     ("[::1/group/project", None),
+    # Bracketed authorities with slashes or nested brackets are malformed (#188 Part B).
+    ("[a/b]", None),
+    ("[a/b]/x", None),
+    ("[a[b]/x", None),
 ]
 
 
@@ -854,3 +865,26 @@ def test_pre_push_hook_gates_push_by_url_via_arg2(tmp_path):
     # The entry must name the host on this branch: a path-only grant would
     # authorize the same path on any forge.
     assert push_by_url(GITHUB_MIRROR, allow="group/project") == 1
+
+
+@pytest.mark.parametrize("authority", [
+    "[2001:db8::1]/group/project",
+    "[2001:db8::1]:group/project",
+    "[2001:db8::1]",
+    "[a/b]",
+    "[a/b]/x",
+    "[a[b]/x",
+    "[::1",
+    "foo]bar",
+    "[]/group/project",
+])
+def test_gates_normalize_agrees_with_push_allow_split_bracketed(authority):
+    """#188 Part B: GateSystem._normalize_remote_url uses push_allow._split_bracketed."""
+    from lmer_cli import push_allow
+
+    host, path = push_allow._split_bracketed(authority)
+    path = path.strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    expected = f"{host}/{path}".lower() if (host and path) else None
+    assert GateSystem()._normalize_remote_url(authority) == expected

@@ -112,64 +112,99 @@ than guessed at; the caller reports it.
 """
 from __future__ import annotations
 
+import fnmatch
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 import yaml
 
 from lmer_cli.container import taskdefs
+from lmer_cli.container.clone_and_exec import _scrub_credentials
 from lmer_cli.container.masterplan import TASK_MANIFEST
 
+#: Environment variable carrying a spawn-time push allow-list warning into
+#: the container so ``hooks/start.py`` can surface it in the task context.
+PUSH_ALLOW_WARNING_ENV = "LMER_PUSH_ALLOW_WARNING"
 
-def env_allow_list() -> List[str]:
-    """Entries from the ``LMER_PUSH_ALLOW_LIST`` env var (comma-separated).
+#: Delimiter separating ``repo|refpattern`` in ``LMER_PUSH_ALLOW_LIST``.
+PUSH_ALLOW_REF_DELIMITER = "|"
+
+#: Taskdefs whose primary deliverable is pushing commits to the target repo.
+PUSH_DELIVERING_TASKS = frozenset(
+    {"develop", "followup", "masterplan", "modernize", "release"}
+)
+
+#: Taskdefs that inspect/converse without pushing code to the target repo.
+READ_ONLY_TASKS = frozenset(
+    {"chat", "orchestrate", "review", "spec", "triage"}
+)
+
+
+def env_allow_list(raw: Optional[str] = None) -> List[str]:
+    """Entries from ``LMER_PUSH_ALLOW_LIST`` (comma-separated).
 
     Returns an empty list if not configured (no repos auto-allowed).
     """
-    raw = os.environ.get("LMER_PUSH_ALLOW_LIST", "")
-    return [entry.strip() for entry in raw.split(",") if entry.strip()]
+    text = os.environ.get("LMER_PUSH_ALLOW_LIST", "") if raw is None else raw
+    return [entry.strip() for entry in text.split(",") if entry.strip()]
 
 
-def _trusted_taskdef_dirs() -> List[Path]:
+def parse_allow_entry(entry: str) -> Optional[Tuple[str, str]]:
+    """Parse one allow-list entry into ``(repo, ref_pattern)``.
+
+    Bare entries authorize branch refs only (``refs/heads/*``). Malformed
+    entries (empty half, more than one delimiter) return ``None`` (fail closed).
+    """
+    if PUSH_ALLOW_REF_DELIMITER not in entry:
+        return (entry, "refs/heads/*")
+    parts = entry.split(PUSH_ALLOW_REF_DELIMITER)
+    if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+        return None
+    return parts[0].strip(), parts[1].strip()
+
+
+def _trusted_taskdef_dirs(
+    extra_dirs: Optional[Sequence[Path]] = None,
+) -> List[Path]:
     """Taskdef tiers allowed to carry push grants, in precedence order.
 
-    Only the ``LMER_TASKDEF_PATHS`` directories and the shipped taskdef root
-    qualify — never the work-repo tiers, and never the pre-resolved
-    ``LMER_TASKDEF_DIR``/``LMER_TASK_INSTRUCTIONS`` fallbacks (which may
-    point into a work-repo tier). See the module docstring for the threat
-    model behind the exclusion.
+    Only explicit trusted directories (``extra_dirs`` or ``LMER_TASKDEF_PATHS``)
+    and the shipped taskdef root qualify — never the work-repo tiers, and never
+    the pre-resolved ``LMER_TASKDEF_DIR``/``LMER_TASK_INSTRUCTIONS`` fallbacks
+    (which may point into a work-repo tier). See the module docstring for the
+    threat model behind the exclusion.
     """
     dirs: List[Path] = []
-    for p in os.environ.get("LMER_TASKDEF_PATHS", "").split(":"):
-        p = p.strip()
-        if p:
-            dirs.append(Path(p))
-    dirs.append(taskdefs.builtin_taskdef_root())
+    seen: set[Path] = set()
+    if extra_dirs is not None:
+        candidates = [Path(p) for p in extra_dirs]
+    else:
+        candidates = [
+            Path(p.strip())
+            for p in os.environ.get("LMER_TASKDEF_PATHS", "").split(":")
+            if p.strip()
+        ]
+    candidates.append(taskdefs.builtin_taskdef_root())
+    for candidate in candidates:
+        if candidate not in seen:
+            seen.add(candidate)
+            dirs.append(candidate)
     return dirs
 
 
-def taskdef_allow_source() -> Tuple[List[str], Optional[Path]]:
-    """``push_allow`` entries from the active taskdef's ``task.yaml``, plus
-    the manifest path they came from (for the gate's grant/refusal output).
-
-    The manifest is resolved for the active task (``LMER_TASK``/
-    ``LMER_TASKDEF``) from the trusted tiers only (:func:`_trusted_taskdef_dirs`)
-    — a ``task.yaml`` in a work-repo tier must never grant. Accepts a
-    top-level YAML list of strings (or a single comma-separated string);
-    non-string members are ignored so a nested documentation block's shape
-    (``needs.push_targets``, a list of mappings) can never be read as a
-    grant even if it moved to the top level.
-    Fail-soft: any missing/unreadable/malformed manifest yields
-    ``([], None)`` — a bad ``task.yaml`` must never grant nor crash the gate.
-    """
+def _read_taskdef_push_allow(
+    taskdef_name: Optional[str],
+    search_dirs: Sequence[Path],
+) -> Tuple[List[str], Optional[Path]]:
+    """Read ``push_allow`` entries from the first trusted ``task.yaml``."""
     try:
-        taskdef_name = os.environ.get("LMER_TASK") or os.environ.get("LMER_TASKDEF")
         if not taskdef_name:
             return [], None
         manifest = None
-        for search_dir in _trusted_taskdef_dirs():
+        for search_dir in search_dirs:
             candidate = search_dir / taskdef_name / TASK_MANIFEST
             if candidate.exists():
                 manifest = candidate
@@ -189,9 +224,43 @@ def taskdef_allow_source() -> Tuple[List[str], Optional[Path]]:
     # Strings only: a mapping (the `needs.push_allow` role shape) or any
     # other node contributes nothing rather than being stringified into a
     # junk entry.
-    entries = [entry.strip() for entry in value
-               if isinstance(entry, str) and entry.strip()]
+    entries = [
+        entry.strip() for entry in value
+        if isinstance(entry, str) and entry.strip()
+    ]
     return entries, manifest
+
+
+def taskdef_allow_source() -> Tuple[List[str], Optional[Path]]:
+    """``push_allow`` entries from the active taskdef's ``task.yaml``, plus
+    the manifest path they came from (for the gate's grant/refusal output).
+
+    The manifest is resolved for the active task (``LMER_TASK``/
+    ``LMER_TASKDEF``) from the trusted tiers only (:func:`_trusted_taskdef_dirs`)
+    — a ``task.yaml`` in a work-repo tier must never grant. Accepts a
+    top-level YAML list of strings (or a single comma-separated string);
+    non-string members are ignored so a nested documentation block's shape
+    (``needs.push_targets``, a list of mappings) can never be read as a
+    grant even if it moved to the top level.
+    Fail-soft: any missing/unreadable/malformed manifest yields
+    ``([], None)`` — a bad ``task.yaml`` must never grant nor crash the gate.
+    """
+    taskdef_name = os.environ.get("LMER_TASK") or os.environ.get("LMER_TASKDEF")
+    return _read_taskdef_push_allow(taskdef_name, _trusted_taskdef_dirs())
+
+
+@dataclass(frozen=True)
+class SpawnPushCheck:
+    """Result of checking a launch target repository against the push allow list."""
+
+    allowed: bool
+    configured: bool
+    push_delivering: bool
+    target_display: str
+    granted_by: Optional[str] = None
+    granted_source: Optional[str] = None
+    example_entry: Optional[str] = None
+    warning: Optional[str] = None
 
 
 def taskdef_allow_list() -> List[str]:
@@ -223,11 +292,13 @@ def _split_bracketed(authority: str) -> Tuple[str, str]:
     refused, mirroring the ValueError ``urlsplit`` raises for the same
     shapes.
     """
+    if not authority.startswith("["):
+        return "", ""
     close = authority.find("]")
     if close < 0:
         return "", ""
     host = authority[1:close]
-    if not host:
+    if not host or "/" in host or "[" in host:
         return "", ""
     tail = authority[close + 1:]
     if tail == "":
@@ -422,3 +493,84 @@ def example_entry(remote_url: str) -> str:
             host = f"[{host}]"
         return f"{host}/{path}"
     return remote_url.strip()
+
+
+def check_spawn_push_allow(
+    repo_url: str,
+    *,
+    taskdef: Optional[str] = None,
+    allow_list: Optional[str] = None,
+    taskdef_paths: Optional[Sequence[Path]] = None,
+    ref: str = "refs/heads/main",
+) -> SpawnPushCheck:
+    """Check whether *repo_url* is permitted for pushing at session spawn time.
+
+    Reuses the same entry grammar and trusted taskdef ``push_allow`` sources as
+    ``gate-push`` (never reading work-repo taskdef tiers), and scrubs URL
+    userinfo before returning any diagnostic text.
+    """
+    raw_url = (repo_url or "").strip()
+    target_display = _scrub_credentials(raw_url)
+    task_name = (taskdef or "").strip()
+    task_label = task_name or "session"
+    push_delivering = task_name.lower() in PUSH_DELIVERING_TASKS
+
+    env_entries = env_allow_list(allow_list)
+    search_dirs = _trusted_taskdef_dirs(extra_dirs=taskdef_paths)
+    td_entries, td_manifest = _read_taskdef_push_allow(task_name, search_dirs)
+    configured = bool(env_entries or td_entries)
+
+    host, path = split_target(raw_url)
+    if host and path:
+        td_label = f"task.yaml @ {td_manifest}" if td_manifest else "task.yaml"
+        sources = [
+            (env_entries, "LMER_PUSH_ALLOW_LIST"),
+            (td_entries, td_label),
+        ]
+        for entries, source_label in sources:
+            for entry in entries:
+                parsed = parse_allow_entry(entry)
+                if parsed is None:
+                    continue
+                repo_half, ref_pattern = parsed
+                if not fnmatch.fnmatch(ref, ref_pattern):
+                    continue
+                if entry_allows(repo_half, host, path, exact_identity=False):
+                    return SpawnPushCheck(
+                        allowed=True,
+                        configured=configured,
+                        push_delivering=push_delivering,
+                        target_display=target_display,
+                        granted_by=entry,
+                        granted_source=source_label,
+                    )
+
+    ex = example_entry(raw_url) if (host and path) else None
+    if not (host and path):
+        warning = (
+            f"Cannot verify push target '{target_display}' against LMER_PUSH_ALLOW_LIST "
+            f"(unrecognized repository identity); pushes from '{task_label}' will be refused at gate-push."
+        )
+    elif configured:
+        checked = ["LMER_PUSH_ALLOW_LIST"]
+        if td_manifest:
+            checked.append(str(td_manifest))
+        warning = (
+            f"Push target not on allow list for '{task_label}' launch: {target_display} "
+            f"(checked {', '.join(checked)}). Add '{ex}' to LMER_PUSH_ALLOW_LIST "
+            "(or task.yaml push_allow) to allow pushes."
+        )
+    else:
+        warning = (
+            f"LMER_PUSH_ALLOW_LIST is not set; pushes from '{task_label}' to {target_display} "
+            f"will be refused at gate-push. Add '{ex}' to LMER_PUSH_ALLOW_LIST (or task.yaml push_allow)."
+        )
+
+    return SpawnPushCheck(
+        allowed=False,
+        configured=configured,
+        push_delivering=push_delivering,
+        target_display=target_display,
+        example_entry=ex,
+        warning=warning,
+    )
