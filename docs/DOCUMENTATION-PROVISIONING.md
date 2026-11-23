@@ -47,6 +47,7 @@ This means `git status`, `git add`, and the gate system all ignore these files c
 The gate system's documentation check (`check_documentation`) is aware of provisioning:
 
 - **PASSED**: All required docs exist and are native to the project repo.
+- A project-owned `AGENTS.md` (not listed in `.lmer-provisioned-docs`) is a standalone agent config: it satisfies the check on its own, and `rules/git.md` / `rules/testing.md` are not required. A provisioned `AGENTS.md` links to `rules/`, so it waives nothing.
 - **WARNING**: Required docs exist but some were provisioned by lmer. The warning tells the agent that lmer defaults are in use and suggests adding project-specific files to the repository.
 - **FAILED**: Required docs are missing entirely. This happens when provisioning did not run, failed, or no fallback source had the file. The gate blocks the commit.
 

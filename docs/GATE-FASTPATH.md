@@ -250,6 +250,28 @@ checked-content change prevents recording the pass. Entries use an owner-only
 normally. Override that directory with `LMER_PRECOMMIT_CACHE_DIR`.
 
 
+## Security check scope
+
+The secrets scan reads only what is being gated: staged and modified tracked
+files for a commit; for a push, the files whose content differs between the
+remote-tracking ref and `HEAD` (a secret added and removed again within the
+pushed commits is not seen). The first push of a branch has no remote-tracking
+ref, so it scans the files touched by the commits no ref on that remote
+contains yet. It scans every tracked file only when git cannot say what
+changed (no repository, or a push by URL or explicit ref). Untracked and git-
+ignored files are never scanned.
+
+Findings are reported per line (`path:line: description`). The generic
+`password=` / `secret=` / `token=` / `api_key=` heuristic skips comment lines
+(`#`, `//`) and values that are exactly one upper-case variable reference
+(`'$VAR'`, `"${VAR}"`). Anything else is a literal: `"$ecretValue"`,
+`"${VAR:-fallback}"` and command substitutions such as `"$(echo ...)"` are
+flagged. Values are read from the working tree, one line at a time. AWS access
+key ids and private key headers are flagged anywhere, comments included. Paths
+the scan should skip go in the work repo's `info/gate-check.yaml` under
+`secrets.ignore`; a repo-local `.lmer/gate-check.yaml` cannot set it.
+
+
 ## Parallel test runner overrides
 
 Parallel execution is an operator-owned, work-repo-only opt-in for the **test
