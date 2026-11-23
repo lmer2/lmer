@@ -782,6 +782,179 @@ class TestGateSystem:
         assert result.status == CheckStatus.FAILED
         assert any("café.py" in line for line in result.details or [])
 
+    # --- #484: secrets scan is scoped to the change, and reads per line ---
+
+    LOAD_APP_SH = (
+        "#!/bin/bash\n"
+        "# PGPASSWORD=\"XXX\"\n"
+        "psql -c \"UPDATE oauth2_provider_application"
+        " SET client_secret='$APP_CLIENT_SECRET'"
+        " WHERE client_id='$APP_CLIENT_ID';\"\n"
+    )
+
+    def _repo_with_committed(self, tmp_path, files):
+        self._git(tmp_path, "init", "-q")
+        self._git(tmp_path, "config", "user.email", "t@example.com")
+        self._git(tmp_path, "config", "user.name", "t")
+        for name, content in files.items():
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        self._git(tmp_path, "add", *files)
+        self._git(tmp_path, "commit", "-q", "-m", "init")
+        self.gate.project_root = tmp_path
+
+    def test_check_secrets_skips_files_the_change_does_not_touch(self, tmp_path):
+        """A docs-only commit is not failed by an untouched file (#484)."""
+        self._repo_with_committed(tmp_path, {
+            "config.py": "API_KEY = 'secret123456'\n",
+            "README.md": "# proj\n",
+        })
+        (tmp_path / "README.md").write_text("# proj\n\nmore\n")
+        self._git(tmp_path, "add", "README.md")
+
+        result = self.gate.check_secrets()
+        assert result.status == CheckStatus.PASSED
+
+    @pytest.mark.parametrize("stage", [True, False])
+    def test_check_secrets_scans_modified_tracked_files(self, tmp_path, stage):
+        """Staged and not-yet-staged edits to tracked files are both scanned."""
+        self._repo_with_committed(tmp_path, {"config.py": "DEBUG = True\n"})
+        (tmp_path / "config.py").write_text("API_KEY = 'secret123456'\n")
+        if stage:
+            self._git(tmp_path, "add", "config.py")
+
+        result = self.gate.check_secrets()
+        assert result.status == CheckStatus.FAILED
+        assert result.details == ["config.py:1: Potential hardcoded secret"]
+
+    def test_check_secrets_scans_a_type_change(self, tmp_path):
+        """A symlink replaced by a file is new content, not a skippable edit."""
+        self._repo_with_committed(tmp_path, {"target.txt": "x\n"})
+        (tmp_path / "link.py").symlink_to("target.txt")
+        self._git(tmp_path, "add", "link.py")
+        self._git(tmp_path, "commit", "-q", "-m", "link")
+        (tmp_path / "link.py").unlink()
+        (tmp_path / "link.py").write_text("API_KEY = 'secret123456'\n")
+        self._git(tmp_path, "add", "link.py")
+
+        result = self.gate.check_secrets()
+        assert result.status == CheckStatus.FAILED
+        assert result.details == ["link.py:1: Potential hardcoded secret"]
+
+    def test_check_secrets_push_gate_scans_the_pushed_range(self, tmp_path):
+        self._repo_with_committed(tmp_path, {
+            "config.py": "API_KEY = 'secret123456'\n",
+            "app.py": "x = 1\n",
+        })
+        base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path,
+                              capture_output=True, text=True,
+                              check=True).stdout.strip()
+        (tmp_path / "app.py").write_text("TOKEN = 'abcdef123456'\n")
+        self._git(tmp_path, "commit", "-q", "-am", "token")
+        self.gate.in_push_gate = True
+        self.gate.push_diff_base = base
+
+        result = self.gate.check_secrets()
+        assert result.status == CheckStatus.FAILED
+        assert result.details == ["app.py:1: Potential hardcoded secret"]
+
+    def test_check_secrets_shell_interpolated_sql_script_passes(self, tmp_path):
+        """The #484 script shape, staged, is not a finding."""
+        self._repo_with_committed(tmp_path, {"README.md": "# app ops\n"})
+        (tmp_path / "scripts").mkdir()
+        (tmp_path / "scripts" / "load-app.sh").write_text(self.LOAD_APP_SH)
+        self._git(tmp_path, "add", "scripts/load-app.sh")
+
+        result = self.gate.check_secrets()
+        assert result.status == CheckStatus.PASSED
+
+    @pytest.mark.parametrize("line", [
+        "# PGPASSWORD=\"hunter22\"",
+        "    # api_key = 'abc123'",
+        "// TOKEN='abcdef'",
+        "client_secret='$APP_CLIENT_SECRET'",
+        "PASSWORD=\"${DB_PASSWORD}\"",
+    ])
+    def test_check_secrets_generic_heuristic_non_findings(self, tmp_path, line):
+        (tmp_path / "run.sh").write_text(line + "\n")
+        self.gate.project_root = tmp_path
+        assert self.gate.check_secrets().status == CheckStatus.PASSED
+
+    @pytest.mark.parametrize("line", [
+        "PASSWORD=\"prefix$SUFFIX\"",
+        "PASSWORD=\"${DB_PASSWORD:-Sup3rS3cret}\"",
+        "password = \"${}\"",
+        "token=\"$(cat /run/secrets/token)\"",
+        "password = 'hunter22'  # $NOT_A_REFERENCE",
+        "# AKIAABCDEFGHIJKLMNOP",
+        "# -----BEGIN RSA PRIVATE KEY-----",
+    ])
+    def test_check_secrets_still_flagged(self, tmp_path, line):
+        """Partial references are literals; key formats count in comments too."""
+        (tmp_path / "run.sh").write_text(line + "\n")
+        self.gate.project_root = tmp_path
+        assert self.gate.check_secrets().status == CheckStatus.FAILED
+
+    @pytest.mark.parametrize("line, flagged", [
+        ('password = "$uperSecret99"', True),
+        ("PGPASSWORD='$ecretValue'", True),
+        ('token="$(echo ghp_realtoken123)"', True),
+        ("token='$(echo ghp_realtoken123)'", True),
+        ('secret = "$APP_CLIENT_SECRET"', False),
+        ('secret = "${KEY}"', False),
+        ('secret = "${key}"', True),
+        ('API_KEY = "${KEY:-hunter2}"', True),
+        ('password = "hunter2"  # set later', True),
+    ])
+    def test_check_secrets_shell_reference_must_be_the_whole_value(
+            self, line, flagged):
+        """Only `$IDENT` or `${IDENT}` (IDENT upper-case) as the entire value
+        is exempt. A lowercase `$word` reads as a literal starting with `$`,
+        and a command substitution's contents are still scanned."""
+        assert bool(self.gate._secret_findings(line)) is flagged
+
+    def _clone_with_new_branch(self, tmp_path):
+        """A clone whose `feature` branch has never been pushed.
+
+        The remote's main carries a committed secret the branch never touches.
+        """
+        remote = tmp_path / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)],
+                       check=True, capture_output=True)
+        work = tmp_path / "work"
+        work.mkdir()
+        self._repo_with_committed(work, {
+            "old.py": "API_KEY = 'secret123456'\n",
+            "README.md": "# app\n",
+        })
+        self._git(work, "branch", "-M", "main")
+        self._git(work, "remote", "add", "origin", str(remote))
+        self._git(work, "push", "-q", "origin", "main")
+        self._git(work, "checkout", "-q", "-b", "feature")
+        (work / "README.md").write_text("# app\n\nmore\n")
+        self._git(work, "commit", "-q", "-am", "docs")
+        self.gate.in_push_gate = True
+        self.gate.push_remote = "origin"
+        self.gate.push_diff_base = "origin/feature"
+        return work
+
+    def test_check_secrets_first_push_scans_only_unpushed_commits(self, tmp_path):
+        """No `origin/feature` yet is not a reason to scan the whole tree."""
+        self._clone_with_new_branch(tmp_path)
+        result = self.gate.check_secrets()
+        assert result.status == CheckStatus.PASSED
+
+    def test_check_secrets_first_push_flags_a_secret_it_adds(self, tmp_path):
+        work = self._clone_with_new_branch(tmp_path)
+        (work / "b.py").write_text("TOKEN = 'abcdef123456'\n")
+        self._git(work, "add", "b.py")
+        self._git(work, "commit", "-q", "-m", "token")
+
+        result = self.gate.check_secrets()
+        assert result.status == CheckStatus.FAILED
+        assert result.details == ["b.py:1: Potential hardcoded secret"]
+
     def test_check_code_quality_clean(self, tmp_path):
         """Test checking code quality when clean"""
         # Create temporary test file
@@ -816,6 +989,25 @@ class TestGateSystem:
         result = self.gate.check_documentation()
         assert result.status == CheckStatus.FAILED
         assert "Critical documentation missing" in result.message
+
+    def test_check_documentation_project_agents_md_waives_rules(self, tmp_path):
+        """A repo's own standalone AGENTS.md stands in for rules/ (#484)."""
+        (tmp_path / "README.md").write_text("# proj\n")
+        (tmp_path / "AGENTS.md").write_text("# proj agent notes\n")
+        self.gate.project_root = tmp_path
+        result = self.gate.check_documentation()
+        assert result.status == CheckStatus.PASSED
+
+    def test_check_documentation_provisioned_agents_md_still_needs_rules(
+            self, tmp_path):
+        """lmer's provisioned AGENTS.md points at rules/, so it waives nothing."""
+        (tmp_path / "README.md").write_text("# proj\n")
+        (tmp_path / "AGENTS.md").write_text("# global config\n")
+        (tmp_path / ".lmer-provisioned-docs").write_text("AGENTS.md\n")
+        self.gate.project_root = tmp_path
+        result = self.gate.check_documentation()
+        assert result.status == CheckStatus.FAILED
+        assert result.details == ["rules/git.md", "rules/testing.md"]
 
     def test_check_permissions_correct(self, tmp_path):
         """Test checking permissions when correct"""
@@ -4725,7 +4917,8 @@ class TestCappedDetailsSayWhatTheyDropped:
         self.gate.write_log_file(path=log_path)
 
         content = log_path.read_text()
-        assert all(f"{name}: Potential hardcoded secret" in content
+        # Findings name the line since #484: "path:lineno: description".
+        assert all(f"{name}:1: Potential hardcoded secret" in content
                    for name in names)
 
     @pytest.mark.parametrize("count", [0, 1, 5, 6, 13])

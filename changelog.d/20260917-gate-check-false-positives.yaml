@@ -1,0 +1,3 @@
+fixed:
+- "gate-check's security check scans only the files a commit or push changes, and no longer flags commented-out or `$VAR`-only password assignments"
+- "gate-check accepts a repository's own standalone `AGENTS.md` in place of `rules/git.md` and `rules/testing.md`"

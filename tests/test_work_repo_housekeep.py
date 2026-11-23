@@ -1,6 +1,7 @@
 """`work housekeep` — the frame and its registration (plan task 39)."""
 import subprocess
 import sys
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,6 +11,12 @@ from tests.conftest import strip_lmer_env
 from tests.plexus_fixtures import build_legacy_plexus, build_schema_plexus
 from tests.schema2_fixtures import build_schema2_plexus, uid_for
 from work_repo import cli, housekeep, run_state
+
+#: The day after the fixture trees' runs (tests/plexus_fixtures.py dates them
+#: 2026-08-24). Planning against the wall clock made the real planners' output
+#: depend on today: from 2026-11-22 the fixture run was 90 days old, the runs
+#: planner added a real move, and the plan/apply tests below failed.
+FIXTURE_NOW = datetime(2026, 8, 25, tzinfo=timezone.utc)
 
 
 @pytest.fixture(autouse=True)
@@ -75,6 +82,29 @@ class TestPolicy:
 
 
 class TestPlanAndApply:
+    """The plan/apply plumbing, fed by a stubbed planner. The real planners
+    still run beside it, so they plan at FIXTURE_NOW, not the wall clock."""
+
+    @pytest.fixture(autouse=True)
+    def _pinned_now(self, monkeypatch):
+        real = housekeep.build_plan
+
+        def build_plan_at_fixture_time(*args, **kwargs):
+            kwargs.setdefault("now", FIXTURE_NOW)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(housekeep, "build_plan", build_plan_at_fixture_time)
+
+    def test_the_fixture_tree_plans_no_moves_of_its_own(self, tmp_path):
+        """What the stubbed planner adds is all these tests may see applied."""
+        tree = build_schema_plexus(tmp_path / "plexus")
+        policy = housekeep.resolve_policy(tree.root)
+        plan = housekeep.build_plan(
+            tree.root, housekeep.project_dirs(tree.root), policy,
+            list(housekeep.PLANNERS),
+        )
+        assert [a for a in plan.actions if a.kind != "info"] == []
+
     def _planner(self, monkeypatch, action):
         def planner(plan, *, root, project, policy, **_kwargs):
             plan.add(action)

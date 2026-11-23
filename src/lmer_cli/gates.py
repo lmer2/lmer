@@ -14,7 +14,7 @@ import fnmatch
 import textwrap
 from pathlib import Path
 from dataclasses import InitVar, dataclass
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple, Optional, Dict, Any, Set
 from urllib.parse import urlsplit
 from enum import Enum
 import hashlib
@@ -389,6 +389,7 @@ class GateSystem:
         self.push_target_ref: Optional[str] = None
         self.push_refusal_detail: Optional[str] = None
         self.push_remote_urls: Tuple[str, ...] = ()
+        self.push_remote: Optional[str] = None
         self._passing_suite: Optional[PassingSuite] = None
 
     def run_command(self, command: List[str], check: bool = True) -> Tuple[int, str, str]:
@@ -674,6 +675,26 @@ class GateSystem:
             scope=label,
         )
 
+    def _push_range_paths(self, *diff_args: str) -> Optional[List[str]]:
+        """Paths changed by the commits being pushed, or None for "cannot tell".
+
+        `diff_args` are extra `git diff` options (e.g. `--relative`). None when
+        there is no push base or it does not resolve to a commit.
+        """
+        if not self.push_diff_base:
+            return None
+        code, _, _ = self.run_command(
+            ["git", "rev-parse", "--verify", "--quiet",
+             f"{self.push_diff_base}^{{commit}}"], check=False)
+        if code != 0:
+            return None
+        code, stdout, _ = self.run_command(
+            ["git", "diff", "--name-only", "--no-renames", "-z", *diff_args,
+             f"{self.push_diff_base}..HEAD"], check=False)
+        if code != 0:
+            return None
+        return [p for p in stdout.split("\0") if p]
+
     def _changed_paths(self) -> Optional[List[str]]:
         """Repo-relative paths this gate is about, or None for "cannot tell".
 
@@ -699,19 +720,7 @@ class GateSystem:
         # path and hides that a module was removed. The classifier has to see
         # both sides of a rename or it classifies half the change.
         if self.in_push_gate:
-            if not self.push_diff_base:
-                return None
-            code, _, _ = self.run_command(
-                ["git", "rev-parse", "--verify", "--quiet",
-                 f"{self.push_diff_base}^{{commit}}"], check=False)
-            if code != 0:
-                return None
-            code, stdout, _ = self.run_command(
-                ["git", "diff", "--name-only", "--no-renames", "-z",
-                 f"{self.push_diff_base}..HEAD"], check=False)
-            if code != 0:
-                return None
-            return [p for p in stdout.split("\0") if p]
+            return self._push_range_paths()
 
         for probe in (["git", "diff", "--name-only", "-z"],
                       ["git", "ls-files", "--others", "--exclude-standard", "-z"]):
@@ -1416,34 +1425,100 @@ class GateSystem:
             return []
         return [str(p) for p in ignore if isinstance(p, str)]
 
+    # The assignment pattern is a guess about intent, so it stands down for
+    # comments and for values that are exactly one variable reference
+    # ('$VAR', "${VAR}") — the secret lives in the environment, not the file
+    # (#484). A command substitution is not exempt: its text can carry the
+    # secret. The key formats below are facts about the text and are flagged
+    # wherever they appear: a commented-out real key is still leaked.
+    _SECRET_ASSIGNMENT = re.compile(
+        r'(?:api_key|API_KEY|secret|SECRET|password|PASSWORD|token|TOKEN)'
+        r'\s*=\s*["\']([^"\']+)["\']')
+    # Upper-case identifiers only, so '$ecretValue' reads as the literal it
+    # is; `${VAR:-fallback}` is not a reference, since the fallback is literal.
+    _SHELL_REFERENCE = re.compile(r'\$(?:[A-Z_][A-Z0-9_]*|\{[A-Z_][A-Z0-9_]*\})')
+    _SECRET_FORMATS = [
+        (re.compile(r'AKIA[0-9A-Z]{16}'), "AWS Access Key"),
+        (re.compile(r'BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY'), "Private Key"),
+    ]
+
+    def _secret_findings(self, line: str) -> List[str]:
+        """Descriptions of what `line` looks like it leaks, if anything."""
+        found = [desc for pattern, desc in self._SECRET_FORMATS
+                 if pattern.search(line)]
+        if not line.lstrip().startswith(("#", "//")) and any(
+                not self._SHELL_REFERENCE.fullmatch(m.group(1))
+                for m in self._SECRET_ASSIGNMENT.finditer(line)):
+            found.append("Potential hardcoded secret")
+        return found
+
+    def _unpushed_commit_paths(self, *diff_args: str) -> Optional[List[str]]:
+        """Paths touched by commits on HEAD that no `push_remote` ref contains.
+
+        The first push of a branch has no remote-tracking ref to diff against;
+        whatever the branch forked from is already on the remote, so the
+        commits it does not have are the change being pushed.
+        """
+        if not self.push_remote:
+            return None
+        code, stdout, _ = self.run_command(
+            ["git", "log", "--format=", "--name-only", "--no-renames", "-z",
+             *diff_args, "HEAD", "--not", f"--remotes={self.push_remote}"],
+            check=False)
+        if code != 0:
+            return None
+        return [p for p in stdout.split("\0") if p.strip()]
+
+    def _secrets_scan_scope(self) -> Optional[Set[str]]:
+        """Paths the secrets scan covers, relative to project_root.
+
+        Commit gate: staged plus modified tracked files. Push gate: the paths
+        the pushed range touches; for a branch the remote does not have yet,
+        the paths touched by the commits no ref on that remote contains. None
+        when git cannot say (not a repo, push by URL) — the caller then scans
+        every tracked file, as before #484.
+        """
+        # `d` drops only deletions: a type change (symlink -> file) is new
+        # content too.
+        diff_args = ["--relative", "--diff-filter=d"]
+        if self.in_push_gate:
+            pushed = self._push_range_paths(*diff_args)
+            if pushed is None:
+                pushed = self._unpushed_commit_paths(*diff_args)
+            return None if pushed is None else set(pushed)
+
+        diff = ["git", "diff", "--name-only", "--no-renames", "-z", *diff_args]
+        paths: Set[str] = set()
+        for probe in (diff + ["--cached"], diff):
+            code, stdout, _ = self.run_command(probe, check=False)
+            if code != 0:
+                return None
+            paths.update(p for p in stdout.split("\0") if p)
+        return paths
+
     def check_secrets(self) -> CheckResult:
-        """Check for hardcoded secrets"""
-        patterns = [
-            (r'(api_key|API_KEY|secret|SECRET|password|PASSWORD|token|TOKEN)\s*=\s*["\'][^"\']+["\']',
-             "Potential hardcoded secret"),
-            (r'AKIA[0-9A-Z]{16}', "AWS Access Key"),
-            (r'BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY', "Private Key"),
-        ]
+        """Check the change for hardcoded secrets"""
 
         exclude_dirs = ['.git', '.venv', '__pycache__', 'node_modules', 'container-home']
         exclude_files = ['gates.py', 'test_*.py', 'pc.py', 'test_gates.py']
 
         ignore_patterns = self._load_secrets_ignore_patterns()
 
-        # Only scan files tracked by git. Untracked and git-ignored files will
-        # never be committed, so scanning them for to-be-committed secrets just
-        # produces false positives (e.g. vendored, git-ignored dependencies).
-        # If this is not a git repo, fall back to scanning everything.
+        # Only scan what this commit or push changes (#484); when git cannot
+        # say, every tracked file. Untracked and git-ignored files are never
+        # scanned: they are not committed, so they only produce false
+        # positives. If this is not a git repo, fall back to scanning everything.
         #
         # Use `-z` (NUL-separated, no quoting) so paths with non-ASCII bytes,
         # special characters, or embedded newlines match the raw paths produced
         # by os.walk below. Plain `git ls-files` would quote such paths (e.g.
         # "caf\303\251.py") and split on newlines, causing those tracked files
         # to be treated as untracked and silently skipped by the scan.
-        tracked_files = None
-        code, stdout, _ = self.run_command(["git", "ls-files", "-z"], check=False)
-        if code == 0:
-            tracked_files = set(p for p in stdout.split("\0") if p)
+        tracked_files = self._secrets_scan_scope()
+        if tracked_files is None:
+            code, stdout, _ = self.run_command(["git", "ls-files", "-z"], check=False)
+            if code == 0:
+                tracked_files = set(p for p in stdout.split("\0") if p)
 
         findings = []
 
@@ -1474,10 +1549,9 @@ class GateSystem:
 
                 try:
                     with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
-                        for pattern, desc in patterns:
-                            if re.search(pattern, content):
-                                findings.append(f"{relative_path}: {desc}")
+                        for lineno, line in enumerate(f, 1):
+                            for desc in self._secret_findings(line):
+                                findings.append(f"{relative_path}:{lineno}: {desc}")
                 except Exception:
                     continue
 
@@ -1553,6 +1627,13 @@ class GateSystem:
             'rules/testing.md': True,
         }
 
+        # A repo's own AGENTS.md is a standalone agent config and stands in
+        # for rules/ (#484); lmer's provisioned copy links to rules/, so it
+        # waives nothing.
+        provisioned = self._read_provisioned_docs()
+        if (self.project_root / 'AGENTS.md').exists() and 'AGENTS.md' not in provisioned:
+            del required_docs['rules/git.md'], required_docs['rules/testing.md']
+
         missing = []
         for doc, critical in required_docs.items():
             if not (self.project_root / doc).exists():
@@ -1577,7 +1658,6 @@ class GateSystem:
                 )
 
         # Check if any required docs were provisioned by lmer (not from the project itself)
-        provisioned = self._read_provisioned_docs()
         provisioned_required = [d for d in required_docs if d in provisioned]
         if provisioned_required:
             return CheckResult(
@@ -2805,6 +2885,7 @@ class GateSystem:
         self.in_push_gate = True
         if ref is None and not by_url:
             self.push_diff_base = f"{remote}/{target_ref[len('refs/heads/'):]}"
+            self.push_remote = remote
 
         # Run commit gate checks first
         return self.run_commit_gate()

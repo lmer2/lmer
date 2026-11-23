@@ -799,9 +799,24 @@ def _run_container_session_start(launch_env, answer_markers):
         captured["record"] = run_state.run_dir()
         return captured["session_start_rc"]
 
+    # main() acts on the hard-coded /workspace, which in an lmer session is the
+    # developer's real checkout. A GITLAB_MR_ID inherited from that session
+    # (callers often start from a copy of os.environ, and strip_lmer_env only
+    # removes LMER_*) made main() check out mr-<id> there: the worktree was
+    # rewritten mid-suite, and the lazily loaded sources.py then came from the
+    # old tree (#643). Drop the trigger; should main() still reach for an MR
+    # checkout, record it instead of running it, so a test can say so.
+    launch_env = {k: v for k, v in launch_env.items() if k != "GITLAB_MR_ID"}
+    captured["mr_checkouts"] = []
+
+    def record_mr_checkout(*args, **_kwargs):
+        captured["mr_checkouts"].append(args)
+
     answer_markers.mkdir(parents=True, exist_ok=True)
     with (
         patch.dict(os.environ, launch_env, clear=True),
+        patch.object(clone_and_exec, "_fetch_and_checkout_mr", record_mr_checkout),
+        patch.object(clone_and_exec, "_trust_mise_config"),
         patch.object(clone_and_exec, "ensure_clone", preserve_planted_repositories),
         patch.object(clone_and_exec, "provision_documentation"),
         patch.object(clone_and_exec, "clone_aux_repos"),
