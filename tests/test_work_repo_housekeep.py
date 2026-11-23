@@ -108,7 +108,7 @@ class TestPlanAndApply:
     def _planner(self, monkeypatch, action):
         def planner(plan, *, root, project, policy, **_kwargs):
             plan.add(action)
-        monkeypatch.setitem(housekeep.PLANNERS, "plans", planner)
+        monkeypatch.setattr(housekeep, "PLANNERS", {"plans": planner})
 
     def test_a_dry_run_changes_nothing(self, tmp_path, monkeypatch, capsys):
         tree = build_schema_plexus(tmp_path / "plexus")
