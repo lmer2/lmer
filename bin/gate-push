@@ -1,4 +1,4 @@
-#!/Agents/global/.venv/bin/python3
+#!/usr/bin/env python3
 """
 Gate Push - Enforces all rules before push
 """
@@ -14,6 +14,11 @@ from contextlib import ExitStack
 # Add src directory to path for container compatibility
 src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, src_dir)
+
+if __name__ == "__main__":
+    from lmer_cli.venv_bootstrap import ensure_repo_venv
+
+    ensure_repo_venv(__file__)
 
 from lmer_cli import push_result
 from lmer_cli.gates import GateSystem, Colors, receipt_argv

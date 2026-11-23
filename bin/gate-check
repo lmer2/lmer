@@ -1,4 +1,4 @@
-#!/Agents/global/.venv/bin/python3
+#!/usr/bin/env python3
 """
 Gate Check - Runs all gate checks without committing
 """
@@ -10,6 +10,11 @@ import time
 # Add src directory to path to use source files, not installed package
 src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, src_dir)
+
+if __name__ == "__main__":
+    from lmer_cli.venv_bootstrap import ensure_repo_venv
+
+    ensure_repo_venv(__file__)
 
 from lmer_cli.gates import (
     BASELINE_FALLBACK,
@@ -36,6 +41,12 @@ except ImportError:  # lock wiring must never break a gate, like receipts
 
 
 def main() -> int:
+    if '-h' in sys.argv or '--help' in sys.argv:
+        print(
+            "usage: gate-check [-h] [-v] [--debug] [--baseline] [--print-pins [REV]]\n\n"
+            "Run all gate checks without committing."
+        )
+        return 0
     verbose = '-v' in sys.argv or '--verbose' in sys.argv
     debug = '--debug' in sys.argv
     baseline = '--baseline' in sys.argv

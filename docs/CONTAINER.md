@@ -346,7 +346,14 @@ a clean URL plus a non-secret `credential.helper` reference to its file. The
 clean URL becomes the remote; the helper reference remains for later fetches
 and pushes; no token is written to repository config or placed in Git argv.
 Separate files preserve different target/work/auxiliary credentials on the same
-host. Operator-owned `--checkout` and service-mode bind mounts, including
+host. In addition, the entrypoint exports session-only host-level fallback
+`GIT_CONFIG_*` helpers (`credential.https://{host}.helper` pointing to mode-`0600`
+`~/.git-credentials-host-{host}-*` files, without `useHttpPath=true`) for forge
+tokens present in the session environment (`GITLAB_TOKEN_*`, `GH_TOKEN`/`GITHUB_TOKEN`,
+and issuing-host-scoped `GITLAB_TOKEN`), so same-host private dependencies fetched
+by `uv sync` or `pip` authenticate without weakening per-repo token isolation
+(repo-local `useHttpPath=true` + `helper =` entries still take precedence) and
+without modifying `~/.gitconfig`. Operator-owned `--checkout` and service-mode bind mounts, including
 secondary-clone subdirectories beneath them, never receive container-only
 repository config or remote rewrites. Fresh secondary clones on those mounts
 use the session file only through process-scoped Git config. The entrypoint only

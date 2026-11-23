@@ -1,4 +1,4 @@
-#!/Agents/global/.venv/bin/python3
+#!/usr/bin/env python3
 """
 Gate Commit - Enforces all rules then commits if checks pass
 """
@@ -12,6 +12,11 @@ import time
 # Add src directory to path to use source files, not installed package
 src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, src_dir)
+
+if __name__ == "__main__":
+    from lmer_cli.venv_bootstrap import ensure_repo_venv
+
+    ensure_repo_venv(__file__)
 
 from lmer_cli.gates import GateSystem, Colors, receipt_argv
 from lmer_cli.util import get_bool_env
