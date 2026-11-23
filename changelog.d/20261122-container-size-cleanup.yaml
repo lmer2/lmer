@@ -1,0 +1,2 @@
+changed:
+- "Session container image size reduced from 5.56 GB local / 4.18 GB CI to 3.49 GB by disabling RPM docs and weak dependencies (the image no longer includes the docker buildx and compose CLI plugins), eliminating mise layer duplication, cleaning package-manager build caches, and excluding local untracked state directories (`.worktrees/`, `container-home/`, `test_home/`, `.playwright-mcp/`, `.agents/`, `.codex/`) and nested Python caches (`__pycache__/`, `*.egg-info/`, `*.py[cod]`) in `.dockerignore`."

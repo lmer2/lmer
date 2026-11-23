@@ -11,7 +11,7 @@ LABEL org.opencontainers.image.description="LLM Environment Runtime — FIPS-com
 # Install base dependencies
 # Using Python 3.12 to satisfy pyproject.toml requires-python >= 3.12
 # libatomic: Node >= 26 (mise `node = "lts"`) needs it at runtime (#653)
-RUN microdnf -y install \
+RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
         python3.12 \
         python3.12-pip \
         python3.12-devel \
@@ -26,6 +26,7 @@ RUN microdnf -y install \
         sudo \
         shadow-utils && \
     microdnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum && \
     # Set python3.12 as the default python3
     alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 1 && \
     alternatives --set python3 /usr/bin/python3.12
@@ -33,11 +34,14 @@ RUN microdnf -y install \
 ARG RUNTIME_DEPS="jq curl wget vim tmux tree the_silver_searcher procps-ng"
 
 # EPEL + development tools
-RUN microdnf -y install epel-release && \
-    microdnf -y install $RUNTIME_DEPS && \
-    microdnf clean all
+RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs epel-release && \
+    microdnf -y install --setopt=install_weak_deps=0 --nodocs $RUNTIME_DEPS && \
+    microdnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum
 
-# Add Docker CE repo for docker-cli (needed for service mode target-exec)
+# Add Docker CE repo for docker-cli (needed for service mode target-exec).
+# install_weak_deps=0 skips docker-buildx-plugin (~72 MB) and
+# docker-compose-plugin (~31 MB) because service mode only runs docker exec/logs.
 RUN cat > /etc/yum.repos.d/docker-ce.repo <<'REPO'
 [docker-ce-stable]
 name=Docker CE Stable - $basearch
@@ -47,12 +51,9 @@ gpgcheck=1
 gpgkey=https://download.docker.com/linux/centos/gpg
 REPO
 
-RUN microdnf -y install docker-ce-cli && \
-    microdnf clean all
-
-# Install mise to /opt/tools (persists when home is bind-mounted)
-RUN mkdir -p /opt/tools/bin && \
-    curl -fsSL https://mise.run | MISE_INSTALL_PATH=/opt/tools/bin/mise sh
+RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs docker-ce-cli && \
+    microdnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum
 
 # Playwright system dependencies (separate layer — large, rarely changes).
 # The xorg-x11-server-* / libXfont2 / libXdmcp / xdotool entries are the X
@@ -61,7 +62,7 @@ RUN mkdir -p /opt/tools/bin && \
 # headed costs ~1.3 MB more rather than a new stack. They live here, above the
 # harness cache-bust ARGs, so `lmer build --update-harness <name>` does not
 # re-run a dnf install. Headless stays the default.
-RUN microdnf -y install \
+RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
         alsa-lib \
         at-spi2-atk \
         at-spi2-core \
@@ -85,7 +86,8 @@ RUN microdnf -y install \
         xorg-x11-server-Xvfb \
         xorg-x11-server-common \
         xorg-x11-xauth && \
-    microdnf clean all
+    microdnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum
 
 # === ROOT: user creation + directory setup ===
 
@@ -121,8 +123,10 @@ RUN mkdir -p /home/developer/.claude && \
     mkdir -p /home/developer/.local/bin && \
     chown -R developer:developer /home/developer
 
-# Chown /opt/tools to developer (directory created above for mise)
-RUN chown -R developer:developer /opt/tools
+# Pre-create /opt/tools/bin owned by developer before installing mise/uv,
+# so neither binary is copied up into a second layer by a later chown -R.
+RUN mkdir -p /opt/tools/bin && \
+    chown -R developer:developer /opt/tools
 
 # Create /Agents/global as the primary location for lmer tools
 # This is where host directories will be mounted at runtime
@@ -147,6 +151,9 @@ COPY --chown=root:root agent-files/codex/requirements.toml /etc/codex/requiremen
 USER developer
 WORKDIR /Agents/global
 
+# Install mise to /opt/tools (persists when home is bind-mounted)
+RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/opt/tools/bin/mise sh
+
 # Install uv to /opt/tools (persists when home is bind-mounted)
 RUN curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/opt/tools/bin sh && \
     sed -i '/\.local\/bin\/env/d' ~/.bashrc && \
@@ -162,7 +169,8 @@ COPY --chown=developer:developer pyproject.toml uv.lock .mise.toml ./
 # --no-install-project: only install dependencies (cached until pyproject.toml or uv.lock change)
 RUN /opt/tools/bin/uv venv --python /usr/bin/python3.12 && \
     source .venv/bin/activate && \
-    /opt/tools/bin/uv sync --no-install-project
+    /opt/tools/bin/uv sync --no-install-project --no-cache && \
+    rm -rf /home/developer/.cache/uv
 
 # === DEVELOPER: mise tools, npm, CLI tools (cached) ===
 
@@ -179,7 +187,8 @@ COPY --chown=developer:developer .mise.toml /home/developer/.config/mise/config.
 # Trust mise configs and install tools defined in config (node, gh, glab, etc.)
 RUN mise trust /home/developer/.config/mise/config.toml && \
     mise trust /Agents/global/.mise.toml && \
-    mise install --yes
+    mise install --yes && \
+    rm -rf /home/developer/.cache/mise
 
 # Configure npm to use a user-local prefix so we can install global packages
 # Uses mise exec to run npm from mise-managed node
@@ -189,7 +198,8 @@ RUN mkdir -p /home/developer/.npm-global && \
 # Install Claude Code CLI using native installer
 # CLAUDE_CACHE_BUST is used to force re-pull when --update-claude is passed to lmer build
 ARG CLAUDE_CACHE_BUST=0
-RUN curl -fsSL https://claude.ai/install.sh | bash
+RUN curl -fsSL https://claude.ai/install.sh | bash && \
+    rm -rf /home/developer/.cache/claude /home/developer/.claude/downloads
 
 # Preinstall the superpowers plugin from the official marketplace so masterplan
 # sessions resolve their dependency locally at start with no network round-trip.
@@ -220,12 +230,14 @@ RUN claude plugin marketplace add https://github.com/anthropics/claude-plugins-o
 # Codex CLI (OpenAI). CODEX_CACHE_BUST busts this layer via
 # `lmer build --update-harness codex`.
 ARG CODEX_CACHE_BUST=0
-RUN mise exec -- npm install -g @openai/codex
+RUN mise exec -- npm install -g @openai/codex && \
+    rm -rf /home/developer/.npm /tmp/npm-*
 
 # pi (github.com/earendil-works/pi). --ignore-scripts per upstream install
 # guidance. PI_CACHE_BUST busts this layer via `lmer build --update-harness pi`.
 ARG PI_CACHE_BUST=0
-RUN mise exec -- npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+RUN mise exec -- npm install -g --ignore-scripts @earendil-works/pi-coding-agent && \
+    rm -rf /home/developer/.npm /tmp/npm-*
 
 # Install Playwright and Browsers
 # The @playwright/mcp server package is gone with the MCP wiring it served
@@ -234,7 +246,8 @@ RUN mise exec -- npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 # browser tests are authored.
 # We install globally to make the package available, and install browsers to user cache
 # Use mise exec for both commands so node/npm are on PATH for reshimming and playwright
-RUN mise exec -- bash -c "npm install -g playwright && playwright install chromium"
+RUN mise exec -- bash -c "npm install -g playwright && playwright install chromium" && \
+    rm -rf /home/developer/.npm /tmp/npm-*
 
 # === ROOT: browser-automation substrate for the chrome-agent skill ===
 #
@@ -281,8 +294,9 @@ USER developer
 # different project — installs an executable of the same name, so if a second CDP
 # tool is ever added it gets a distinct name or a wrapper; the two must never
 # coexist under one verb. See agent-files/claude/skills/chrome-agent/SKILL.md.
-RUN uv tool install --python /usr/bin/python3.12 chrome-agent==0.5.8 && \
-    chrome-agent --version
+RUN uv tool install --no-cache --python /usr/bin/python3.12 chrome-agent==0.5.8 && \
+    chrome-agent --version && \
+    rm -rf /home/developer/.cache/uv
 
 
 # Copy MCP configuration from repo. lmer ships no MCP server of its own (#410).
@@ -333,7 +347,8 @@ COPY --chown=developer:developer . .
 
 # Install the project itself (editable) now that source is available
 RUN source .venv/bin/activate && \
-    /opt/tools/bin/uv sync
+    /opt/tools/bin/uv sync --no-cache && \
+    rm -rf /home/developer/.cache/uv
 
 # PyYAML guarantee for the container entrypoint interpreter.
 # The host CLI (src/lmer_cli/cli.py) launches the in-container clone/exec

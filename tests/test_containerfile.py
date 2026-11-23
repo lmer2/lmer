@@ -1,4 +1,5 @@
 """Tests for Containerfile configuration."""
+import re
 import tomllib
 
 import pytest
@@ -241,3 +242,84 @@ class TestCodexManagedHooks:
         assert "allow_managed_hooks_only" not in requirements, (
             "user and project hooks must keep their ordinary trust path"
         )
+
+
+class TestContainerfileSizeHygiene:
+    """Guard against image-bloat regressions in Containerfile and .dockerignore."""
+
+    def test_dockerignore_excludes_local_state_and_nested_pycache(self, project_root):
+        """Local worktrees, container-home, and nested __pycache__ must stay out of build context."""
+        ignored = [
+            entry
+            for line in (project_root / ".dockerignore").read_text(encoding="utf-8").splitlines()
+            if not line.lstrip().startswith("#")
+            for entry in line.split()
+        ]
+        for pattern in (".worktrees/", "container-home/", "**/__pycache__/"):
+            assert pattern in ignored, f".dockerignore missing {pattern!r}"
+
+    def test_microdnf_installs_disable_docs_and_weak_deps(self, project_root):
+        """Every microdnf install must pass --nodocs and --setopt=install_weak_deps=0."""
+        content = (project_root / "Containerfile").read_text(encoding="utf-8")
+        non_comment = "\n".join(
+            line for line in content.splitlines() if not line.lstrip().startswith("#")
+        )
+        collapsed = re.sub(r"\\\n\s*", " ", non_comment)
+        install_cmds = [
+            seg.strip()
+            for line in collapsed.splitlines()
+            for seg in re.split(r"\s*(?:&&|;)\s*", line)
+            if re.search(r"\bmicrodnf\b.*\binstall\b", seg)
+        ]
+        assert len(install_cmds) >= 4
+        for cmd in install_cmds:
+            assert "--nodocs" in cmd, f"microdnf install missing --nodocs: {cmd}"
+            assert "--setopt=install_weak_deps=0" in cmd, (
+                f"microdnf install missing --setopt=install_weak_deps=0: {cmd}"
+            )
+
+    def test_mise_installed_after_developer_user_to_avoid_chown_cow(self, project_root):
+        """Installing mise as developer avoids duplicating the binary via chown -R /opt/tools."""
+        content = (project_root / "Containerfile").read_text(encoding="utf-8")
+        assert "https://mise.run" in content
+        assert "USER developer" in content
+        assert content.index("USER developer") < content.index("https://mise.run"), (
+            "mise must be installed after switching to USER developer"
+        )
+        if "chown -R developer:developer /opt/tools" in content:
+            assert content.index("chown -R developer:developer /opt/tools") < content.index(
+                "https://mise.run"
+            ), "/opt/tools chown must happen before installing mise"
+
+    def test_package_managers_clean_build_caches(self, project_root):
+        """npm, mise, and uv steps must not bake package caches into the image."""
+        content = (project_root / "Containerfile").read_text(encoding="utf-8")
+        non_comment = "\n".join(
+            line for line in content.splitlines() if not line.lstrip().startswith("#")
+        )
+        collapsed = re.sub(r"\\\n\s*", " ", non_comment)
+        runs = [line for line in collapsed.splitlines() if line.startswith("RUN ")]
+
+        npm_runs = [r for r in runs if "npm install -g" in r]
+        assert npm_runs
+        for run in npm_runs:
+            assert "rm -rf" in run and "/home/developer/.npm" in run, (
+                f"npm install RUN must clean /home/developer/.npm: {run}"
+            )
+
+        mise_runs = [r for r in runs if "mise install" in r]
+        assert mise_runs
+        for run in mise_runs:
+            assert "rm -rf" in run and "/home/developer/.cache/mise" in run, (
+                f"mise install RUN must clean /home/developer/.cache/mise: {run}"
+            )
+
+        uv_cmds = [
+            seg.strip()
+            for line in runs
+            for seg in re.split(r"\s*(?:&&|;)\s*", line)
+            if re.search(r"\buv\s+(?:sync|tool\s+install)\b", seg)
+        ]
+        assert uv_cmds
+        for cmd in uv_cmds:
+            assert "--no-cache" in cmd, f"uv command missing --no-cache: {cmd}"

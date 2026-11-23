@@ -1,7 +1,10 @@
 # Python
 __pycache__/
+**/__pycache__/
 *.py[cod]
+**/*.py[cod]
 *$py.class
+**/*$py.class
 *.so
 .Python
 .venv/
@@ -9,6 +12,7 @@ venv/
 ENV/
 env/
 *.egg-info/
+**/*.egg-info/
 .pytest_cache/
 .coverage
 htmlcov/
@@ -35,6 +39,12 @@ Thumbs.db
 LOCAL/
 *.log
 .claude/
+.worktrees/
+container-home/
+test_home/
+.playwright-mcp/
+.agents/
+.codex/
 
 # Secrets
 .env
