@@ -73,7 +73,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 # Git config that disables the LFS smudge/process filters and marks them
 # non-required. Used when git-lfs is not installed so a target repo that
@@ -2249,6 +2249,124 @@ def _get_gitlab_token(host: str) -> str | None:
     return token
 
 
+_VALID_CREDENTIAL_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+
+
+def _unsanitize_gitlab_token_host(suffix: str) -> str | None:
+    """Invert :func:`_sanitize_hostname` (``__`` -> ``-``, ``_`` -> ``.``).
+
+    Rejects non-host labels such as ``worklog`` (no dot) or malformed
+    separators so auxiliary token names are never mistaken for forge hosts.
+    """
+    if not suffix or suffix.startswith("_") or suffix.endswith("_"):
+        return None
+    parts = suffix.lower().split("__")
+    if any(not part or part.startswith("_") or part.endswith("_") for part in parts):
+        return None
+    host = "-".join(part.replace("_", ".") for part in parts)
+    if "." not in host or ".." in host or ".-" in host or "-." in host:
+        return None
+    if not _VALID_CREDENTIAL_HOST_RE.fullmatch(host):
+        return None
+    return host
+
+
+def _discover_host_git_credentials() -> list[tuple[str, str, str]]:
+    """Return ``(host, username, token)`` entries for ambient forge tokens."""
+    found: dict[str, tuple[str, str, str]] = {}
+
+    for key in sorted(os.environ):
+        if not key.startswith("GITLAB_TOKEN_"):
+            continue
+        suffix = key[len("GITLAB_TOKEN_"):]
+        host = _unsanitize_gitlab_token_host(suffix)
+        token = os.environ.get(key) or ""
+        if host and token and host not in found:
+            found[host] = (host, "oauth2", token)
+
+    for var in ("GH_TOKEN", "GITHUB_TOKEN"):
+        token = os.environ.get(var) or ""
+        if token and "github.com" not in found:
+            found["github.com"] = ("github.com", "x-access-token", token)
+
+    generic_token = os.environ.get("GITLAB_TOKEN") or ""
+    if generic_token:
+        issuing_host = _gitlab_token_issuing_host()
+        if issuing_host:
+            host = issuing_host.lower()
+            if ("." in host or host == "localhost") and host not in found:
+                found[host] = (host, "oauth2", generic_token)
+
+    return list(found.values())
+
+
+def _write_host_git_credential(host: str, username: str, token: str) -> Path:
+    """Write one host-scoped HTTPS credential into a mode-0600 session file."""
+    safe_host = re.sub(r"[^a-z0-9]+", "_", host.lower()).strip("_") or "git"
+    home = Path(os.environ.get("HOME", "/home/developer"))
+    home.mkdir(parents=True, exist_ok=True)
+    fd, filename = tempfile.mkstemp(
+        prefix=f".git-credentials-host-{safe_host}-", dir=str(home)
+    )
+    path = Path(filename)
+    entry = f"https://{quote(username, safe='')}:{quote(token, safe='')}@{host}\n"
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as credential_file:
+            credential_file.write(entry)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _configure_host_git_credentials() -> list[Path]:
+    """Expose host-level fallback Git helpers via ``GIT_CONFIG_*`` env (#568).
+
+    Repo-local ``.git/config`` entries use ``useHttpPath=true`` plus an empty
+    ``helper =`` reset so dedicated per-repo tokens keep taking precedence;
+    unrelated same-host private dependencies (e.g. ``uv sync`` / ``pip``) fall
+    back to these host-scoped session helpers without editing ``~/.gitconfig``.
+    """
+    creds = _discover_host_git_credentials()
+    if not creds:
+        return []
+
+    raw_count = (os.environ.get("GIT_CONFIG_COUNT") or "").strip()
+    try:
+        count = max(0, int(raw_count)) if raw_count else 0
+    except ValueError:
+        count = 0
+
+    existing_keys = {
+        os.environ.get(f"GIT_CONFIG_KEY_{index}", "")
+        for index in range(count)
+    }
+
+    written: list[Path] = []
+    for host, username, token in creds:
+        helper_key = f"credential.https://{host}.helper"
+        if helper_key in existing_keys:
+            continue
+        path = _write_host_git_credential(host, username, token)
+        os.environ[f"GIT_CONFIG_KEY_{count}"] = helper_key
+        os.environ[f"GIT_CONFIG_VALUE_{count}"] = f"store --file={shlex.quote(str(path))}"
+        existing_keys.add(helper_key)
+        count += 1
+        written.append(path)
+
+    if written:
+        os.environ["GIT_CONFIG_COUNT"] = str(count)
+    return written
+
+
 def _derive_repo_url_from_task_target(target: str) -> str | None:
     """
     Best-effort derivation of a base repository URL from a task target URL
@@ -3856,6 +3974,14 @@ def main(argv: list[str] | None = None) -> int:
     setup_napkin_and_links(
         work_repo_path, napkin_path, napkin_is_separate=bool(napkin_repo_url), home=home
     )
+
+    try:
+        _configure_host_git_credentials()
+    except Exception as e:
+        print(
+            f"⚠️  Failed to configure host Git credentials: {_scrub_credentials(str(e))}",
+            file=sys.stderr,
+        )
 
     # Dispatch. Built-in runner tokens resolve through find_runner. Beyond
     # those, a single <name>-runner token is intercepted as a user-installed

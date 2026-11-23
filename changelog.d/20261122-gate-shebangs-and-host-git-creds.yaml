@@ -1,0 +1,3 @@
+fixed:
+- "Use portable `#!/usr/bin/env python3` shebangs with `lmer_cli.venv_bootstrap.ensure_repo_venv` in `bin/` gate and pipeline scripts (`gate-check`, `gate-commit`, `gate-push`, `gate-checkpoint`, `gitlab-pipeline`) so host checkouts outside `/Agents/global` and git worktrees resolve the repository virtualenv cleanly (#560)."
+- "Expose host-scoped session `GIT_CONFIG_*` fallback credential helpers (`~/.git-credentials-host-*`) for ambient forge tokens in `clone_and_exec` so same-host private Git dependencies cloned by `uv`/`pip` during `gate-check` authenticate while keeping per-repo `useHttpPath=true` credentials isolated (#568)."

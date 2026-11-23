@@ -47,6 +47,7 @@ tests:
     - tests/test_gate_concurrency.py
     - tests/test_gate_inflight_hold.py
     - tests/test_gate_inflight_lock.py
+    - tests/test_gate_shebangs.py
     - tests/test_gate_text_diff_subset.py
     - tests/test_gates.py
     - tests/test_harness.py

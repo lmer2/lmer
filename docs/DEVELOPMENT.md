@@ -238,6 +238,16 @@ attribute, hoist the module (`from lmer_cli import runtime`) and call
 **Enforced by** `tests/test_import_placement.py`, which names each import
 that lacks a valid comment.
 
+## Portable `bin/` gate shebangs (#560)
+
+Developer-invoked Python scripts in `bin/` (`bin/gate-check`, `bin/gate-commit`,
+`bin/gate-push`, `bin/gate-checkpoint`, `bin/gitlab-pipeline`) use
+`#!/usr/bin/env python3` and call `lmer_cli.venv_bootstrap.ensure_repo_venv(__file__)`
+when executed as `__main__`, selecting the active checkout/main-worktree `.venv`,
+`LMER_PYTHON`, or container `/Agents/global/.venv` rather than hardcoding
+`/Agents/global/.venv/bin/python3` in shebangs (while `hooks/*.py` keep the
+container venv pin so workspace `.venv` mounts cannot shadow Claude hooks).
+
 ## Paths built from caller input: pass the name through `store.path_component`
 
 **Decision (2026-11-01, #659):** a session id, upload name or other
