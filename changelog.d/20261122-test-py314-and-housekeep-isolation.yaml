@@ -1,0 +1,2 @@
+fixed:
+- "Hook os.scandir instead of removed Path._scandir in tests/test_platform_api.py for Python 3.14 compatibility, and isolate TestPlanAndApply planners in tests/test_work_repo_housekeep.py from wall-clock 90-day fixture aging."

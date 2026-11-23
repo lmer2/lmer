@@ -330,20 +330,25 @@ def test_a_bundle_renamed_away_and_never_replaced_has_no_fingerprint(tmp_path, m
 
 def _cut_walk(monkeypatch, bundle, away, back):
     """The first listing of ``assets`` runs between install_ui's two renames."""
-    listing = Path._scandir
+    listing = os.scandir
+    target = bundle / "assets"
     cuts = []
 
-    def scandir(self):
-        if self != bundle / "assets" or cuts:
-            return listing(self)
-        cuts.append(self)
-        away()
-        try:
-            return listing(self)
-        finally:
-            back()
+    def scandir(path="."):
+        if (
+            isinstance(path, (str, bytes, os.PathLike))
+            and Path(os.fsdecode(path)) == target
+            and not cuts
+        ):
+            cuts.append(target)
+            away()
+            try:
+                return listing(path)
+            finally:
+                back()
+        return listing(path)
 
-    monkeypatch.setattr(Path, "_scandir", scandir)
+    monkeypatch.setattr(os, "scandir", scandir)
     return cuts
 
 
