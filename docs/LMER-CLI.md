@@ -774,6 +774,9 @@ lmer chat
 # Exec a shell in the prepared workspace (requires --exec)
 lmer chat https://github.com/org/repo.git --exec -- bash
 
+# Everything after `--` is the command; one quoted token is a bash -lc command line
+lmer --no-task --exec -- 'python -c "import pytest" && echo PYTEST_OK'
+
 # Skip clone, just get a shell for debugging (no repo required)
 lmer --no-task --no-clone --exec -- bash
 
@@ -1057,7 +1060,7 @@ lmer records each remapped image under `~/.lmer/remapped/<image-id>`, and the "m
 
 - `<target>...` - One or more targets. The first is the primary target (sets environment variables and is cloned into `/workspace`); additional targets are secondary (cloned into subdirectories like `/workspace/mr-123` but don't override environment variables). What a target *is* follows the shared classifier (`work_repo.utils.classify_target`): a checkout path or a bare repository URL is the repository, and the session's target is empty; an issue/MR/PR/commit URL, a branch, a SHA or an `mr-N`/`issue-N` shorthand is the target; a document URL inside a repository is task context, and its repository is derived; a Slack or Matrix thread permalink is claimed by its handler. A positional that names an existing filesystem entry which is not a git checkout — a plain directory or a file — is refused (exit 2), never read as a branch name. Any other URL is refused unless `--repo` names the repository, and a work-item/reference URL that derives no repository (for example `https://gitlab.com/-/issues/1`) is refused rather than silently cloning the cwd origin; the cwd-origin fallback applies only to a non-URL branch, SHA or shorthand.
 - `--repo <url-or-path>` - An explicit repository for this launch (URL or local path). It beats a repository derived from a work-item, reference or thread target, so `lmer chat --repo <url>` with no positional is the plain project session, launched from anywhere. The value must itself be a repository: a path resolves like a positional (its git origin and host path, honouring `--remote`) and must be a checkout, and a URL must be classified `repository` — a work-item, reference or `other` URL is refused, as is a path that names no existing checkout. The URL is injected with the GitLab token when available. Refused as `two repositories named` beside a repository-class positional, and also beside `--checkout`, `LMER_NO_REPO`, `--no-clone` or `--no-task`. Nothing new reaches the container.
-- `--exec` - Run an arbitrary command in the container instead of starting Claude Code
+- `--exec` - Run an arbitrary command in the container instead of starting Claude Code. The command goes after `--`. Without `--`, a positional is read as a task or target; under `--no-task` it is dropped, and lmer warns that the container will open `bash` instead. Every command runs in a `bash -lc` login shell, by the same rule with or without `--no-task`/`--no-clone`: a single token is a command line (`--exec -- 'make test && echo OK'`), and several tokens are quoted one by one so their argument boundaries survive (`--exec -- python -c 'import sys'`). A single token is never quoted, so a program path containing spaces must be quoted inside it. The command's exit status becomes lmer's exit status. With no command at all it opens `bash`.
 - `--no-clone` - Skip git clone, just run command (requires `--exec` and `--no-task`)
 - `--no-task` - Run without selecting a task (exec mode only)
 - `--workspace-volume <name>` - Use a Docker/Podman named volume for workspace persistence (currently not functional)

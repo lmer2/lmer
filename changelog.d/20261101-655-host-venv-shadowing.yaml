@@ -1,0 +1,5 @@
+fixed:
+- "Fixed `lmer --no-task --exec` silently opening bash when the command lacked `--`; lmer now warns, and the command's exit status is lmer's."
+- "Fixed container shells activating a host-built virtualenv whose interpreter does not exist inside the container, which broke `pytest`, `pip` and `python`."
+changed:
+- "Changed `lmer --exec` to run every command in a `bash -lc` login shell, with one rule whether or not `--no-task`/`--no-clone` is given."

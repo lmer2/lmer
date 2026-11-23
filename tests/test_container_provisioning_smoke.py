@@ -35,12 +35,16 @@ LMER = Path(__file__).parent.parent / "lmer"
 
 
 def _run_lmer_exec(inner_cmd: str, extra_env: dict | None = None):
-    """Run ``lmer --no-task --exec '<inner_cmd>'`` from a temp cwd."""
+    """Run ``lmer --no-task --exec -- '<inner_cmd>'`` from a temp cwd.
+
+    The ``--`` is load-bearing: without it a command containing spaces is bound
+    to the `task` positional and the container opens a default bash (#655).
+    """
     env = {**os.environ, **(extra_env or {})}
     with tempfile.TemporaryDirectory() as tmpdir:
         return subprocess.run(
             ["bash", "-c",
-             f"cd {tmpdir} && {LMER} --no-task --exec {inner_cmd!r}"],
+             f"cd {tmpdir} && {LMER} --no-task --exec -- {inner_cmd!r}"],
             capture_output=True,
             text=True,
             timeout=300,
@@ -65,6 +69,22 @@ class TestContainerProvisioningSmoke:
         )
         assert "PYTEST_OK" in result.stdout, (
             f"expected PYTEST_OK in stdout, got: {result.stdout!r}"
+        )
+
+    def test_exec_command_failure_reaches_the_exit_code(self):
+        """A failing --exec command must fail the launch (#655).
+
+        The command used to be bound to the `task` positional, so lmer ran a
+        default `bash`, exited 0 and the failure vanished.
+        """
+        result = _run_lmer_exec("echo EXEC_RAN && exit 7")
+        assert "EXEC_RAN" in result.stdout, (
+            f"the --exec command never ran; stdout={result.stdout!r}"
+        )
+        assert result.returncode == 7, (
+            "--exec did not propagate the command's exit code: "
+            f"{result.returncode} (stdout={result.stdout!r} "
+            f"stderr={result.stderr!r})"
         )
 
     def test_napkin_repo_provisioned(self):

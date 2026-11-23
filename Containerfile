@@ -304,12 +304,8 @@ COPY --chown=developer:developer .mcp.json /home/developer/.mcp.json
 RUN echo 'export CLAUDE_CONTAINER=true' >> ~/.bashrc && \
     echo '[ -f /home/developer/container-limits.sh ] && . /home/developer/container-limits.sh /sys/fs/cgroup' >> ~/.bashrc && \
     echo '[ -d /Agents/global ] && export GLOBAL_RULES_MOUNTED=true || echo "⚠️ WARNING: /Agents/global not mounted - running without safety rules!"' >> ~/.bashrc && \
-    echo '# Auto-activate workspace venv if present' >> ~/.bashrc && \
-    echo 'if [ -f /workspace/.venv/bin/activate ]; then' >> ~/.bashrc && \
-    echo '    source /workspace/.venv/bin/activate' >> ~/.bashrc && \
-    echo 'elif [ -f /workspace/venv/bin/activate ]; then' >> ~/.bashrc && \
-    echo '    source /workspace/venv/bin/activate' >> ~/.bashrc && \
-    echo 'fi' >> ~/.bashrc
+    echo '# Auto-activate the workspace venv, probed the same way as the entrypoint (#655)' >> ~/.bashrc && \
+    echo '[ -f /home/developer/venv-guard.sh ] && . /home/developer/venv-guard.sh && { lmer_activate_workspace_venv --quiet || true; }' >> ~/.bashrc
 
 ENV CLAUDE_CONTAINER=true
 
@@ -323,8 +319,9 @@ RUN git config --global user.name "Developer" && \
 # Create entrypoint script
 COPY --chown=developer:developer Ctl/container/entrypoint.sh /home/developer/entrypoint.sh
 COPY --chown=developer:developer Ctl/container/container-limits.sh /home/developer/container-limits.sh
+COPY --chown=developer:developer Ctl/container/venv-guard.sh /home/developer/venv-guard.sh
 COPY --chown=developer:developer libexec/claude-runner.sh /home/developer/claude-runner.sh
-RUN chmod +x /home/developer/entrypoint.sh /home/developer/container-limits.sh /home/developer/claude-runner.sh
+RUN chmod +x /home/developer/entrypoint.sh /home/developer/container-limits.sh /home/developer/venv-guard.sh /home/developer/claude-runner.sh
 
 # Verify FIPS mode
 RUN python3 -c "import ssl; print('FIPS mode:', ssl.FIPS_mode())" || \
