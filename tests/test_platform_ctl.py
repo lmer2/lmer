@@ -1048,6 +1048,25 @@ def test_spawn_accepts_repeatable_thread_targets():
     assert "targets" not in build("spawn", "develop", "issue").body
 
 
+def test_send_declares_a_scope_only_when_given():
+    call = build("send", "s-1", "address the review", "--scope", "steer,confirm")
+    assert call.body == {"kind": "message", "text": "address the review", "scope": "steer,confirm"}
+    assert "scope" not in build("send", "s-1", "fyi").body
+    with pytest.raises(ctl.CtlError, match="raw keystrokes"):
+        build("send", "s-1", "1", "--no-newline", "--scope", "confirm")
+
+
+def test_spawn_sends_a_scope_override_or_its_deprecated_level_alias():
+    call = build("spawn", "develop", "issue", "--supervisor-scopes", "answer,steer")
+    assert call.body["supervisor_scopes"] == "answer,steer"
+    assert build("spawn", "develop", "issue", "--supervisor-scopes", "").body["supervisor_scopes"] == ""
+    assert build("spawn", "develop", "issue", "--supervisor-authority", "approvals").body["supervisor_authority"] == "approvals"
+    plain = build("spawn", "develop", "issue").body
+    assert "supervisor_scopes" not in plain and "supervisor_authority" not in plain
+    with pytest.raises(SystemExit):
+        build("spawn", "develop", "issue", "--supervisor-scopes", "answer", "--supervisor-authority", "full")
+
+
 class Script:
     """A transport answering each request with the next reply; the last repeats."""
 

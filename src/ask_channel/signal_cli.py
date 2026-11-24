@@ -52,7 +52,8 @@ from pathlib import Path
 from typing import List, Optional
 
 from lmer_cli import thread_requests as _threads
-from lmer_cli.comms import CHANNEL_UBER, META_AUTHORITY, META_OPERATOR_ONLY
+from lmer_cli.comms import CHANNEL_UBER, META_AUTHORITY, META_OPERATOR_ONLY, META_QUESTION_SCOPE
+from lmer_cli.supervisor_scopes import SCOPES
 from lmer_cli.routing_receipts import emit as routing_receipt
 from lmer_cli.session_end import request_session_end
 
@@ -226,6 +227,15 @@ def create_parser() -> argparse.ArgumentParser:
         help=(
             "A gate only a human may pass (spec approval, a merge, a new repository). "
             "The bus refuses an answer to it from any assistant, whatever authority it holds."
+        ),
+    )
+    ask_p.add_argument(
+        "--kind", choices=SCOPES, dest="kind",
+        help=(
+            "What answering this question decides, so the platform knows whether the assistant may "
+            "answer it: answer (a clarifying or design question), confirm (a yes or no on a step), "
+            "steer (how to run the cycle), scope (whether to add work), lifecycle (pause, hold or "
+            "wrap up). Without it an assistant may answer only where it holds both answer and confirm."
         ),
     )
     _add_attach(ask_p)
@@ -591,6 +601,15 @@ def _thread_work(
     return result
 
 
+def _question_meta(args: argparse.Namespace) -> Optional[dict]:
+    meta = {}
+    if args.operator_only:
+        meta[META_OPERATOR_ONLY] = True
+    if getattr(args, "kind", None):
+        meta[META_QUESTION_SCOPE] = args.kind
+    return meta or None
+
+
 def _cmd_ask(args: argparse.Namespace, client: bus.BusClient) -> int:
     # Before posting, not after: a question asked and then refused for a bad
     # flag would sit on every channel with nobody waiting on it.
@@ -599,7 +618,7 @@ def _cmd_ask(args: argparse.Namespace, client: bus.BusClient) -> int:
     result = client.post(
         KIND_QUESTION, resolve_text(args), options=args.options,
         attachments=_stage_attachments(args.attachments),
-        meta={META_OPERATOR_ONLY: True} if args.operator_only else None,
+        meta=_question_meta(args),
         # The claim starts with the question, not with the first poll: an
         # answer landing in between used to be typed into the harness as well
         # as returned here.
@@ -822,6 +841,8 @@ def _print_record(record: dict, state: Optional[str]) -> None:
     meta = record.get("meta") or {}
     if meta.get(META_OPERATOR_ONLY):
         head += " (operator-only)"
+    if record.get("kind") == KIND_QUESTION and meta.get(META_QUESTION_SCOPE):
+        head += f" (kind: {meta[META_QUESTION_SCOPE]})"
     if meta.get("late"):
         head += " (late)"
     reply_to = record.get("in_reply_to")

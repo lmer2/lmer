@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterable, Optional
 
-from lmer_cli import comms
+from lmer_cli import comms, supervisor_scopes
 
 from . import run_state
 from .utils import redact_secrets
@@ -41,8 +41,10 @@ class DecisionError(Exception):
 
 def _authority(channel: object, stamp: object) -> str:
     """Only the daemon stamps authority, and only on the assistant's own
-    channel; anything else carries none (#594). Writer and reader both ask here."""
-    if channel != comms.CHANNEL_UBER or stamp not in comms.SUPERVISOR_AUTHORITY_LEVELS:
+    channel; anything else carries none (#594). A stamp is a scope set
+    (``answer+confirm``, #603) or, on an older record, a #594 level, kept as
+    written. Writer and reader both ask here."""
+    if channel != comms.CHANNEL_UBER or supervisor_scopes.parse_stamp(stamp) is None:
         return comms.AUTHORITY_NONE
     return stamp
 

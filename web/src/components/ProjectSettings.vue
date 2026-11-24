@@ -51,11 +51,22 @@ const swatches = Object.values(projectColors).reduce((rows, hex, index) => {
 const customColor = ref(false)
 const archiving = ref(false)
 const colorName = computed(() => (Object.hasOwn(projectColors, form.value.color) ? form.value.color : pickedColor.value))
-const authorityLevels = [
-  { value: 'none', title: 'None: its messages carry no approval' },
-  { value: 'approvals', title: 'Approvals: answer workers\' asks and say go within the task' },
-  { value: 'full', title: 'Full: direction and scope within a run\'s target' },
+// The scopes the operator grants the assistant (#603), in the daemon's
+// canonical order; docs/PROJECTS.md says what each permits.
+const authorityScopes = [
+  { value: 'answer', title: 'Answer: clarifying and design questions inside the task' },
+  { value: 'confirm', title: 'Confirm: yes or no to a worker\'s confirmation asks' },
+  { value: 'steer', title: 'Steer: direct the cycle inside the run\'s target' },
+  { value: 'scope', title: 'Scope: add work inside the same target' },
+  { value: 'lifecycle', title: 'Lifecycle: tell a worker to pause, hold or wrap up' },
 ]
+const SCOPE_ORDER = authorityScopes.map(item => item.value)
+const RECOMMENDED_SCOPES = ['answer', 'confirm', 'steer', 'lifecycle']
+// A project saved before scopes holds a level; it reads as its frozen set, spelled
+// out so a scope added to the picker never joins a stored `full`.
+const LEGACY_LEVEL_SCOPES = {
+  none: [], approvals: ['answer', 'confirm'], full: ['answer', 'confirm', 'steer', 'scope', 'lifecycle'],
+}
 const timeProject = computed(() => props.time?.projects?.[props.project.id] || null)
 // The work repo's project names (issue #648), offered for the key and never
 // applied by themselves. A taken one is listed but cannot be picked: the daemon
@@ -72,12 +83,20 @@ const TIME_KEYS = ['time_project_key', 'time_handler', 'time_clients']
 // still saves through Save project.
 const timeDirty = computed(() => TIME_KEYS.some(key => !same(form.value.settings[key], savedSettings.value[key]))
   || numberReading(form.value.settings.time_idle_grace_minutes) !== numberReading(savedSettings.value.time_idle_grace_minutes))
-// Unset is `none`; choosing `none` clears the key rather than storing it, so
-// a project has opted in only when it holds a level.
-const supervisorAuthority = computed({
-  get: () => form.value.settings.supervisor_authority || 'none',
-  set: (value) => { form.value.settings.supervisor_authority = value === 'none' ? null : value },
+// Unset is no scopes; clearing every scope clears the key rather than storing
+// an empty list, so a project has opted in only when it holds one.
+const supervisorScopes = computed({
+  get: () => {
+    const stored = form.value.settings.supervisor_authority
+    if (typeof stored === 'string') return LEGACY_LEVEL_SCOPES[stored] || []
+    return Array.isArray(stored) ? SCOPE_ORDER.filter(name => stored.includes(name)) : []
+  },
+  set: (value) => {
+    const picked = SCOPE_ORDER.filter(name => (value || []).includes(name))
+    form.value.settings.supervisor_authority = picked.length ? picked : null
+  },
 })
+const useRecommendedScopes = () => { supervisorScopes.value = RECOMMENDED_SCOPES }
 
 // Each read or save of the orders takes a ticket, and only the latest one's reply lands:
 // two quick taps, or a save during a read, would otherwise let the older text win.
@@ -158,7 +177,8 @@ function mergedSettings(current) {
   for (const [key, value] of Object.entries(form.value.settings)) {
     const before = savedSettings.value[key]
     if (same(value, before)) continue
-    if (!Array.isArray(value) && !Array.isArray(before)) {
+    // A grant is saved as picked: merging would keep a scope this form never showed.
+    if (key === 'supervisor_authority' || (!Array.isArray(value) && !Array.isArray(before))) {
       merged[key] = value
       continue
     }
@@ -321,9 +341,12 @@ async function archive() {
           What {{ assistantName }} may decide on its own, and the instructions every new incarnation reads.
         </p>
         <div class="settings-field">
-          <v-select v-model="supervisorAuthority" :items="authorityLevels" class="supervisor-authority"
+          <v-select v-model="supervisorScopes" :items="authorityScopes" class="supervisor-authority"
             :label="`What ${assistantName} may approve for workers`" :disabled="busy" persistent-hint
-            hint="Stamped on each of its messages to this project's workers. No level passes an operator-only gate such as spec approval or a merge." />
+            multiple chips closable-chips placeholder="Nothing: its messages carry no approval"
+            hint="Each message is stamped with the scopes it declares, and each answer with its question's. No scope passes an operator-only gate such as spec approval or a merge." />
+          <v-btn class="supervisor-recommended mt-2" size="small" variant="text" :disabled="busy"
+            @click="useRecommendedScopes">Use recommended (answer, confirm, steer, lifecycle)</v-btn>
         </div>
         <v-expansion-panels ref="ordersPanel" v-model="ordersOpen" class="project-orders">
           <v-expansion-panel title="Standing instructions">

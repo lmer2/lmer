@@ -4116,9 +4116,11 @@ def main(argv: list[str] | None = None) -> int:
         # forwarded under its host name: a nested `lmer` reads that one as "the
         # platform spawned me" and would take this session's identity.
         "LMER_USAGE_PLATFORM_SESSION": os.environ.get("LMER_PLATFORM_SESSION_ID"),
-        # The worker's launch-time delegation to the assistant (issue #594),
-        # read by the orchestrator-ask prompt fragment.
+        # The worker's launch-time delegation to the assistant: its scopes
+        # (#603) and the #594 level they cover, for an older fragment. Read by
+        # the orchestrator-ask prompt fragment.
         "LMER_SUPERVISOR_AUTHORITY": os.environ.get("LMER_SUPERVISOR_AUTHORITY"),
+        "LMER_SUPERVISOR_SCOPES": os.environ.get("LMER_SUPERVISOR_SCOPES"),
         "LMER_COMMS_TERMINAL_MIRROR": os.environ.get("LMER_COMMS_TERMINAL_MIRROR"),
         "LMER_FASTAPI_PORT_RANGE": ns.fastapi_port_range,
         # When --fastapi is on we publish the port range to the host, which

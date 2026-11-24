@@ -379,6 +379,24 @@ def test_an_operator_note_rides_on_the_end_of_the_prompt():
     assert prompt.endswith("skip the MR, just push the branch")
 
 
+def test_the_operators_wind_down_says_the_operator_asked():
+    assert lifecycle.WIND_DOWN_PROMPT.startswith(
+        f"{lifecycle.PLATFORM_PREFIX} The operator has asked you to wind this session down. ")
+    assert lifecycle.wind_down_prompt() == lifecycle.WIND_DOWN_PROMPT
+
+
+@pytest.mark.parametrize("by", ["The assistant (Ratchet), not the operator,", "The slack connector, not the operator,"])
+def test_anyone_else_is_named_as_the_requester_with_or_without_a_note(by):
+    """#603: the first sentence used to say the operator asked whoever did."""
+    plain = lifecycle.wind_down_prompt(added_by=by)
+    assert plain.startswith(f"{lifecycle.PLATFORM_PREFIX} {by} has asked you to wind this session down. ")
+    assert "The operator has asked" not in plain
+    assert plain.replace(by, "The operator", 1) == lifecycle.WIND_DOWN_PROMPT
+    noted = lifecycle.wind_down_prompt("skip the MR", added_by=by)
+    assert noted == f"{plain} {by} added: skip the MR"
+    assert "\n" not in noted
+
+
 def test_a_multiline_note_is_collapsed_rather_than_refused():
     """A textarea is where a newline comes from, and refusing one is unhelpful."""
     prompt = lifecycle.wind_down_prompt("first line\n\nsecond   line\t")

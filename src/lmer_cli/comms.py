@@ -30,6 +30,7 @@ from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from ask_channel import protocol as ask_protocol
 
+from . import supervisor_scopes as scopes
 from .util import get_bool_env
 
 __all__ = [
@@ -51,7 +52,7 @@ __all__ = [
     "AskDirProjection", "message_id", "parse_message_ref", "option_index",
     "option_conflict", "RESERVED_META_KEYS", "relay_payload", "relay_label", "one_turn",
     "utc_now_iso", "SUPERVISOR_AUTHORITY_LEVELS", "AUTHORITY_NONE",
-    "META_AUTHORITY", "META_OPERATOR_ONLY", "ASSISTANT_CHANNELS", "CHANNEL_PEER_UL",
+    "META_AUTHORITY", "META_OPERATOR_ONLY", "META_QUESTION_SCOPE", "ASSISTANT_CHANNELS", "CHANNEL_PEER_UL",
     "NOTIFICATION_CONNECTOR_HEALTH", "NOTIFICATION_CONNECTOR_STATUS", "META_CONNECTOR_STATE",
     "CONNECTOR_FAILING", "CONNECTOR_RECOVERED",
 ]
@@ -65,13 +66,18 @@ RESERVED_META_KEYS = (
     "authority",
 )
 
-#: The operator's standing delegation to the assistant (issue #594), weakest
-#: first. Only the daemon stamps one, on the assistant's own records.
-SUPERVISOR_AUTHORITY_LEVELS = ("none", "approvals", "full")
-AUTHORITY_NONE = "none"
+#: The #594 levels, weakest first: what a daemon that predates scopes sends.
+#: Scopes are in :mod:`lmer_cli.supervisor_scopes` (#603).
+SUPERVISOR_AUTHORITY_LEVELS = scopes.LEGACY_LEVELS
+AUTHORITY_NONE = scopes.NONE
+#: The stamp, which only the daemon's grant produces, on the assistant's own
+#: records: ``answer+confirm`` or ``none``.
 META_AUTHORITY = "authority"
 #: On a question the agent asked: no assistant may answer or close it (#518).
 META_OPERATOR_ONLY = "operator_only"
+#: On a question the agent asked: the scope an assistant's answer to it needs
+#: (``lmer-signal ask --kind``, #603).
+META_QUESTION_SCOPE = "question_scope"
 
 #: File name inside the mounted session directory
 #: (:data:`lmer_cli.supervisor.CONTAINER_SESSION_LOG_DIR`). A cross-version
@@ -607,6 +613,32 @@ def _clean_meta(meta: object) -> dict:
     return {str(key): value for key, value in meta.items()}
 
 
+def _answer_stamp(target: str, state: "QuestionState", grant: Optional[Sequence[str]], verb: str = "answer") -> str:
+    """The stamp on the assistant's answer to *question*, or a refusal.
+
+    The scope comes from the question the agent asked, never from the answer:
+    one asked with ``--kind`` needs that scope, one asked without needs
+    ``answer`` and ``confirm``. A record that carries no grant (the ask-directory
+    lift, an older daemon) is held to an empty one, so it is refused.
+    """
+    asked = state.question.meta.get(META_QUESTION_SCOPE)
+    needed = (asked,) if asked in scopes.SCOPES else scopes.KINDLESS_ANSWER
+    held = scopes.parse(list(grant)) if grant is not None else ()
+    missing = [name for name in needed if name not in held]
+    if missing:
+        what = f"a {asked} question" if asked in scopes.SCOPES else "asked without a kind, so it needs answer and confirm"
+        raise CommsError(
+            f"question {target} is {what}, and this session does not grant the assistant "
+            f"{', '.join(missing)}, so it may not {verb} it: {_left_as(state)}"
+        )
+    return scopes.stamp(needed)
+
+
+def _left_as(state: "QuestionState") -> str:
+    """How a refused assistant record leaves its question, for the refusal's text."""
+    return "it stays open for a human" if state.open else f"it is already {state.state}"
+
+
 def _option_named(text: str, options: Iterable[str]) -> Optional[str]:
     """The option whose own text *text* is, case-insensitively, or ``None``.
 
@@ -809,6 +841,8 @@ class MessageLog:
         local_only: bool = False,
         off_thread: bool = False,
         authority: Optional[str] = None,
+        grant: Optional[Sequence[str]] = None,
+        scope: Optional[Sequence[str]] = None,
     ) -> tuple[Message, str]:
         """Validate, arbitrate, persist and publish one record.
 
@@ -829,8 +863,14 @@ class MessageLog:
         *off_thread* (supervisor only) keeps a question off the chat threads;
         an answer or close to it inherits the flag.
 
-        *authority* (daemon only, issue #594) is the assistant's delegated
-        level, stamped on a record from the assistant's own channel.
+        *grant* and *scope* (daemon only, #603) are the scopes the session
+        grants the assistant and the ones its message declares. A message is
+        stamped with its declared scopes, which must be granted; an answer with
+        the scope its question needs (:data:`META_QUESTION_SCOPE`, or
+        ``answer`` and ``confirm`` for a question with none), which must be
+        granted too. *authority* is the #594 level a daemon also sends for an
+        older image: with a grant it is ignored, and alone it stamps ``none``,
+        since the agent's instructions here speak only of scopes.
         """
         if not isinstance(kind, str) or not kind:
             raise CommsError("kind is required")
@@ -859,16 +899,20 @@ class MessageLog:
             extra.pop(reserved, None)
         if off_thread:
             extra[META_OFF_THREAD] = True
-        if authority is not None:
-            if source.channel != CHANNEL_UBER:
-                raise CommsError("only the assistant's own records carry an authority")
-            if authority not in SUPERVISOR_AUTHORITY_LEVELS:
-                raise CommsError(
-                    f"authority must be one of {list(SUPERVISOR_AUTHORITY_LEVELS)}, not {authority!r}"
-                )
-            extra[META_AUTHORITY] = authority
+        stamped = self._declared_stamp(kind, source, authority, grant, scope)
+        if stamped is not None:
+            extra[META_AUTHORITY] = stamped
         if kind != KIND_QUESTION or extra.get(META_OPERATOR_ONLY) is not True:
             extra.pop(META_OPERATOR_ONLY, None)
+        if kind == KIND_QUESTION and source.channel == CHANNEL_AGENT and META_QUESTION_SCOPE in extra:
+            if extra[META_QUESTION_SCOPE] not in scopes.SCOPES:
+                raise CommsError(
+                    f"{META_QUESTION_SCOPE} must be one of {list(scopes.SCOPES)}, "
+                    f"not {extra[META_QUESTION_SCOPE]!r}"
+                )
+        else:
+            # Only the agent says what its own question asks for.
+            extra.pop(META_QUESTION_SCOPE, None)
 
         with self._cond:
             if source.ref:
@@ -890,13 +934,18 @@ class MessageLog:
                 reply_to = target
                 if state.question.meta.get(META_OFF_THREAD) is True:
                     extra[META_OFF_THREAD] = True
+                if kind == KIND_CLOSE and not state.open:
+                    raise CommsError(f"question {target} is already {state.state}")
                 if (source.channel in ASSISTANT_CHANNELS
                         and state.question.meta.get(META_OPERATOR_ONLY) is True):
                     raise CommsError(
                         f"question {target} is operator-only: an assistant may not "
                         f"{'answer' if kind == KIND_ANSWER else 'close'} it, whatever "
-                        "authority it holds — it stays open for a human"
+                        f"authority it holds — {_left_as(state)}"
                     )
+                if source.channel == CHANNEL_UBER:
+                    extra[META_AUTHORITY] = _answer_stamp(
+                        target, state, grant, "answer" if kind == KIND_ANSWER else "close")
                 if kind == KIND_ANSWER:
                     offered = state.question.options
                     if picked is not None:
@@ -919,13 +968,20 @@ class MessageLog:
                         extra["late"] = True
                         extra["answered_by"] = state.answered_by or state.closed_by
                         extra["delivered"] = DELIVERY_PTY
-                elif not state.open:
-                    raise CommsError(f"question {target} is already {state.state}")
             elif in_reply_to is not None:
                 seq = parse_message_ref(in_reply_to, self.session)
                 if not seq or seq > len(self._messages):
                     raise CommsError(f"in_reply_to {in_reply_to!r} names no record on this session")
                 reply_to = message_id(self.session, seq)
+                state = self._questions.get(reply_to)
+                if source.channel == CHANNEL_UBER and state is not None and state.open:
+                    # A reply is not an answer, but it must not decide what the answer gate refused.
+                    if state.question.meta.get(META_OPERATOR_ONLY) is True:
+                        raise CommsError(
+                            f"question {reply_to} is operator-only: an assistant may not reply to it, "
+                            "whatever authority it holds — it stays open for a human"
+                        )
+                    _answer_stamp(reply_to, state, grant, "reply to")
 
             if source.channel == CHANNEL_AGENT:
                 if self._agent_entries >= MAX_AGENT_ENTRIES:
@@ -1013,6 +1069,40 @@ class MessageLog:
         """Give up a claim: the CLI is no longer waiting."""
         with self._cond:
             self._claims.pop(question_id, None)
+
+    @staticmethod
+    def _declared_stamp(
+        kind: str, source: "Source", authority: Optional[str],
+        grant: Optional[Sequence[str]], scope: Optional[Sequence[str]],
+    ) -> Optional[str]:
+        """The stamp a record carries before its question is known, ``None``
+        for a record that carries none. An answer's is replaced once its
+        question is found (:func:`_answer_stamp`)."""
+        if authority is None and grant is None and scope is None:
+            return None
+        if source.channel != CHANNEL_UBER:
+            raise CommsError("only the assistant's own records carry an authority")
+        if authority is not None and authority not in SUPERVISOR_AUTHORITY_LEVELS:
+            raise CommsError(
+                f"authority must be one of {list(SUPERVISOR_AUTHORITY_LEVELS)}, not {authority!r}"
+            )
+        if grant is None:
+            if scope is not None:
+                raise CommsError("a declared scope needs the session's grant")
+            return AUTHORITY_NONE
+        try:
+            granted = scopes.parse(list(grant))
+            declared = scopes.parse(list(scope or ()))
+        except (scopes.ScopeError, TypeError) as exc:
+            raise CommsError(f"grant and scope must be lists of scopes: {exc}") from exc
+        if declared and kind != KIND_MESSAGE:
+            raise CommsError("only a message declares a scope; an answer takes its question's")
+        missing = [name for name in declared if name not in granted]
+        if missing:
+            raise CommsError(
+                f"scope {', '.join(missing)} is not granted to the assistant on this session"
+            )
+        return scopes.stamp(declared)
 
     def _claim_live(self, question_id: str) -> bool:
         expiry = self._claims.get(question_id)

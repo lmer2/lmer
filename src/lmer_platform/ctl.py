@@ -151,8 +151,8 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 from urllib.parse import quote
 
-from lmer_cli import routing_receipts, runref
-from lmer_cli.comms import SUPERVISOR_AUTHORITY_LEVELS, assistant_display_name
+from lmer_cli import routing_receipts, runref, supervisor_scopes
+from lmer_cli.comms import assistant_display_name
 from lmer_cli.harness import EFFORT_LEVELS
 
 from lmer_platform.client import (
@@ -477,7 +477,7 @@ def _call_spawn(args) -> Call:
     body = {"taskdef": args.taskdef, "target": args.target}
     body.update(_given(args, (
         "repo_url", "preset", "agents", "harness", "model", "effort", "ports", "slot",
-        "title", "description", "targets", "supervisor_authority",
+        "title", "description", "targets", "supervisor_authority", "supervisor_scopes",
     )))
     if args.references:
         body["references"] = [_reference_of(spec) for spec in args.references]
@@ -501,6 +501,8 @@ def _call_send(args) -> Call:
     """Send on the bus; the server assigns worker or peer UL provenance."""
     text = _text(args.text)
     if args.no_newline:
+        if getattr(args, "scope", None) is not None:
+            raise CtlError("--scope stamps a message; raw keystrokes (--no-newline) carry none")
         return Call(
             "POST",
             f"/api/sessions/{args.session}/input",
@@ -515,7 +517,7 @@ def _call_send(args) -> Call:
     return Call(
         "POST",
         f"/api/sessions/{args.session}/comms",
-        body={"kind": "message", "text": text, **_given(args, ("ref", "generation"))},
+        body={"kind": "message", "text": text, **_given(args, ("ref", "generation", "scope"))},
     )
 
 
@@ -1153,12 +1155,18 @@ def create_parser() -> argparse.ArgumentParser:
         help="The run's label in the fleet view, in the operator's words.",
     )
     spawn.add_argument("--description", help="A longer note about the run.")
-    spawn.add_argument(
-        "--supervisor-authority", dest="supervisor_authority", choices=SUPERVISOR_AUTHORITY_LEVELS,
+    delegation = spawn.add_mutually_exclusive_group()
+    delegation.add_argument(
+        "--supervisor-scopes", dest="supervisor_scopes", metavar="SCOPES",
         help=(
-            "This run's delegation to the assistant, instead of the project's setting. "
+            "This run's delegation to the assistant, instead of the project's setting: "
+            "a comma list of answer, confirm, steer, scope, lifecycle ('' for none). "
             "The assistant's own credential may only narrow it."
         ),
+    )
+    delegation.add_argument(
+        "--supervisor-authority", dest="supervisor_authority", choices=supervisor_scopes.LEGACY_LEVELS,
+        help="Deprecated alias of --supervisor-scopes: a #594 level, read as its scopes.",
     )
     spawn.set_defaults(call=_call_spawn)
 
@@ -1174,6 +1182,14 @@ def create_parser() -> argparse.ArgumentParser:
     send.add_argument("session", help="Session id.")
     send.add_argument("--ref", help="Stable peer-send reference; reuse only for an identical retry. Required across projects.")
     send.add_argument("--generation", type=int, help="Expected peer UL generation; stale addresses are refused, never retargeted.")
+    send.add_argument(
+        "--scope", metavar="SCOPES",
+        help=(
+            "What this message asks the worker to accept on the operator's behalf: a comma list of "
+            "answer, confirm, steer, scope, lifecycle. Each must be granted, or the send is refused. "
+            "Without it the message is informational and approves nothing."
+        ),
+    )
     _add_text(send, "What to say.")
     send.add_argument(
         "--no-newline",
