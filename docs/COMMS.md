@@ -1017,10 +1017,11 @@ is never blindly replayed. The connector runs until stopped:
   redacted; the bus record stays raw, and replying by number still routes to the
   original option. `post_thread` and `open_thread` scrub the same way on both
   transports. Direct messages to a person are not scrubbed (tracked separately);
-- **inbound**: Slack polls `conversations.replies` every
+- **inbound**: Slack reads the thread with `conversations.replies` every
   `LMER_SLACK_POLL_SECONDS` (default 3) while the thread is active, slowing to
-  `LMER_SLACK_IDLE_POLL_SECONDS` (default 30) when it is quiet (see "The
-  `conversations.replies` budget" below); matrix `/sync`s with a filter on the
+  `LMER_SLACK_IDLE_POLL_SECONDS` (default 30) when it is quiet, or at once when
+  the daemon's Socket Mode connection pushes a reply in a channel that pushes
+  (see "The `conversations.replies` budget" below); matrix `/sync`s with a filter on the
   one room. Each new human message — and each post another run or the platform
   made, below — becomes `POST /messages` with `source
   {channel, author, ref}` — the Slack display name (from `users.info`) or the
@@ -1201,37 +1202,136 @@ bridge's scrub and, in an encrypted room, the bridge's device.
 
 Slack rate-limits each method per app and workspace, so everything holding the
 one bot token draws on one `conversations.replies` budget. Slack documents the
-method as Tier 3, about 50 calls a minute, for internal apps. The callers:
+method as Tier 3, about 50 calls a minute, for internal apps. (A commercially
+distributed app outside the Marketplace gets far less; lmer assumes an internal
+app.)
 
-| Caller | Process | Rate | On a 429 |
-|---|---|---|---|
-| Each live Slack connector | its own | one call every `LMER_SLACK_POLL_SECONDS` (3 s) while the thread is active, up to 20 a minute | sleeps `Retry-After`, up to 3 retries |
-| `lmer-signal read` / `lmer-ctl thread read`, and resolving a link to post or open | the servicer: the daemon, or a host `lmer` | one call per page of the thread, per read | sleeps `Retry-After`, up to 3 retries |
-| A launch's held-thread check (below) | the daemon | one call per attempt, for the thread's first message only | the check refuses at once; `POST /api/sessions` answers 503 `thread_check_rate_limited` with `Retry-After` and `lmer-ctl spawn` resends, up to 4 attempts within 30 s |
-| A live connect | the daemon | one call per page | no retry; connects with the link as given |
-| `receipt`, recovering a connector's uncertain post ([CONNECTOR-RECOVERY.md](CONNECTOR-RECOVERY.md)) | the daemon | one whole-thread read per recovery | no retry |
-| `lmer-slack history`, `poll` and `watch` | the caller's | one call per read; `poll` and `watch` repeat every `--interval` (5 s) | sleeps `Retry-After`, up to 3 retries |
+**The host budget (#687).** Every process on a host that reads a Slack thread
+with the bot token takes its turn from one record per token, a file under
+`~/.lmer/slack-sessions/budget/` named by a hash of the token, never the token
+itself. The daemon, every connector it runs and a host `lmer` with no daemon
+all share it. At most `LMER_SLACK_REPLIES_BUDGET` calls (default 40) are made
+in any 60 s window, counting each 429 retry, since Slack counts those too.
+While the record cannot be read or written (a read-only or full state
+directory, say), the cap lapses rather than stopping thread reads: calls go
+out uncapped, Slack's own 429 handling still applies, and each process logs
+`slack_budget_unavailable` once, then `slack_budget_recovered` when the record
+works again. A record in any unexpected shape reads as empty and is replaced
+by the next call. Two kinds of caller draw on it:
 
-Mention ingress uses `conversations.history`, not this method.
+- **background**: a connector's poll. It leaves `LMER_SLACK_REPLIES_RESERVE`
+  calls (default 10) of every minute unspent and waits for its turn rather than
+  failing, so a busy minute makes its thread slower, never broken.
+- **foreground**: a caller somebody is waiting on — a thread read, a launch's
+  held-thread check, a live connect, a connector recovery, `lmer-slack`. It may
+  spend the whole budget. It waits up to 5 s for a turn; past that it gets the
+  same `ratelimited` error a Slack 429 gives, with the seconds until a call is
+  due as its `Retry-After`, and handles it as it handles Slack's.
 
-Three connectors on active threads reach Slack's figure on their own. Their
-retries are silent, so the limit can be real while nobody is reading by hand,
-and a one-shot caller is the one that sees the 429. A connector therefore slows
-down once its thread has been quiet for two minutes. It doubles its interval
-on each poll that finds nothing, up to `LMER_SLACK_IDLE_POLL_SECONDS` (30 s).
-It returns to the fast interval once a poll finds a new message, or once the
-connector posts into the thread itself. A wait already under way is not cut
-short, so after a quiet spell the first reply can take up to the idle interval
-to arrive. A setting at or below `LMER_SLACK_POLL_SECONDS` turns this off.
-Either interval is at most 300 s. One shared poll per bot token instead of one
-per connector is #687.
+The callers:
 
-A launch refused because Slack would not answer says how much of the budget
-this daemon is spending. It gives the `conversations.replies` calls made from
-the daemon's own process in the last 60 s, measured, and the number of live
-Slack connectors it runs with their configured interval, which is configured
-rather than measured, since each polls from a process of its own. A host `lmer`
-on the same token appears in neither figure.
+| Caller | Process | Kind | Rate | On a 429 |
+|---|---|---|---|---|
+| Each live Slack connector | its own | background | while its channel pushes: when a reply is pushed, and once every 60 s; otherwise one call every `LMER_SLACK_POLL_SECONDS` (3 s) while the thread is active, slowing to `LMER_SLACK_IDLE_POLL_SECONDS` (30 s) | sleeps `Retry-After`, up to 3 retries |
+| `lmer-signal read` / `lmer-ctl thread read`, and resolving a link to post or open | the servicer: the daemon, or a host `lmer` | foreground | one call per page of the thread, per read | sleeps `Retry-After`, up to 3 retries |
+| A launch's held-thread check (below) | the daemon | foreground | one call per attempt, for the thread's first message only | the check refuses at once; `POST /api/sessions` answers 503 `thread_check_rate_limited` with `Retry-After` and `lmer-ctl spawn` resends, up to 4 attempts within 30 s |
+| A live connect | the daemon | foreground | one call per page | no retry; connects with the link as given |
+| `receipt`, recovering a connector's uncertain post ([CONNECTOR-RECOVERY.md](CONNECTOR-RECOVERY.md)) | the daemon | foreground | one whole-thread read per recovery | no retry |
+| `lmer-slack history`, `poll` and `watch` | the caller's | foreground | one call per read; `poll` and `watch` repeat every `--interval` (5 s) | sleeps `Retry-After`, up to 3 retries |
+
+Mention ingress uses `conversations.history`, not this method, and does not
+draw on the budget.
+
+**More than one host on a token.** The record is per host: two hosts on one bot
+token each allow themselves `LMER_SLACK_REPLIES_BUDGET`, and 40 + 40 is above
+Slack's figure. With N hosts on one token, set `LMER_SLACK_REPLIES_BUDGET` on
+each to about 40 / N — 20 for two hosts — and `LMER_SLACK_REPLIES_RESERVE` to
+about 10 / N, or the reserve leaves each host's connectors little of it. While
+their channels push, the calls actually made stay far below either figure.
+
+**Push: reading when a reply arrives.** Once the Slack app is subscribed to the
+bot events `message.channels` and `message.groups`
+([PLATFORM-QUICKSTART.md](PLATFORM-QUICKSTART.md#slack-app-requirements)),
+Slack sends the daemon's Socket Mode connection every message in a channel the
+bot is in. For a reply in a thread a Slack connector holds, the daemon writes
+the reply's `ts` into that connector's directory as a hint. The connectors of a
+host `lmer` and of the platform container share these directories through
+`~/.lmer`, across PID namespaces, so "holds" means the directory's `owner.json`
+names a Slack thread; a connector releasing its thread removes it. For every
+channel it hears a thread reply in, connector or not, the daemon also keeps the
+time of the last one, in `push/<token hash>/channel-<id>.event.json`: that is
+how a channel is known to push. It keeps nothing else: no text, nothing in the
+assistant's inbox, and no log line per message. The one exception is an error
+handling the event (its acknowledgement to Slack failing, say): that event gets
+the usual `assistant_ingress_dropped` line, which records its `ts` and sender
+id, never its text. A mention still arrives as its own `app_mention`. The connector reads the hint twice a second
+and makes one `conversations.replies` call from its own cursor when a hinted
+reply is past that cursor, is not its own post and has not already prompted a
+read (a reply deleted after its event never shows up, and is read for once,
+not forever). A failed hint write is logged and costs that thread latency
+only; it never stops mention ingress. A hint record in a shape the connector
+does not expect reads as empty, and an error while waiting on it puts the
+connector back on its polling interval with a `slack_push_wait_failed` line. The hint carries no content
+and the cursor still decides what is new, so a lost or repeated hint costs
+latency, never a message or a duplicate.
+
+Nothing is configured to turn push on. The daemon cannot see the app's
+subscriptions, and public and private channels are subscribed separately, so
+each channel decides for itself from what actually arrives:
+
+- A channel **pushes** once a thread reply in it has arrived over the daemon's
+  current Socket Mode connection. The daemon refreshes a heartbeat under
+  `~/.lmer/slack-sessions/push/<token hash>/` every 5 s while connected.
+- Until then — with the app unchanged, with no daemon, or with the daemon's
+  Slack ingress off — a connector polls exactly as described above.
+- While a channel pushes, its connectors read Slack only when a reply is
+  pushed, plus once every 60 s as a safety net. A reply in a quiet thread
+  reaches its session within about 3 s.
+- When a read finds a human reply more than 10 s old that no event announced
+  (by its Slack `ts` against this host's clock, so a host clock far off moves
+  only how soon this fires), the connector logs `slack_push_missed` and the whole channel goes back to
+  polling until a later pushed reply arrives. A second Socket Mode consumer on
+  the same app, such as a legacy `lmer-slack-listener`, splits the events and
+  shows up this way.
+- A connector that has just started does not count replies from before its
+  start as missed: nobody held the thread to be hinted then.
+- The first pushed reply after a miss re-arms its channel at once.
+- When the heartbeat is more than 15 s old, or the daemon has stopped, every
+  channel goes back to polling. The heartbeat's age is the only test of the
+  daemon, never its PID, for the same reason as above.
+- Socket Mode has no replay. On every connect, the daemon's start included, the
+  daemon writes a nudge into the directory of every Slack connector holding a
+  thread, and each reads its thread once at once, so replies sent while the
+  connection was down arrive without waiting for a poll. A new Socket Mode
+  session counts as a connect even when Slack refreshes the connection with no
+  visible gap.
+
+Without push the honest limit is the budget: ten threads all active share 30
+background calls a minute, about one read every 20 s each.
+
+**Without push, quiet threads poll less.** Three connectors on active threads
+reach Slack's figure on their own. A connector therefore slows down once its
+thread has been quiet for two minutes. It doubles its interval on each poll
+that finds nothing, up to `LMER_SLACK_IDLE_POLL_SECONDS` (30 s). It returns to
+the fast interval once a poll finds a new message, or once the connector posts
+into the thread itself. A wait already under way is not cut short, so after a
+quiet spell the first reply can take up to the idle interval to arrive. A
+setting at or below `LMER_SLACK_POLL_SECONDS` turns this off. Either interval
+is at most 300 s.
+
+**What a refusal reports.** A launch refused because Slack would not answer
+says how much of the budget is being spent. It gives three figures: the
+`conversations.replies` calls the daemon's own process made in the last 60 s,
+measured; the number of live Slack connectors it runs with their configured
+interval; and the calls every process on this host drew from the token's
+record in the last 60 s, foreground and background, measured, against
+`LMER_SLACK_REPLIES_BUDGET`. Another host on the same token is in none of them.
+
+**Matrix is unaffected.** Each matrix connector holds one long-poll `/sync`
+filtered to its room, which the homeserver keeps open for up to 25 s, and
+homeserver rate limits apply to sending, not to `/sync`. There is no
+per-method allowance shared across rooms to run out of, so matrix keeps one
+sync per connector.
 
 ### Posts from other runs, and from the platform
 
@@ -1835,6 +1935,8 @@ ask-directory readers and the steering form of `POST /api/sessions/{id}/input`.
 | `SLACK_BOT_TOKEN` | host (the `lmer` process, the listener) | the Slack bot; required for a Slack thread target, never forwarded into the container |
 | `LMER_SLACK_POLL_SECONDS` | host | the Slack connector's `conversations.replies` interval while its thread is active (default 3) |
 | `LMER_SLACK_IDLE_POLL_SECONDS` | host | the slowest a quiet thread is polled (default 30, at most 300); at or below `LMER_SLACK_POLL_SECONDS`, polling never slows |
+| `LMER_SLACK_REPLIES_BUDGET` | host | `conversations.replies` calls per bot token in any 60 s window, across every process on this host (default 40, 1–1000); with N hosts on one token, about 40 / N each |
+| `LMER_SLACK_REPLIES_RESERVE` | host | calls of that budget a connector's poll leaves to thread reads, launch checks and other foreground callers (default 10, below the budget) |
 | `LMER_MATRIX_HOMESERVER`, `LMER_MATRIX_USER_ID`, `LMER_MATRIX_ACCESS_TOKEN` | host | the bot account the matrix connector and listener act as; required for a matrix thread target, never forwarded |
 | `LMER_MATRIX_BRIDGE_URL` | host | where `lmer-matrix-bridge`'s listener is reached from this host; lets the connector and thread verbs work in encrypted rooms through the bridge's device, acting as its appservice user; never forwarded |
 | `LMER_MATRIX_AUTHENTICATED_MEDIA` | host, bool | the operator's assertion that the homeserver requires authentication for media; the agent's attachments are withheld until set |

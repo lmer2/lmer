@@ -17,6 +17,7 @@ import shlex
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Callable, Iterable, Mapping, Optional
@@ -36,7 +37,11 @@ from lmer_cli.thread_requests import MAX_READ_LIMIT
 from lmer_cli.util import get_bool_env
 from matrix_bridge.scrub import scrub_text
 
-from .client import COMPLETE_UPLOAD_REFUSALS, CONNECTION_NOTICE_BLOCK_PREFIX, SlackClient, SlackError
+from . import budget as replies_budget
+from . import push
+from .client import (
+    BUDGET_WAIT_CANCELLED, COMPLETE_UPLOAD_REFUSALS, CONNECTION_NOTICE_BLOCK_PREFIX, SlackClient, SlackError,
+)
 from .permalink import parse_slack_permalink, slack_thread_link
 from lmer_cli.assistant_mentions import route_connected_mention
 
@@ -500,6 +505,11 @@ class SlackConnector(ConnectorLifecycle):
         self._accepted_inbound = set()
         #: Slack file ids this connector uploaded, to know their share as its own echo.
         self._uploaded: set = set()
+        #: The ts of this connector's own recent posts: a push hint for one is no reason to read.
+        self._own_posts: deque = deque(maxlen=push.RECENT_HINTS)
+        self._watch: Optional[push.Watch] = None
+        #: The human messages the last live poll found, for the push miss check.
+        self._polled_humans: list = []
         self._init_lifecycle()
 
     # -- clients, resolved lazily so construction never touches the network --
@@ -507,7 +517,8 @@ class SlackConnector(ConnectorLifecycle):
     @property
     def slack(self) -> SlackClient:
         if self._slack is None:
-            self._slack = SlackClient(self.config.bot_token, timeout=SLACK_REQUEST_TIMEOUT)
+            self._slack = SlackClient(self.config.bot_token, timeout=SLACK_REQUEST_TIMEOUT,
+                                      budget_class=replies_budget.BACKGROUND, cancelled=self._stop.is_set)
         return self._slack
 
     @property
@@ -535,7 +546,41 @@ class SlackConnector(ConnectorLifecycle):
     # -- inbound: Slack → bus --------------------------------------------------
 
     def _inbound_loop(self):
-        self._loop("inbound", self._inbound_once, interval=self._inbound_interval)
+        self._loop("inbound", self._inbound_once, interval=self._inbound_wait)
+
+    def _push_watch(self) -> Optional[push.Watch]:
+        if self._watch is None and self._lease is not None:
+            self._watch = push.Watch(self.config.bot_token, self.config.channel, self._lease.key.directory)
+        return self._watch
+
+    def _inbound_wait(self) -> float:
+        """Wait until a poll is due; 0, so the loop polls at once.
+
+        Today's interval while the channel is not pushing. While it is, a hint
+        past the cursor, or the safety poll. A nudge, in either case.
+        """
+        polling = self._inbound_interval()
+        watch = self._push_watch()
+        if watch is None:
+            return polling
+        # Real time, as the plain interval wait it replaces.
+        started = time.monotonic()
+        try:
+            while not self._stop.is_set():
+                if watch.due(self._cursor_ts, self._own_posts):
+                    break
+                limit = push.SAFETY_POLL_SECONDS if watch.live() else polling
+                remaining = limit - (time.monotonic() - started)
+                if remaining <= 0:
+                    break
+                self._stop.wait(min(push.TICK_SECONDS, remaining))
+        except Exception as exc:
+            # This runs outside the loop's error handling: a push record must
+            # cost latency, never the connector.
+            logger.warning("slack_push_wait_failed channel=%s error=%s: polling at the interval",
+                           self.config.channel, type(exc).__name__)
+            return max(0.0, polling - (time.monotonic() - started))
+        return 0
 
     def _inbound_interval(self) -> float:
         """The wait before the next poll: doubling while the thread is quiet."""
@@ -585,6 +630,7 @@ class SlackConnector(ConnectorLifecycle):
                             if verdict == thread_posts.INGEST:
                                 inbound.append((message, poster))
                     ready = self._posters.due() + inbound
+                    self._polled_humans = [message for message, poster in inbound if poster is None]
                     self._state.save()
                 posted = resumed
                 for message, poster in ready:
@@ -641,6 +687,8 @@ class SlackConnector(ConnectorLifecycle):
         answered, so the next poll is a fast one again."""
         self._last_activity = self._clock()
         self._poll_interval = self.config.poll_seconds
+        if isinstance(ts, str) and ts:
+            self._own_posts.append(ts)
         self._posters.wrote(ts)
         poster = thread_posts.Poster.for_session(self._posters.session)
         if poster is not None and isinstance(ts, str) and ts:
@@ -900,7 +948,21 @@ class SlackConnector(ConnectorLifecycle):
         # that has just said something is the likeliest to be answered, and
         # its post is seen by this poll at the latest.
         before = self._cursor_ts
-        self._poll_thread(replay=not self._replayed)
+        watch = self._push_watch()
+        if watch is not None:
+            watch.before_poll()
+        self._polled_humans = []
+        try:
+            self._poll_thread(replay=not self._replayed)
+        except SlackError as exc:
+            if exc.code == BUDGET_WAIT_CANCELLED and self._stop.is_set():
+                return  # stopping, not failing
+            raise
+        if watch is not None and watch.missed(self._polled_humans):
+            logger.warning(
+                "slack_push_missed channel=%s: a reply arrived that Socket Mode did not push; "
+                "the channel polls until a pushed reply arrives again", self.config.channel,
+            )
         if self._cursor_ts != before:
             self._last_activity = self._clock()
         with self._state.lock:

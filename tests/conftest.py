@@ -4,6 +4,7 @@ import contextlib
 import errno
 import inspect
 import os
+import shutil
 import subprocess
 import textwrap
 import time
@@ -935,6 +936,22 @@ def _isolate_dm_registry(tmp_path_factory):
     dm_parents.REGISTRY_DIR = str(tmp_path_factory.mktemp("dm-registry"))
     yield
     dm_parents.REGISTRY_DIR = original
+
+
+@pytest.fixture(autouse=True)
+def _isolate_slack_replies_budget():
+    """Each test starts with no conversations.replies calls on record (#687).
+
+    The record lives in the session-wide state directory, so without this one
+    test's calls would slow or refuse the calls of the tests after it.
+    """
+    from slack_chat import budget
+
+    shutil.rmtree(budget.directory(), ignore_errors=True)
+    budget._unusable = False
+    yield
+    shutil.rmtree(budget.directory(), ignore_errors=True)
+    budget._unusable = False
 
 
 @pytest.fixture(autouse=True)
