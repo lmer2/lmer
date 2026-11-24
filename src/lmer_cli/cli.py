@@ -4,7 +4,7 @@ LMER CLI main entry point.
 This module implements the command-line interface for lmerpy, which orchestrates
 running containerized development environments. It handles:
 - Argument parsing for repository URLs, branches, and execution modes
-- Container runtime detection (Docker/Podman)
+- Container runtime detection (Podman)
 - Volume mount configuration for workspaces, repos, and user configs
 - SSH agent forwarding for authenticated git operations
 - Command execution within containers
@@ -660,7 +660,7 @@ def parse_args(
     parser.add_argument("--repo-url", dest="repo_url", help="Repository URL to clone, independent of the target. The primary target is then only the task's target (LMER_TASK_TARGET and the run slug): a label, an issue/MR URL, or a Slack/matrix thread permalink, which lets a non-chat task run per thread. A bare word is never probed as a local checkout; a target spelled as a path (/x, ./x, ../x) or a repository URL is refused as a second repository, as is --repo beside --repo-url.")
     parser.add_argument("--exec", dest="exec_mode", action="store_true", help="Run an arbitrary command in the container")
     parser.add_argument("--no-clone", dest="no_clone", action="store_true", help="Skip git clone, just run command (requires --exec)")
-    parser.add_argument("--service", dest="service", help="Docker service/container name to exec into (service mode)")
+    parser.add_argument("--service", dest="service", help="Podman service/container name to exec into (service mode)")
     parser.add_argument("--service-group", dest="service_group", help="Compose project whose running services this session may target (service-group mode); the agent retargets with the in-container target-switch")
     parser.add_argument("--checkout", dest="checkout", help="Path to existing local source checkout (mounted as /workspace)")
     parser.add_argument("--repo", dest="repo", metavar="URL_OR_PATH", help="Explicit repository for this launch (URL or local path). It beats a repository derived from a work-item, reference or thread target; refused as 'two repositories named' beside a repository positional, and also beside --checkout, LMER_NO_REPO, --no-clone or --no-task. `lmer <taskdef> --repo <url>` with no positional is the plain project session, launched from anywhere. Nothing new reaches the container.")
@@ -1128,7 +1128,7 @@ def conflicting_mount_destinations(file_specs: list, dir_specs: list) -> list[st
     """Container destinations claimed by both a file mount and a dir mount.
 
     The two parsers dedupe within themselves (last wins), but neither can see
-    the other, and Docker/Podman refuse a duplicate ``-v`` destination
+    the other, and Podman refuses a duplicate ``-v`` destination
     outright — so without this check the only symptom of ``--mount-file
     a:/x`` plus ``--mount-dir b:/x`` is the runtime aborting the launch with
     its own message about a destination the user has to trace back to two
@@ -2416,11 +2416,11 @@ def _handle_build(argv: list[str]) -> int:
         Exit code (0 for success, non-zero for errors)
     """
     parser = argparse.ArgumentParser(prog="lmer build", description="Build the container image")
-    parser.add_argument("--no-pull", action="store_true", help="Don't pass --pull to docker build (skip refreshing base image layers)")
+    parser.add_argument("--no-pull", action="store_true", help="Don't pass --pull to podman build (skip refreshing base image layers)")
     parser.add_argument("--force", action="store_true", help="Delete existing image before building")
     parser.add_argument("--local", metavar="PATH", type=Path, help="Path to local repo checkout to build from (useful when installed via pip/uv)")
-    parser.add_argument("--update-claude", action="store_true", help="Force re-install of Claude Code CLI (bust Docker cache for that layer); alias for --update-harness claude")
-    parser.add_argument("--update-harness", action="append", metavar="NAME", dest="update_harness", help=f"Force re-install of a harness CLI (bust Docker cache for its install layer). Repeatable. Known: {', '.join(sorted(HARNESSES))}, or 'all'")
+    parser.add_argument("--update-claude", action="store_true", help="Force re-install of Claude Code CLI (bust Podman build cache for that layer); alias for --update-harness claude")
+    parser.add_argument("--update-harness", action="append", metavar="NAME", dest="update_harness", help=f"Force re-install of a harness CLI (bust Podman build cache for its install layer). Repeatable. Known: {', '.join(sorted(HARNESSES))}, or 'all'")
     args = parser.parse_args(argv)
 
     # Validate the names as REQUESTED before expanding 'all' — otherwise
@@ -2603,7 +2603,7 @@ def main(argv: list[str] | None = None) -> int:
     Orchestrates the complete workflow:
     1. Parse arguments and validate configuration
     2. Resolve repository URL (from args or git origin)
-    3. Detect container runtime (Docker/Podman)
+    3. Detect container runtime (Podman)
     4. Build container run arguments with mounts and environment
     5. Execute container with either Claude Code or custom command
 
@@ -3118,9 +3118,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if root_userns_active:
         # The whole premise — container root IS the invoking host uid — only
-        # holds under the default rootless-podman user namespace. Under
-        # docker (root daemon) or a rootful podman, "--user 0:0" would be
-        # actual root against the host, so refuse rather than degrade.
+        # holds under rootless podman. Under rootful podman, "--user 0:0" would
+        # be actual root against the host, so refuse rather than degrade.
         #
         # The question is about the ENGINE, not this process: a non-root
         # client can be pointed at a rootful podman service (CONTAINER_HOST,
@@ -3128,9 +3127,6 @@ def main(argv: list[str] | None = None) -> int:
         # cannot see that (!309 adversarial review, F1). So ask the engine,
         # and refuse when it will not answer — an unestablished premise is
         # not a satisfied one, and IS_SANDBOX=1 hangs off this branch.
-        if runtime != "podman":
-            error("❌ --root-userns/LMER_ROOT_USERNS requires rootless podman")
-            return 2
         rootless = engine_is_rootless(runtime)
         if rootless is False:
             error(
@@ -3170,7 +3166,7 @@ def main(argv: list[str] | None = None) -> int:
     if not image_readiness.available:
         return 1
 
-    # Build docker/podman run args
+    # Build podman run args
     exec_mode = bool(ns.exec_mode)
     if exec_mode and not rest and ns.no_task and ns.task is not None:
         # Under --no-task a bound `task` positional is discarded, so this is a
@@ -3392,7 +3388,7 @@ def main(argv: list[str] | None = None) -> int:
             clone_cache_container_dir = CONTAINER_CLONE_CACHE_DIR
 
     # Workspace mount removed - using /workspace directory from image instead
-    # This avoids root:root ownership issues with Docker/Podman mounts
+    # This avoids root:root ownership issues with Podman mounts
     # run += build_workspace_mount(
     #     runtime,
     #     ns.workspace_volume,
@@ -3416,7 +3412,7 @@ def main(argv: list[str] | None = None) -> int:
         run += build_service_mode_mounts(runtime, checkout_path)  # type: ignore[arg-type]
     elif checkout_path:
         # --checkout without --service: just mount the checkout as workspace
-        # (no Docker socket needed since we're not doing container exec)
+        # (no Podman socket needed since we're not doing container exec)
         run += build_checkout_mount(runtime, checkout_path)
 
     # Mount external taskdef directories into the container and build
@@ -3672,8 +3668,8 @@ def main(argv: list[str] | None = None) -> int:
         "LMER_SLACK_DM_ALLOWED_USERS": None,
         "LMER_MATRIX_ALLOWED_USERS": None,
         "LMER_MATRIX_OPERATOR_USERS": None,
-        # Names the *host's* runtime; the session image ships only the docker
-        # client. Seeded None so neither .env nor preset seeding forwards it.
+        # Names the *host's* runtime; the session image ships only podman-remote.
+        # Seeded None so neither .env nor preset seeding forwards it.
         "LMER_CONTAINER_RUNTIME": None,
         DEFAULT_SOURCES_ENV: None,
         "LMER_QUICK_GATE_COMMIT": os.environ.get("LMER_QUICK_GATE_COMMIT"),

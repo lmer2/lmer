@@ -100,7 +100,7 @@ def _usable(runtime):
 
 def _runtime_params():
     params = []
-    for runtime in ("docker", "podman"):
+    for runtime in ("podman",):
         image, why = _usable(runtime)
         params.append(
             pytest.param(

@@ -117,7 +117,7 @@ def prewarm(runtime: str, image: str, *, container_root: bool = False) -> bool:
     """
     # Same predicate base_run_args gates the flag on (runtime.keep_id_applies):
     # warming a mapping the launch will not use is minutes spent for nothing.
-    if runtime != "podman" or container_root:
+    if container_root:
         return False
     if get_bool_env("LMER_NO_PREWARM"):
         return False

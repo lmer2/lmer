@@ -2,7 +2,7 @@
 Container runtime detection and configuration.
 
 This module handles:
-- Detecting available container runtime (Docker or Podman)
+- Detecting Podman container runtime
 - Building base container run arguments with resource limits
 - Constructing environment variable arguments
 - Determining repository root path and install mode
@@ -143,56 +143,54 @@ def _available_controllers() -> "set[str] | None":
         return None
 
 
-#: Names the runtime explicitly instead of detecting it. The only way to pick
-#: podman on a host that also has docker: both usually live in ``/usr/bin``, so
-#: PATH cannot hide one without hiding the other.
+#: Names the runtime explicitly instead of detecting it. Kept as a configuration
+#: validation point: only ``podman`` is supported.
 RUNTIME_ENV = "LMER_CONTAINER_RUNTIME"
 
-_SUPPORTED_RUNTIMES = ("docker", "podman")
+_SUPPORTED_RUNTIMES = ("podman",)
 
 
 def detect_runtime() -> str:
     """
-    Detect available container runtime on the system.
+    Detect available Podman runtime on the system.
 
-    ``LMER_CONTAINER_RUNTIME`` (``docker`` or ``podman``) wins when set and
-    must name a binary on PATH; an invalid or missing choice is an error rather
-    than a silent fallback, because the two runtimes get different run flags
-    (``--userns=keep-id``) and a quiet swap would surface later as ownership
-    failures. Otherwise checks PATH for docker and podman binaries, in that
-    order.
+    ``LMER_CONTAINER_RUNTIME`` must be ``podman`` (trimmed, case-insensitive)
+    when set and must name a binary on PATH. Setting ``docker`` or any other
+    runtime raises :class:`RuntimeErrorDetect` rather than falling back silently.
 
     Returns:
-        'docker' or 'podman'
+        'podman'
 
     Raises:
         RuntimeErrorDetect: If the override is invalid or not on PATH, or
-            neither Docker nor Podman is found
+            Podman is not found
     """
     override = (os.environ.get(RUNTIME_ENV) or "").strip().lower()
     if override:
+        if override == "docker":
+            raise RuntimeErrorDetect(
+                f"{RUNTIME_ENV}={os.environ[RUNTIME_ENV]!r} is not supported; "
+                f"lmer requires podman (Docker support was removed)"
+            )
         if override not in _SUPPORTED_RUNTIMES:
             raise RuntimeErrorDetect(
                 f"{RUNTIME_ENV}={os.environ[RUNTIME_ENV]!r} is not supported; "
-                f"use one of: {', '.join(_SUPPORTED_RUNTIMES)}"
+                f"use podman"
             )
         if not shutil.which(override):
             raise RuntimeErrorDetect(
                 f"{RUNTIME_ENV}={override} but {override} is not on PATH"
             )
         return override
-    if shutil.which("docker"):
-        return "docker"
     if shutil.which("podman"):
         return "podman"
-    raise RuntimeErrorDetect("Neither Docker nor Podman found in PATH")
+    raise RuntimeErrorDetect("Podman not found in PATH. Install Podman to use lmer.")
 
 
-#: The detach sequence on every console lmer attaches, replacing the runtimes'
-#: Ctrl-P Ctrl-Q, which swallows input (Ctrl-P is history-up in most TUIs).
-#: Detach keys belong to the attaching client (`start`/`attach`), not the
-#: container: docker's `create` has no such flag. Both runtimes need a sequence,
-#: since docker has no way to disable detaching.
+#: The detach sequence on every console lmer attaches, replacing Podman's
+#: default Ctrl-P Ctrl-Q, which swallows input (Ctrl-P is history-up in most
+#: TUIs). Detach keys belong to the attaching client (`start`/`attach`), not
+#: the container.
 DETACH_KEYS = "ctrl-],ctrl-\\"
 
 #: Seconds a stop waits before killing a session container: room for the
@@ -782,11 +780,6 @@ def resolve_gate_ci_baseline(scope: "LaunchScope | None" = None) -> "tuple[str, 
 
 def gpu_remediation(runtime: str) -> str:
     """Operator action for enabling NVIDIA GPU support on ``runtime``."""
-    if runtime == "docker":
-        return (
-            "install the NVIDIA driver and Container Toolkit, run "
-            "'nvidia-ctk runtime configure --runtime=docker', and restart Docker"
-        )
     return (
         "install the NVIDIA driver and Container Toolkit, generate or refresh the "
         "NVIDIA CDI specification, and ensure Podman can read it"
@@ -795,12 +788,7 @@ def gpu_remediation(runtime: str) -> str:
 
 def _runtime_gpu_support(runtime: str) -> "tuple[bool, str]":
     """Read the runtime's structured metadata for configured NVIDIA support."""
-    if runtime == "docker":
-        command = [runtime, "info", "--format", "{{json .Runtimes}}"]
-    elif runtime == "podman":
-        command = [runtime, "info", "--format", "json"]
-    else:
-        return False, f"runtime {runtime!r} has no GPU mapping"
+    command = [runtime, "info", "--format", "json"]
 
     try:
         result = subprocess.run(
@@ -820,10 +808,6 @@ def _runtime_gpu_support(runtime: str) -> "tuple[bool, str]":
         metadata = json.loads(result.stdout)
     except (json.JSONDecodeError, TypeError):
         return False, f"{runtime} info returned malformed JSON"
-
-    if runtime == "docker":
-        supported = isinstance(metadata, dict) and "nvidia" in metadata
-        return supported, "docker info does not report the nvidia runtime"
 
     host = metadata.get("host", {}) if isinstance(metadata, dict) else {}
     devices = host.get("discoveredDevices", []) if isinstance(host, dict) else []
@@ -859,11 +843,6 @@ def gpu_grant_plan(runtime: str, scope: "LaunchScope | None" = None) -> GPUGrant
         )
         warning(f"   To enable it, {gpu_remediation(runtime)}.")
         return GPUGrant(None, f"{source}; unsupported")
-
-    if runtime == "docker":
-        # Docker CSV-parses this argv element; literal quotes preserve a comma list.
-        argument = value if value == "all" else f'"device={value}"'
-        return GPUGrant(value, source, ("--gpus", argument))
 
     args = tuple(
         part
@@ -924,14 +903,12 @@ def resource_limit_plan(
         ("--memory", lambda: _resolve_memory(scope), "memory"),
         ("--pids-limit", _resolve_pids_limit, "pids"),
     ]
-    controllers = None
-    if runtime == "podman" and os.geteuid() != 0:
-        controllers = _available_controllers()
+    controllers = _available_controllers() if os.geteuid() != 0 else None
 
     plan: List[ResourceLimit] = []
     dropped: list[str] = []
     for flag, resolve, controller in flag_specs:
-        # None means the gate does not apply (docker, root, cgroup v1,
+        # None means the gate does not apply (root podman, cgroup v1,
         # unreadable slice): pass every flag, as before.
         applied = controllers is None or controller in controllers
         if not applied:
@@ -1029,7 +1006,7 @@ def keep_id_applies(runtime: str, user: str) -> bool:
     it (issue #384), so the two cannot drift into warning about a remap that
     will not happen, or staying silent about one that will.
     """
-    return runtime == "podman" and not is_root_container_user(user)
+    return not is_root_container_user(user)
 
 
 def base_run_args(
@@ -1055,7 +1032,7 @@ def base_run_args(
     - User and working directory
 
     Args:
-        runtime: Container runtime ('docker' or 'podman')
+        runtime: Container runtime ('podman')
         exec_mode: Whether running in exec mode
         user: Container user specification (e.g., 'developer' or '1000:1000')
         limits: The resource plan from :func:`resource_limit_plan`, so the
@@ -1064,7 +1041,7 @@ def base_run_args(
         gpu: The optional GPU grant plan announced by the caller.
 
     Returns:
-        List of base Docker/Podman arguments
+        List of base Podman arguments
     """
     args: List[str] = [runtime, "create"]
     # PID 1 init (tini): reap orphaned grandchildren and forward signals.
@@ -1095,7 +1072,7 @@ def base_run_args(
         # keep-id avoids podman's whole-rootfs chown on a cold image
         # (issue #351).
         args += ["--userns=keep-id"]
-    elif runtime == "podman":
+    else:
         # A root container user wants the *default* rootless map, and saying
         # so has to be explicit: omitting --userns does not select the
         # default, it defers to PODMAN_USERNS and then containers.conf's

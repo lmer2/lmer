@@ -40,15 +40,15 @@ labels = runtime.container_labels(
     platform_instance=os.environ["LMER_PLATFORM_INSTANCE"],
 )
 rc, cid, name = container_follow.create(
-    "docker",
-    ["docker", "create", *labels, "--name", runtime.container_name(slug, session),
+    "podman",
+    ["podman", "create", *labels, "--name", runtime.container_name(slug, session),
      "--cidfile", str(cid_file), "fake-image",
      "/bin/sh", "-c", os.environ["FAKE_SESSION_SCRIPT"]],
     cid_file, rename=lambda: runtime.container_name(slug, session, retry=True),
 )
 assert rc == 0, rc
 cli._record_platform_facts(container=dict(id=cid, name=name))
-sys.exit(container_follow.follow("docker", cid, started=False,
+sys.exit(container_follow.follow("podman", cid, started=False,
                                  interactive=sys.stdin.isatty(), name=name))
 """
 
@@ -94,11 +94,11 @@ def platform_root(tmp_path, monkeypatch, control):
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    shim = bin_dir / "docker"
+    shim = bin_dir / "podman"
     shim.write_text(f'#!/bin/sh\nexec {sys.executable} {FAKE} "$@"\n')
     shim.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv(runtime.RUNTIME_ENV, "docker")
+    monkeypatch.setenv(runtime.RUNTIME_ENV, "podman")
     container_follow._supports_sig_proxy.cache_clear()
     monkeypatch.setenv("FAKE_RUNTIME_STATE", str(tmp_path / "containers"))
     # Waits on files rather than sleeping, so nothing races a timer; exits with
@@ -254,9 +254,9 @@ def test_a_cli_container_is_never_touched(platform_root, config, tmp_path):
     labels = runtime.container_labels(
         repo_host=None, repo_project=None, run_slug=None, platform_session=None,
     )
-    subprocess.run(["docker", "create", *labels, "--cidfile", str(cid_file),
+    subprocess.run(["podman", "create", *labels, "--cidfile", str(cid_file),
                     "fake-image", "/bin/sh", "-c", "exit 0"], check=True)
-    subprocess.run(["docker", "start", cid_file.read_text()], check=True)
+    subprocess.run(["podman", "start", cid_file.read_text()], check=True)
 
     assert containers.discover() == []
     assert reattach.reattach_all(config=config) == []
@@ -286,7 +286,7 @@ def test_a_container_not_yet_started_is_neither_followed_nor_recorded(
         repo_host=None, repo_project=None, run_slug=None, platform_session="s-new",
         platform_instance=containers.platform_instance(),
     )
-    subprocess.run(["docker", "create", *labels, "--cidfile", str(cid_file),
+    subprocess.run(["podman", "create", *labels, "--cidfile", str(cid_file),
                     "fake-image", "/bin/sh", "-c", "exit 0"], check=True)
     [found] = containers.discover()
     assert not found.started and found.exit_code is None
@@ -318,9 +318,9 @@ def test_two_platforms_on_one_runtime_keep_to_their_own(platform_root, tmp_path,
         repo_host=None, repo_project=None, run_slug=None, platform_session="s-other",
         platform_instance="someone-elses-platform",
     )
-    subprocess.run(["docker", "create", *labels, "--cidfile", str(cid_file),
+    subprocess.run(["podman", "create", *labels, "--cidfile", str(cid_file),
                     "fake-image", "/bin/sh", "-c", "exit 3"], check=True)
-    subprocess.run(["docker", "start", cid_file.read_text()], check=True)
+    subprocess.run(["podman", "start", cid_file.read_text()], check=True)
     time.sleep(0.5)
     assert containers.discover() == []
     containers.stop_for_session("s-other")
@@ -334,7 +334,7 @@ def _labelled(tmp_path, session_id, script, *, instance=None):
         repo_host=None, repo_project=None, run_slug=None, platform_session=session_id,
         platform_instance=instance or containers.platform_instance(),
     )
-    subprocess.run(["docker", "create", *labels, "--cidfile", str(cid_file),
+    subprocess.run(["podman", "create", *labels, "--cidfile", str(cid_file),
                     "fake-image", "/bin/sh", "-c", script], check=True)
     return cid_file.read_text()
 
@@ -342,7 +342,7 @@ def _labelled(tmp_path, session_id, script, *, instance=None):
 def test_an_untracked_running_container_is_stopped(platform_root, config, tmp_path):
     """Its entry went (an exit whose stop failed, say); nothing will follow it."""
     cid = _labelled(tmp_path, "s-gone", "trap 'exit 0' TERM; while true; do sleep 0.1; done")
-    subprocess.run(["docker", "start", cid], check=True)
+    subprocess.run(["podman", "start", cid], check=True)
     assert reattach.reattach_all(config=config) == []
     assert wait_for(lambda: containers.discover() == [])
 
@@ -357,7 +357,7 @@ def test_the_output_of_a_container_that_exited_unwatched_reaches_the_log(
     log.write_text("before the restart\n")
     os.utime(log, (time.time() - 120, time.time() - 120))
     cid = _labelled(tmp_path, "s-quiet", "echo the reason it failed; exit 3")
-    subprocess.run(["docker", "start", cid], check=True)
+    subprocess.run(["podman", "start", cid], check=True)
     assert wait_for(lambda: not any(c.running for c in containers.discover()))
 
     [report] = reattach.reattach_all(config=config)
@@ -383,8 +383,8 @@ def _record(status, *, running, code=0):
 
 
 @pytest.mark.parametrize("reported", ["/lmer-chat-mr-389-ff2b", "lmer-chat-mr-389-ff2b"],
-                         ids=["docker", "podman"])
-def test_the_name_is_read_without_dockers_slash(platform_root, reported):
+                         ids=["leading-slash", "plain"])
+def test_the_name_is_read_without_a_leading_slash(platform_root, reported):
     record = {**_record("running", running=True), "Name": reported}
     assert containers._parse(record).name == "lmer-chat-mr-389-ff2b"
     assert containers._parse(_record("running", running=True)).name is None
@@ -403,7 +403,7 @@ def test_a_vanished_container_is_gone_and_an_unreadable_one_is_not(
     platform_root, tmp_path, monkeypatch
 ):
     cid = _labelled(tmp_path, "s-1", "sleep 30")
-    subprocess.run(["docker", "start", cid], check=True)
+    subprocess.run(["podman", "start", cid], check=True)
     monkeypatch.setenv("FAKE_RUNTIME_FAIL_INSPECT", "1")
     with pytest.raises(containers.DiscoveryError):
         containers.inspect_one(cid)  # still listed: unknown, not gone

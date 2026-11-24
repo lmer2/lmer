@@ -154,14 +154,12 @@ def build_image_local(
 ) -> int:
     """Build container image from local repo checkout (developer mode).
 
-    ``update_harnesses`` names harness install layers whose Docker cache
+    ``update_harnesses`` names harness install layers whose build cache
     should be busted (each maps to its registry ``cache_bust_arg``);
     ``update_claude`` is the legacy spelling for ``["claude"]``.
     """
     uid = os.getuid()
     gid = os.getgid()
-    # --cache-from only works with Docker; Podman caches layers automatically
-    cache_args = ["--cache-from", image] if Path(runtime).name == "docker" else []
     bust = set(update_harnesses or [])
     if update_claude:
         bust.add("claude")
@@ -170,7 +168,6 @@ def build_image_local(
         harness_args += ["--build-arg", f"{get_harness(name).cache_bust_arg}={int(time.time())}"]
     cmd = [
         runtime, "build",
-        *cache_args,
         *(["--pull"] if pull else []),
         "--build-arg", f"BUILD_UID={uid}",
         "--build-arg", f"BUILD_GID={gid}",
@@ -360,11 +357,11 @@ def build_image(
     Build the container image from a local Containerfile.
 
     Args:
-        runtime: Container runtime (docker/podman)
+        runtime: Container runtime ('podman')
         image: Image name to build
         repo_root: Path to repo checkout (None in installed mode)
         force: If True, delete existing image before building
-        pull: If True, pass --pull to docker build (refresh base image layers)
+        pull: If True, pass --pull to podman build (refresh base image layers)
         update_claude: If True, bust cache for the Claude Code install layer
             (legacy spelling for ``update_harnesses=["claude"]``)
         update_harnesses: Harness names whose install-layer cache to bust

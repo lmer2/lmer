@@ -91,8 +91,8 @@ class TestIntegration:
         # Should either succeed or fail gracefully if pre-commit not installed
         assert result.returncode == 0 or "not found" in result.stderr.decode()
 
-    def test_docker_files_valid(self, project_root):
-        """Test Docker configuration files are valid."""
+    def test_containerfile_valid(self, project_root):
+        """Test Containerfile configuration is valid."""
         containerfile = project_root / "Containerfile"
 
         assert containerfile.exists()

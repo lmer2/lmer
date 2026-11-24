@@ -33,9 +33,9 @@ class TestImageExists:
     def test_returns_true_when_image_found(self):
         with patch("lmer_cli.build.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(returncode=0)
-            assert image_exists("docker", "myimage:latest") is True
+            assert image_exists("podman", "myimage:latest") is True
             mock_run.assert_called_once_with(
-                ["docker", "image", "inspect", "myimage:latest"],
+                ["podman", "image", "inspect", "myimage:latest"],
                 capture_output=True,
                 timeout=30,
             )
@@ -43,12 +43,12 @@ class TestImageExists:
     def test_returns_false_when_image_not_found(self):
         with patch("lmer_cli.build.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(returncode=1)
-            assert image_exists("docker", "myimage:latest") is False
+            assert image_exists("podman", "myimage:latest") is False
 
     def test_returns_false_on_timeout(self):
         with patch("lmer_cli.build.subprocess.run") as mock_run:
-            mock_run.side_effect = subprocess.TimeoutExpired(cmd="docker", timeout=30)
-            assert image_exists("docker", "myimage:latest") is False
+            mock_run.side_effect = subprocess.TimeoutExpired(cmd="podman", timeout=30)
+            assert image_exists("podman", "myimage:latest") is False
 
     def test_uses_correct_runtime(self):
         with patch("lmer_cli.build.subprocess.run") as mock_run:
@@ -64,10 +64,11 @@ class TestBuildImageLocal:
         with patch("lmer_cli.build.subprocess.call", return_value=0) as mock_call, \
              patch("lmer_cli.build.os.getuid", return_value=1000), \
              patch("lmer_cli.build.os.getgid", return_value=1000):
-            build_image_local("docker", "myimage:fips", tmp_path)
+            build_image_local("podman", "myimage:fips", tmp_path)
             cmd = mock_call.call_args[0][0]
-            assert cmd[0] == "docker"
+            assert cmd[0] == "podman"
             assert cmd[1] == "build"
+            assert "--cache-from" not in cmd
             assert "--build-arg" in cmd
             assert "BUILD_UID=1000" in cmd
             assert "BUILD_GID=1000" in cmd
@@ -80,20 +81,20 @@ class TestBuildImageLocal:
         with patch("lmer_cli.build.subprocess.call", return_value=0) as mock_call, \
              patch("lmer_cli.build.os.getuid", return_value=1000), \
              patch("lmer_cli.build.os.getgid", return_value=1000):
-            build_image_local("docker", "myimage:fips", tmp_path)
+            build_image_local("podman", "myimage:fips", tmp_path)
             assert mock_call.call_args[1]["cwd"] == str(tmp_path)
 
     def test_returns_exit_code(self, tmp_path):
         with patch("lmer_cli.build.subprocess.call", return_value=1) as mock_call, \
              patch("lmer_cli.build.os.getuid", return_value=1000), \
              patch("lmer_cli.build.os.getgid", return_value=1000):
-            assert build_image_local("docker", "myimage:fips", tmp_path) == 1
+            assert build_image_local("podman", "myimage:fips", tmp_path) == 1
 
     def test_includes_pull_flag_by_default(self, tmp_path):
         with patch("lmer_cli.build.subprocess.call", return_value=0) as mock_call, \
              patch("lmer_cli.build.os.getuid", return_value=1000), \
              patch("lmer_cli.build.os.getgid", return_value=1000):
-            build_image_local("docker", "myimage:v1", tmp_path)
+            build_image_local("podman", "myimage:v1", tmp_path)
             cmd = mock_call.call_args[0][0]
             assert "--pull" in cmd
 
@@ -101,7 +102,7 @@ class TestBuildImageLocal:
         with patch("lmer_cli.build.subprocess.call", return_value=0) as mock_call, \
              patch("lmer_cli.build.os.getuid", return_value=1000), \
              patch("lmer_cli.build.os.getgid", return_value=1000):
-            build_image_local("docker", "myimage:v1", tmp_path, pull=False)
+            build_image_local("podman", "myimage:v1", tmp_path, pull=False)
             cmd = mock_call.call_args[0][0]
             assert "--pull" not in cmd
 
@@ -111,22 +112,22 @@ class TestPullImage:
 
     def test_requires_registry(self):
         """Should return error when no registry provided."""
-        result = pull_image("docker", "lmer")
+        result = pull_image("podman", "lmer")
         assert result == 1
 
     def test_custom_registry(self):
         with patch("lmer_cli.build.subprocess.call", return_value=0) as mock_call:
-            pull_image("docker", "myimage:fips", registry="my.registry.com/group/project")
+            pull_image("podman", "myimage:fips", registry="my.registry.com/group/project")
             calls = mock_call.call_args_list
-            assert calls[0][0][0] == ["docker", "pull", "my.registry.com/group/project:fips"]
+            assert calls[0][0][0] == ["podman", "pull", "my.registry.com/group/project:fips"]
 
     def test_tags_after_pull(self):
         with patch("lmer_cli.build.subprocess.call", return_value=0) as mock_call:
-            pull_image("docker", "myimage:fips", registry="my.registry.com/repo")
+            pull_image("podman", "myimage:fips", registry="my.registry.com/repo")
             calls = mock_call.call_args_list
             assert len(calls) == 2
             assert calls[1][0][0] == [
-                "docker", "tag",
+                "podman", "tag",
                 "my.registry.com/repo:fips",
                 "myimage:fips",
             ]
@@ -134,27 +135,27 @@ class TestPullImage:
     def test_skips_tag_when_names_match(self):
         """When image name matches registry image, no tag command needed."""
         with patch("lmer_cli.build.subprocess.call", return_value=0) as mock_call:
-            pull_image("docker", "my.registry.com/repo:latest", registry="my.registry.com/repo")
+            pull_image("podman", "my.registry.com/repo:latest", registry="my.registry.com/repo")
             calls = mock_call.call_args_list
             assert len(calls) == 1
 
     def test_returns_failure_on_pull_error(self):
         with patch("lmer_cli.build.subprocess.call", return_value=1):
-            assert pull_image("docker", "myimage:fips", registry="my.registry.com/repo") == 1
+            assert pull_image("podman", "myimage:fips", registry="my.registry.com/repo") == 1
 
     def test_pulls_with_tag_from_image_name(self):
         """When image has a tag, pull that tag from registry instead of :latest."""
         with patch("lmer_cli.build.subprocess.call", return_value=0) as mock_call:
-            pull_image("docker", "lmer:abc1234", registry="my.registry.com/repo")
+            pull_image("podman", "lmer:abc1234", registry="my.registry.com/repo")
             calls = mock_call.call_args_list
-            assert calls[0][0][0] == ["docker", "pull", "my.registry.com/repo:abc1234"]
+            assert calls[0][0][0] == ["podman", "pull", "my.registry.com/repo:abc1234"]
 
     def test_registry_port_not_confused_with_tag(self):
         """Registry port in image name should not be mistaken for a tag."""
         with patch("lmer_cli.build.subprocess.call", return_value=0) as mock_call:
-            pull_image("docker", "registry.example.com:5000/lmer", registry="my.registry.com/repo")
+            pull_image("podman", "registry.example.com:5000/lmer", registry="my.registry.com/repo")
             calls = mock_call.call_args_list
-            assert calls[0][0][0] == ["docker", "pull", "my.registry.com/repo:latest"]
+            assert calls[0][0][0] == ["podman", "pull", "my.registry.com/repo:latest"]
 
 
 class TestResolveImageTag:
@@ -265,7 +266,7 @@ class TestDevImageInputCoverage:
             path.write_text("x")
         mounted_hosts = [
             a.split(":", 1)[0]
-            for a in build_global_mount("docker", tmp_path)
+            for a in build_global_mount("podman", tmp_path)
             if a != "-v"
         ]
         mounted_rels = {str(Path(m).relative_to(tmp_path)) for m in mounted_hosts}
@@ -333,14 +334,14 @@ class TestEnsureImage:
 
     def test_returns_available_when_image_already_exists(self):
         with patch("lmer_cli.build.image_exists", return_value=True) as mock_exists:
-            assert ensure_image("docker", "myimage:fips", None).available is True
+            assert ensure_image("podman", "myimage:fips", None).available is True
             mock_exists.assert_called_once()
 
     def test_does_not_build_or_pull_when_image_exists(self):
         with patch("lmer_cli.build.image_exists", return_value=True), \
              patch("lmer_cli.build.build_image_local") as mock_build, \
              patch("lmer_cli.build.pull_image") as mock_pull:
-            ensure_image("docker", "myimage:fips", Path("/repo"))
+            ensure_image("podman", "myimage:fips", Path("/repo"))
             mock_build.assert_not_called()
             mock_pull.assert_not_called()
 
@@ -348,8 +349,8 @@ class TestEnsureImage:
         (tmp_path / "Containerfile").touch()
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch("lmer_cli.build.build_image_local", return_value=0) as mock_build:
-            assert ensure_image("docker", "myimage:fips", tmp_path).available is True
-            mock_build.assert_called_once_with("docker", "myimage:fips", tmp_path)
+            assert ensure_image("podman", "myimage:fips", tmp_path).available is True
+            mock_build.assert_called_once_with("podman", "myimage:fips", tmp_path)
 
     def test_pulls_from_registry_when_no_containerfile(self, tmp_path):
         """When repo_root exists but has no Containerfile, pull from registry."""
@@ -357,7 +358,7 @@ class TestEnsureImage:
              patch("lmer_cli.build.build_image_local") as mock_build, \
              patch("lmer_cli.build.pull_image", return_value=0) as mock_pull, \
              patch.dict("os.environ", {"LMER_REGISTRY": "my.registry.com/repo"}):
-            assert ensure_image("docker", "myimage:fips", tmp_path).available is True
+            assert ensure_image("podman", "myimage:fips", tmp_path).available is True
             mock_build.assert_not_called()
             mock_pull.assert_called_once()
 
@@ -366,51 +367,51 @@ class TestEnsureImage:
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch("lmer_cli.build.pull_image", return_value=0) as mock_pull, \
              patch.dict("os.environ", {"LMER_REGISTRY": "my.registry.com/repo"}):
-            assert ensure_image("docker", "myimage:fips", None).available is True
+            assert ensure_image("podman", "myimage:fips", None).available is True
             mock_pull.assert_called_once()
 
     def test_pull_uses_custom_registry(self):
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch("lmer_cli.build.pull_image", return_value=0) as mock_pull, \
              patch.dict("os.environ", {"LMER_REGISTRY": "custom.reg.io/foo/bar"}):
-            assert ensure_image("docker", "myimage:fips", None).available is True
-            mock_pull.assert_called_once_with("docker", "myimage:fips", "custom.reg.io/foo/bar")
+            assert ensure_image("podman", "myimage:fips", None).available is True
+            mock_pull.assert_called_once_with("podman", "myimage:fips", "custom.reg.io/foo/bar")
 
     def test_returns_false_when_pull_fails(self):
         """When registry pull fails, return False."""
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch("lmer_cli.build.pull_image", return_value=1), \
              patch.dict("os.environ", {"LMER_REGISTRY": "my.registry.com/repo"}):
-            assert ensure_image("docker", "myimage:fips", None).available is False
+            assert ensure_image("podman", "myimage:fips", None).available is False
 
     def test_pull_uses_default_registry_when_lmer_registry_unset(self):
         """Without LMER_REGISTRY, fall back to the project's default GHCR registry."""
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch("lmer_cli.build.pull_image", return_value=0) as mock_pull, \
              patch.dict("os.environ", {}, clear=True):
-            assert ensure_image("docker", "myimage:fips", None).available is True
-            mock_pull.assert_called_once_with("docker", "myimage:fips", "ghcr.io/lmer2/lmer")
+            assert ensure_image("podman", "myimage:fips", None).available is True
+            mock_pull.assert_called_once_with("podman", "myimage:fips", "ghcr.io/lmer2/lmer")
 
     def test_respects_skip_build_flag(self):
         with patch("lmer_cli.build.image_exists", return_value=False):
-            assert ensure_image("docker", "myimage:fips", Path("/repo"), skip_build=True).available is False
+            assert ensure_image("podman", "myimage:fips", Path("/repo"), skip_build=True).available is False
 
     def test_respects_lmer_no_auto_build_env(self):
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch.dict("os.environ", {"LMER_NO_AUTO_BUILD": "1"}):
-            assert ensure_image("docker", "myimage:fips", Path("/repo")).available is False
+            assert ensure_image("podman", "myimage:fips", Path("/repo")).available is False
 
     def test_returns_false_on_build_failure(self, tmp_path):
         (tmp_path / "Containerfile").touch()
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch("lmer_cli.build.build_image_local", return_value=1):
-            assert ensure_image("docker", "myimage:fips", tmp_path).available is False
+            assert ensure_image("podman", "myimage:fips", tmp_path).available is False
 
     def test_returns_false_on_pull_failure(self):
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch("lmer_cli.build.pull_image", return_value=1), \
              patch.dict("os.environ", {"LMER_REGISTRY": "my.registry.com/repo"}):
-            assert ensure_image("docker", "myimage:fips", None).available is False
+            assert ensure_image("podman", "myimage:fips", None).available is False
 
     # --- materialized: did THIS call create the local image? (issue #351)
     # It is what gates the cold-keep-id-remap launch notice, so each arm of
@@ -448,7 +449,7 @@ class TestBuildImage:
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch("lmer_cli.build.build_image_local", return_value=0) as mock_build, \
              patch("lmer_cli.build.delete_image") as mock_delete:
-            assert build_image("docker", "img:v1", tmp_path) is True
+            assert build_image("podman", "img:v1", tmp_path) is True
             mock_build.assert_called_once()
             mock_delete.assert_not_called()
 
@@ -457,15 +458,15 @@ class TestBuildImage:
         with patch("lmer_cli.build.image_exists", return_value=True), \
              patch("lmer_cli.build.delete_image", return_value=True) as mock_delete, \
              patch("lmer_cli.build.build_image_local", return_value=0):
-            assert build_image("docker", "img:v1", tmp_path, force=True) is True
-            mock_delete.assert_called_once_with("docker", "img:v1")
+            assert build_image("podman", "img:v1", tmp_path, force=True) is True
+            mock_delete.assert_called_once_with("podman", "img:v1")
 
     def test_no_force_skips_delete(self, tmp_path):
         (tmp_path / "Containerfile").touch()
         with patch("lmer_cli.build.image_exists", return_value=True), \
              patch("lmer_cli.build.delete_image") as mock_delete, \
              patch("lmer_cli.build.build_image_local", return_value=0):
-            assert build_image("docker", "img:v1", tmp_path) is True
+            assert build_image("podman", "img:v1", tmp_path) is True
             mock_delete.assert_not_called()
 
     def test_force_delete_failure_returns_false(self, tmp_path):
@@ -473,16 +474,16 @@ class TestBuildImage:
         with patch("lmer_cli.build.image_exists", return_value=True), \
              patch("lmer_cli.build.delete_image", return_value=False), \
              patch("lmer_cli.build.build_image_local") as mock_build:
-            assert build_image("docker", "img:v1", tmp_path, force=True) is False
+            assert build_image("podman", "img:v1", tmp_path, force=True) is False
             mock_build.assert_not_called()
 
     def test_passes_pull_true_by_default(self, tmp_path):
         (tmp_path / "Containerfile").touch()
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch("lmer_cli.build.build_image_local", return_value=0) as mock_build:
-            build_image("docker", "img:v1", tmp_path)
+            build_image("podman", "img:v1", tmp_path)
             mock_build.assert_called_once_with(
-                "docker", "img:v1", tmp_path, pull=True,
+                "podman", "img:v1", tmp_path, pull=True,
                 update_claude=False, update_harnesses=None,
             )
 
@@ -490,21 +491,21 @@ class TestBuildImage:
         (tmp_path / "Containerfile").touch()
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch("lmer_cli.build.build_image_local", return_value=0) as mock_build:
-            build_image("docker", "img:v1", tmp_path, pull=False)
+            build_image("podman", "img:v1", tmp_path, pull=False)
             mock_build.assert_called_once_with(
-                "docker", "img:v1", tmp_path, pull=False,
+                "podman", "img:v1", tmp_path, pull=False,
                 update_claude=False, update_harnesses=None,
             )
 
     def test_returns_false_when_no_containerfile(self, tmp_path):
         with patch("lmer_cli.build.image_exists", return_value=False):
-            assert build_image("docker", "img:v1", tmp_path) is False
+            assert build_image("podman", "img:v1", tmp_path) is False
 
     def test_returns_false_on_build_failure(self, tmp_path):
         (tmp_path / "Containerfile").touch()
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch("lmer_cli.build.build_image_local", return_value=1):
-            assert build_image("docker", "img:v1", tmp_path) is False
+            assert build_image("podman", "img:v1", tmp_path) is False
 
 
 class TestBuildProvenance:
@@ -514,7 +515,7 @@ class TestBuildProvenance:
     def test_local_build_passes_commit_build_arg(self, tmp_path):
         with patch("lmer_cli.build.subprocess.call", return_value=0) as mock_call, \
              patch("lmer_cli.build._build_provenance", return_value="abc1234 (feat/x) built=T"):
-            build_image_local("docker", "myimage:abc1234", tmp_path)
+            build_image_local("podman", "myimage:abc1234", tmp_path)
             cmd = mock_call.call_args[0][0]
         assert "--build-arg" in cmd
         assert "LMER_BUILD_COMMIT=abc1234 (feat/x) built=T" in cmd

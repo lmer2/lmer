@@ -73,7 +73,6 @@ import os
 import re
 import secrets
 import stat
-import subprocess
 import threading
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
@@ -134,8 +133,7 @@ __all__ = [
     "ConfigError", "PlatformConfig", "CONFIG_FILENAME", "SECRET_FILENAME",
     "DEFAULT_BIND_ADDRESS", "DEFAULT_BIND_PORT", "ENV_REPO_URL",
     "ENV_WORK_REPO_FORGE", "WORK_REPO_FORGE_NONE", "WORK_REPO_FORGE_VALUES",
-    "ENV_CONTAINER_URL", "PODMAN_HOST_ALIAS", "DOCKER_BRIDGE_NETWORK",
-    "DOCKER_BRIDGE_INTERFACE", "ContainerReach", "config_path",
+    "ENV_CONTAINER_URL", "PODMAN_HOST_ALIAS", "ContainerReach", "config_path",
     "load", "save", "read_secret", "ensure_secret", "active_secret",
     "ASSISTANT_CREDENTIAL_FILENAME", "assistant_credential_path",
     "CONNECTORS_DIRNAME", "connectors_dir", "connector_path",
@@ -649,30 +647,8 @@ WORK_REPO_FORGE_NONE = "none"
 WORK_REPO_FORGE_VALUES = (FORGE_GITLAB, FORGE_GITHUB, WORK_REPO_FORGE_NONE)
 
 #: The name podman puts in every container's ``/etc/hosts`` for the machine it
-#: runs on, under both root and rootless. Podman-only on purpose: docker
-#: resolves ``host.docker.internal`` on Docker Desktop but not on Linux unless
-#: the run is given ``--add-host=host.docker.internal:host-gateway``, and
-#: :func:`lmer_cli.runtime.base_run_args` passes no such flag — so on a docker
-#: host there is no *name* for the host. There is an address, and
-#: :func:`_docker_bridge_gateway` derives it; what neither does is invent a
-#: hostname and hope it resolves.
+#: runs on, under both root and rootless.
 PODMAN_HOST_ALIAS = "host.containers.internal"
-
-#: The docker network whose gateway *is* this host, seen from inside a container:
-#: ``lmer_cli.runtime.base_run_args`` passes no ``--network``, so every session
-#: docker starts for us lands on the default bridge.
-DOCKER_BRIDGE_NETWORK = "bridge"
-#: The interface that bridge is normally built on, read only when the daemon
-#: itself cannot be asked — see :func:`_docker_bridge_gateway` for why that is
-#: the second probe and not the first.
-DOCKER_BRIDGE_INTERFACE = "docker0"
-#: ``--format`` for ``docker network inspect``: one gateway per IPAM entry, which
-#: is one line on a v4-only bridge and two when the daemon has ip6tables on.
-DOCKER_GATEWAY_FORMAT = "{{range .IPAM.Config}}{{.Gateway}}\n{{end}}"
-#: Long enough for a round-trip to a local daemon socket, short enough that a
-#: wedged docker cannot stall an assistant start. Waiting longer buys nothing:
-#: the probe answering nothing is a supported outcome, not an error to avoid.
-DOCKER_PROBE_TIMEOUT_SECONDS = 5
 
 
 class ConfigError(RuntimeError):
@@ -2803,142 +2779,12 @@ def _detected_runtime() -> Optional[str]:
     """The container runtime ``lmer`` will use, or ``None`` when there is none.
 
     Through :func:`lmer_cli.runtime.detect_runtime` so this cannot disagree with
-    the process that is about to start the container — including its preference
-    order, which is what makes "docker is installed too" answer docker here as
-    well as there.
+    the process that is about to start the container.
     """
     try:
         return detect_runtime()
     except RuntimeErrorDetect:
         return None
-
-
-def _probe_output(args: list[str]) -> str:
-    """The stdout of a short host command, or ``""`` when it could not be run.
-
-    Never raises and never logs above debug: every caller has a supported
-    fall-through for "no answer", and a host with no docker CLI is not a fault
-    worth a warning — it is the ordinary case on a podman box.
-    """
-    try:
-        result = subprocess.run(
-            args,
-            capture_output=True,
-            text=True,
-            timeout=DOCKER_PROBE_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.debug("platform_gateway_probe_unavailable cmd=%s error=%s", args[0], exc)
-        return ""
-    if result.returncode != 0:
-        logger.debug(
-            "platform_gateway_probe_refused cmd=%s rc=%d stderr=%s",
-            args[0], result.returncode, (result.stderr or "").strip()[:200],
-        )
-        return ""
-    return result.stdout or ""
-
-
-def _usable_gateway(text: str) -> Optional[str]:
-    """The first token in *text* that is an address a container could dial.
-
-    Reuses :func:`_address_kind` rather than re-deciding what counts, so the
-    address this hands to a container is filtered by the same rule that refuses
-    to hand over a bind address: ``0.0.0.0`` and ``127.0.0.1`` are rejected here
-    for the reasons stated there.
-
-    IPv4 only, and that is a statement about what is being derived rather than a
-    limitation to apologise for: docker's default bridge is v4 unless the daemon
-    has ip6tables enabled, so a v6 gateway read out of an IPAM config is exactly
-    the address-with-no-route this module exists not to invent.
-    """
-    for token in text.split():
-        try:
-            parsed = ipaddress.ip_address(token.strip().strip(",").strip("[]"))
-        except ValueError:
-            continue
-        if parsed.version == 4 and _address_kind(str(parsed)) == "routable":
-            return str(parsed)
-    return None
-
-
-def _interface_gateway(text: str) -> Optional[str]:
-    """The address out of ``ip -4 -oneline addr show`` output.
-
-    Not the same scan as an IPAM config gets: this line also carries the
-    interface's *broadcast* address, which parses as a perfectly good routable
-    IPv4 and is not a destination. So the ``inet`` token is located and the one
-    after it taken, rather than the first thing on the line that looks like an
-    address.
-    """
-    tokens = text.split()
-    for index, token in enumerate(tokens[:-1]):
-        if token == "inet":
-            return _usable_gateway(tokens[index + 1].split("/")[0])
-    return None
-
-
-def _docker_bridge_gateway(*, run=None) -> Optional[str]:
-    """The default bridge's gateway — this host, as a container of it can dial it.
-
-    Two probes, in this order, first usable answer winning:
-
-    1. ``docker network inspect bridge`` for the gateway in its IPAM config. The
-       daemon's own answer, so it holds on a host whose ``daemon.json`` moved the
-       subnet (``bip``, ``default-address-pools``) where a hardcoded
-       ``172.17.0.1`` would be confidently wrong — and it is the same daemon that
-       will start the session. A zero exit also proves the daemon is *running*,
-       which the CLI being on ``PATH`` does not.
-    2. ``ip -4 -oneline addr show docker0`` for the interface's own address.
-       Consulted only when (1) answered nothing, and the order is not
-       interchangeable: a daemon told to use a different bridge (``-b br0``) can
-       leave a docker0 whose address is not the gateway, so the authoritative
-       answer has to be asked first. What this second probe covers is the reverse
-       case — the bridge is up and the CLI cannot reach the daemon's socket (the
-       caller is not in the ``docker`` group, ``DOCKER_HOST`` points elsewhere).
-
-    ``None`` when neither answers, and that is a supported outcome rather than a
-    failure: :func:`container_base_url` falls through to saying it has no URL. A
-    derivation that guessed here would hand a session an address nothing is
-    listening on, which is worse than the honest "there isn't one".
-
-    Not memoized, deliberately. Both call sites are cold — the assistant's
-    environment is written once per start
-    (``assistant._prepare_environment``), and the supervision report is built at
-    daemon boot and once per start attempt, never per tick, because the loop's
-    steady state blocks on the assistant's exit and builds no report. That is a
-    handful of subprocesses per daemon lifetime, while a memo would survive a
-    ``systemctl restart docker`` that moved the subnet and keep serving an
-    address that had stopped working.
-
-    *run* is a seam for tests, for the same reason *runtime* is one in
-    :func:`container_base_url`: what this derives has to be assertable on a host
-    with no docker at all, which is most CI.
-    """
-    execute = run or _probe_output
-    for args, parse in (
-        (
-            ["docker", "network", "inspect", DOCKER_BRIDGE_NETWORK,
-             "--format", DOCKER_GATEWAY_FORMAT],
-            _usable_gateway,
-        ),
-        (
-            ["ip", "-4", "-oneline", "addr", "show", DOCKER_BRIDGE_INTERFACE],
-            _interface_gateway,
-        ),
-    ):
-        found = parse(execute(args) or "")
-        if found:
-            logger.debug(
-                "platform_bridge_gateway address=%s via=%s", found, args[0]
-            )
-            return found
-    logger.warning(
-        "platform_bridge_gateway_unknown network=%s interface=%s — a wildcard "
-        "bind could not be turned into a URL a container can dial",
-        DOCKER_BRIDGE_NETWORK, DOCKER_BRIDGE_INTERFACE,
-    )
-    return None
 
 
 def _unreachable_reason(
@@ -2965,23 +2811,7 @@ def _unreachable_reason(
             f"the platform is bound to {config.bind_address!r}, which inside a "
             "container is the container's own loopback rather than this host"
         )
-    if runtime == "docker" and kind == "wildcard":
-        # The bind is fine; only the derivation failed. Saying "docker resolves
-        # no host-gateway name" here would send an operator after the wrong
-        # thing — a wildcard bind on docker is the case that now works.
-        gateway = (
-            "this host's container runtime is docker and the default "
-            f"{DOCKER_BRIDGE_NETWORK} network's gateway could not be determined "
-            f"(neither docker network inspect nor the {DOCKER_BRIDGE_INTERFACE} "
-            "interface named an address), so there is nothing to hand over"
-        )
-    elif runtime == "docker":
-        gateway = (
-            "this host's container runtime is docker, which resolves no "
-            "host-gateway name on Linux unless the run is given "
-            "--add-host=host.docker.internal:host-gateway — and lmer passes none"
-        )
-    elif runtime:
+    if runtime:
         gateway = (
             f"this host's container runtime is {runtime}, which this build knows "
             f"no host-gateway name for (only podman's {PODMAN_HOST_ALIAS})"
@@ -3034,35 +2864,17 @@ def container_base_url(
     ``127.0.0.1``, which inside a container is the container's own loopback, and
     the usual alternative is ``0.0.0.0``, which is not a destination at all.
 
-    Four rules, in order:
+    Three rules, in order:
 
     1. :data:`ENV_CONTAINER_URL`, when the operator set one. Their network beats
        any derivation — see :func:`_override_reach` for the two shapes still
        refused.
     2. A **routable** bind address, used as-is. If the daemon is on a LAN address
        the container is on the same network and needs no gateway.
-    3. A **wildcard** bind on docker: the default bridge's gateway, read from the
-       runtime by :func:`_docker_bridge_gateway`. A socket on ``0.0.0.0`` is
-       listening on that gateway address too, so this is a route that exists —
-       verified from a stock container on a stock bridge host, where the gateway
-       answered ``401`` from ``/api/health`` (2026-07-28). Only the knowledge was
-       missing, so a docker host with the usual bind now needs no configuration
-       at all.
-    4. Otherwise the runtime's host-gateway name, which exists for podman
-       (:data:`PODMAN_HOST_ALIAS`) and not for docker as ``lmer`` runs it.
-
-    Rule 3 is deliberately **not** extended to a loopback bind, which is the
-    default: the gateway address reaches this host, and a socket bound to ``lo``
-    is not on it, so a URL derived there would be a connection refused rather
-    than a service. That is the failure an operator hits first, and it stays a
-    stated reason instead of becoming a URL.
-
-    Rule 4 is a claim about *naming* the host, not proof of a route: podman's
-    alias is present in every container it starts, but whether it reaches a
-    service bound to the host's **loopback** depends on the network mode
-    (rootless pasta maps the gateway to host loopback; a rootful bridge does
-    not). A wildcard bind removes that question, which is why the reason text
-    for a docker host leads with the bind rather than with the runtime.
+    3. Podman's host-gateway name (:data:`PODMAN_HOST_ALIAS`), which Podman puts
+       in every container's ``/etc/hosts`` (whether rootless pasta maps it to
+       host loopback depends on network mode; a wildcard bind removes that
+       question).
 
     *runtime* is a parameter so a caller — and a test — can ask about a runtime
     other than this host's. Left unset it is detected, so the answer describes
@@ -3077,13 +2889,6 @@ def container_base_url(
         return ContainerReach(url=config.base_url, source="bind")
 
     detected = runtime if runtime is not None else _detected_runtime()
-    if detected == "docker" and kind == "wildcard":
-        gateway = _docker_bridge_gateway()
-        if gateway:
-            return ContainerReach(
-                url=f"http://{gateway}:{config.bind_port}",
-                source="bridge-gateway",
-            )
     if detected == "podman":
         return ContainerReach(
             url=f"http://{PODMAN_HOST_ALIAS}:{config.bind_port}",

@@ -47,20 +47,26 @@ class TestDetectRuntime:
     def _no_override(self, monkeypatch):
         monkeypatch.delenv("LMER_CONTAINER_RUNTIME", raising=False)
 
-    def test_override_picks_podman_when_both_available(self, monkeypatch):
+    def test_override_picks_podman(self, monkeypatch):
         monkeypatch.setenv("LMER_CONTAINER_RUNTIME", "podman")
         with patch("shutil.which", return_value="/usr/bin/runtime"):
             assert detect_runtime() == "podman"
 
     def test_override_is_case_and_whitespace_insensitive(self, monkeypatch):
-        monkeypatch.setenv("LMER_CONTAINER_RUNTIME", " Docker ")
+        monkeypatch.setenv("LMER_CONTAINER_RUNTIME", " PodMan ")
         with patch("shutil.which", return_value="/usr/bin/runtime"):
-            assert detect_runtime() == "docker"
+            assert detect_runtime() == "podman"
 
     def test_empty_override_falls_back_to_detection(self, monkeypatch):
         monkeypatch.setenv("LMER_CONTAINER_RUNTIME", "")
+        with patch("shutil.which", return_value="/usr/bin/podman"):
+            assert detect_runtime() == "podman"
+
+    def test_override_rejects_docker(self, monkeypatch):
+        monkeypatch.setenv("LMER_CONTAINER_RUNTIME", " Docker ")
         with patch("shutil.which", return_value="/usr/bin/runtime"):
-            assert detect_runtime() == "docker"
+            with pytest.raises(RuntimeErrorDetect, match="Docker support was removed"):
+                detect_runtime()
 
     def test_override_rejects_unknown_runtime(self, monkeypatch):
         monkeypatch.setenv("LMER_CONTAINER_RUNTIME", "nerdctl")
@@ -100,28 +106,23 @@ class TestDetectRuntime:
         assert seen["runtime"] == "podman"
         assert "LMER_CONTAINER_RUNTIME" not in os.environ
 
-    def test_detect_docker_when_available(self):
-        """Test Docker is detected when available"""
-        with patch("shutil.which") as mock_which:
-            mock_which.side_effect = lambda x: "/usr/bin/docker" if x == "docker" else None
-            assert detect_runtime() == "docker"
-
-    def test_detect_podman_when_docker_not_available(self):
-        """Test Podman is detected when Docker not available"""
+    def test_detect_podman_when_available(self):
+        """Test Podman is detected when available"""
         with patch("shutil.which") as mock_which:
             mock_which.side_effect = lambda x: "/usr/bin/podman" if x == "podman" else None
             assert detect_runtime() == "podman"
 
-    def test_prefers_docker_over_podman(self):
-        """Test Docker is preferred when both available"""
+    def test_ignores_docker_when_podman_absent(self):
+        """Docker alone on PATH is ignored; Podman is required."""
         with patch("shutil.which") as mock_which:
-            mock_which.return_value = "/usr/bin/runtime"  # Both available
-            assert detect_runtime() == "docker"
+            mock_which.side_effect = lambda x: "/usr/bin/docker" if x == "docker" else None
+            with pytest.raises(RuntimeErrorDetect, match="Podman not found"):
+                detect_runtime()
 
     def test_raises_when_no_runtime_available(self):
-        """Test exception raised when neither runtime available"""
+        """Test exception raised when Podman is unavailable"""
         with patch("shutil.which", return_value=None):
-            with pytest.raises(RuntimeErrorDetect, match="Neither Docker nor Podman"):
+            with pytest.raises(RuntimeErrorDetect, match="Podman not found"):
                 detect_runtime()
 
 
@@ -261,8 +262,8 @@ class TestBaseRunArgs:
             lambda: {"cpu", "memory", "pids", "io", "cpuset"},
         )
 
-    def test_base_args_docker(self):
-        """Test base args for Docker"""
+    def test_base_args_podman(self):
+        """Test base args for Podman"""
         # Isolate the resource-limit overrides from the ambient environment
         # (they may be exported from a developer's .env / host into the dev
         # container) so the default assertions below are deterministic. See
@@ -271,13 +272,13 @@ class TestBaseRunArgs:
             os.environ.pop("LMER_PIDS_LIMIT", None)
             os.environ.pop("LMER_CPUS", None)
             os.environ.pop("LMER_MEMORY", None)
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
 
-        assert args[:2] == ["docker", "create"]
+        assert args[:2] == ["podman", "create"]
         # Detached (#444): the follower reads the exit code and removes the
         # container, so --rm would race the code away.
         assert "--rm" not in args
-        # Detach keys belong to the attaching client; docker's create rejects them.
+        # Detach keys belong to the attaching client (`start`/`attach`), not `create`.
         assert "--detach-keys" not in args
         # PID 1 init: reaps zombies now that clone_and_exec.py keeps the
         # runner as a child (session-end backstop) instead of exec'ing it.
@@ -314,17 +315,12 @@ class TestBaseRunArgs:
         for user in ("0:0", "0", "root", "root:root"):
             args = base_run_args("podman", False, user)
             assert "--userns=keep-id" not in args, user
+            assert "--userns=host" in args, user
             assert args[args.index("--user") + 1] == user
-
-    def test_base_args_docker_no_userns(self):
-        """Test Docker args don't include --userns=keep-id"""
-        args = base_run_args("docker", False, "developer")
-
-        assert "--userns=keep-id" not in args
 
     def test_base_args_with_different_user(self):
         """Test base args with custom user"""
-        args = base_run_args("docker", False, "1000:1000")
+        args = base_run_args("podman", False, "1000:1000")
 
         user_idx = args.index("--user")
         assert args[user_idx + 1] == "1000:1000"
@@ -332,55 +328,55 @@ class TestBaseRunArgs:
     def test_base_args_includes_tty_when_stdin_is_tty(self):
         """Test TTY flags included when stdin is TTY"""
         with patch.object(sys.stdin, "isatty", return_value=True):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert "-it" in args
 
     def test_base_args_no_tty_when_stdin_not_tty(self):
         """Test no TTY flags when stdin is not TTY"""
         with patch.object(sys.stdin, "isatty", return_value=False):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert "-it" not in args
 
     def test_base_args_honors_pids_limit_override(self):
         """LMER_PIDS_LIMIT overrides the --pids-limit value in base args."""
         with patch.dict(os.environ, {"LMER_PIDS_LIMIT": "4096"}):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert args[args.index("--pids-limit") + 1] == "4096"
 
     def test_base_args_invalid_pids_limit_falls_back_to_default(self):
         """An invalid LMER_PIDS_LIMIT leaves the default cap in place."""
         with patch.dict(os.environ, {"LMER_PIDS_LIMIT": "0"}):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert args[args.index("--pids-limit") + 1] == DEFAULT_PIDS_LIMIT
 
     def test_base_args_honors_cpus_override(self):
         """LMER_CPUS overrides the --cpus value in base args."""
         with patch.dict(os.environ, {"LMER_CPUS": "8"}):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert args[args.index("--cpus") + 1] == "8"
 
     def test_base_args_invalid_cpus_falls_back_to_default(self):
         """An invalid LMER_CPUS leaves the default CPU bound in place."""
         with patch.dict(os.environ, {"LMER_CPUS": "all"}):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert args[args.index("--cpus") + 1] == DEFAULT_CPUS
 
     def test_base_args_honors_memory_override(self):
         """LMER_MEMORY overrides the --memory value in base args."""
         with patch.dict(os.environ, {"LMER_MEMORY": "8g"}):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert args[args.index("--memory") + 1] == "8g"
 
     def test_base_args_invalid_memory_falls_back_to_default(self):
         """An invalid LMER_MEMORY leaves the default memory bound in place."""
         with patch.dict(os.environ, {"LMER_MEMORY": "lots"}):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert args[args.index("--memory") + 1] == DEFAULT_MEMORY
 
     def test_base_args_use_the_announced_gpu_plan(self):
-        grant = GPUGrant("0", "LMER_GPU", ("--gpus", "device=0"))
-        args = base_run_args("docker", False, "developer", gpu=grant)
-        assert args[args.index("--gpus") + 1] == "device=0"
+        grant = GPUGrant("0", "LMER_GPU", ("--device", "nvidia.com/gpu=0"))
+        args = base_run_args("podman", False, "developer", gpu=grant)
+        assert args[args.index("--device") + 1] == "nvidia.com/gpu=0"
 
 
 class TestResolvePidsLimit:
@@ -705,30 +701,8 @@ class TestGpuGrantPlan:
     def test_disabled_request_never_reads_runtime_metadata(self):
         with patch.dict(os.environ, {}, clear=True):
             with patch("lmer_cli.runtime.subprocess.run") as run:
-                assert gpu_grant_plan("docker") == GPUGrant(None, "default")
+                assert gpu_grant_plan("podman") == GPUGrant(None, "default")
         run.assert_not_called()
-
-    def test_docker_all_uses_the_native_flag(self):
-        info = subprocess.CompletedProcess([], 0, '{"runc": {}, "nvidia": {}}', "")
-        with patch.dict(os.environ, {"LMER_GPU": "all"}, clear=True):
-            with patch("lmer_cli.runtime.subprocess.run", return_value=info) as run:
-                grant = gpu_grant_plan("docker")
-        assert grant == GPUGrant("all", "LMER_GPU", ("--gpus", "all"))
-        run.assert_called_once_with(
-            ["docker", "info", "--format", "{{json .Runtimes}}"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-
-    def test_docker_device_list_survives_csv_decoding(self):
-        info = subprocess.CompletedProcess([], 0, '{"nvidia": {}}', "")
-        with patch.dict(os.environ, {"LMER_GPU": "0,1"}, clear=True):
-            with patch("lmer_cli.runtime.subprocess.run", return_value=info):
-                grant = gpu_grant_plan("docker")
-        options = next(csv.reader([grant.args[1]]))
-        device_option = next(option for option in options if option.startswith("device="))
-        assert device_option.removeprefix("device=").split(",") == ["0", "1"]
 
     def test_podman_uses_one_cdi_selector_per_device(self):
         info = subprocess.CompletedProcess(
@@ -782,24 +756,15 @@ class TestGpuGrantPlan:
         assert grant.value is None
         assert "launching without GPU access" in capsys.readouterr().out
 
-    @pytest.mark.parametrize(
-        ("runtime", "stdout", "expected"),
-        [
-            ("docker", '{"runc": {}}', "nvidia runtime"),
-            ("podman", '{"host":{"discoveredDevices":[]}}', "CDI device"),
-        ],
-    )
-    def test_missing_support_drops_the_grant_with_remediation(
-        self, runtime, stdout, expected, capsys
-    ):
-        info = subprocess.CompletedProcess([], 0, stdout, "")
+    def test_missing_support_drops_the_grant_with_remediation(self, capsys):
+        info = subprocess.CompletedProcess([], 0, '{"host":{"discoveredDevices":[]}}', "")
         with patch.dict(os.environ, {"LMER_GPU": "0"}, clear=True):
             with patch("lmer_cli.runtime.subprocess.run", return_value=info):
-                grant = gpu_grant_plan(runtime)
+                grant = gpu_grant_plan("podman")
         assert grant.value is None and grant.args == ()
         assert grant.source == "LMER_GPU; unsupported"
         out = capsys.readouterr().out
-        assert expected in out
+        assert "CDI device" in out
         assert "launching without GPU access" in out
         assert "NVIDIA" in out
 
@@ -807,9 +772,9 @@ class TestGpuGrantPlan:
         info = subprocess.CompletedProcess([], 1, "", "daemon unavailable")
         with patch.dict(os.environ, {"LMER_GPU": "all"}, clear=True):
             with patch("lmer_cli.runtime.subprocess.run", return_value=info):
-                grant = gpu_grant_plan("docker")
+                grant = gpu_grant_plan("podman")
         assert grant.value is None
-        assert "docker info exited 1" in capsys.readouterr().out
+        assert "podman info exited 1" in capsys.readouterr().out
 
     def test_malformed_metadata_drops_the_grant(self, capsys):
         info = subprocess.CompletedProcess([], 0, "not-json", "")
@@ -1065,17 +1030,6 @@ class TestBaseRunArgsCgroupGating:
         out = capsys.readouterr().out
         assert "not delegated" not in out
 
-    def test_docker_keeps_all_flags_regardless_of_controllers(self, monkeypatch):
-        """Docker uses the root daemon; user-slice cgroup state is irrelevant."""
-        monkeypatch.setattr(
-            "lmer_cli.runtime._available_controllers",
-            lambda: set(),
-        )
-        args = base_run_args("docker", False, "developer")
-        assert "--cpus" in args
-        assert "--memory" in args
-        assert "--pids-limit" in args
-
     def test_podman_gate_not_applicable_keeps_all_flags(self, monkeypatch):
         """_available_controllers() -> None (cgroup v1, unreadable slice)
         means prior behavior: pass every resource flag, no warning."""
@@ -1261,9 +1215,16 @@ class TestScopedResourceVars:
 class TestResourceLimitPlan:
     """One resolution behind the container arguments and the diagnostic."""
 
+    @pytest.fixture(autouse=True)
+    def _all_controllers(self, monkeypatch):
+        monkeypatch.setattr(
+            "lmer_cli.runtime._available_controllers",
+            lambda: {"cpu", "memory", "pids"},
+        )
+
     def test_plan_reports_the_variable_that_answered(self):
         with patch.dict(os.environ, {"LMER_DEVELOP_MEMORY": "8g"}):
-            plan = resource_limit_plan("docker", LaunchScope("develop", None))
+            plan = resource_limit_plan("podman", LaunchScope("develop", None))
         memory = next(limit for limit in plan if limit.flag == "--memory")
         assert (memory.value, memory.source) == ("8g", "LMER_DEVELOP_MEMORY")
 
@@ -1273,13 +1234,13 @@ class TestResourceLimitPlan:
             "LMER_MEMORY": "2g",
             "LMER_DEVELOP__AGENTS_GLOBAL__MEMORY": "8g",
         }):
-            plan = resource_limit_plan("docker", scope, {"--memory": "16g"})
+            plan = resource_limit_plan("podman", scope, {"--memory": "16g"})
         memory = next(limit for limit in plan if limit.flag == "--memory")
         assert (memory.value, memory.source) == ("16g", "--memory")
 
     def test_an_override_of_one_knob_leaves_the_other_on_its_ladder(self):
         with patch.dict(os.environ, {"LMER_DEVELOP_CPUS": "3", "LMER_DEVELOP_MEMORY": "8g"}):
-            plan = resource_limit_plan("docker", LaunchScope("develop", None), {"--cpus": "1"})
+            plan = resource_limit_plan("podman", LaunchScope("develop", None), {"--cpus": "1"})
         by_flag = {limit.flag: (limit.value, limit.source) for limit in plan}
         assert by_flag["--cpus"] == ("1", "--cpus")
         assert by_flag["--memory"] == ("8g", "LMER_DEVELOP_MEMORY")
@@ -1288,8 +1249,8 @@ class TestResourceLimitPlan:
         """The diagnostic and the arguments read one object, so they cannot
         describe different launches."""
         with patch.dict(os.environ, {"LMER_DEVELOP_MEMORY": "8g"}):
-            plan = resource_limit_plan("docker", LaunchScope("develop", None))
-            args = base_run_args("docker", False, "developer", plan)
+            plan = resource_limit_plan("podman", LaunchScope("develop", None))
+            args = base_run_args("podman", False, "developer", plan)
         for limit in plan:
             assert args[args.index(limit.flag) + 1] == limit.value
 

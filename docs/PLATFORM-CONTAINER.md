@@ -17,10 +17,10 @@ fetch and a `lmer platform setup-ui`.
 | Artifact | Builds | Contains |
 |----------|--------|----------|
 | `Containerfile` | the **session** image (`lmer:<version>`) | Oracle Linux FIPS base, harness CLIs, browser, gate tooling — what agents work in |
-| `Dockerfile.platform` | the **platform** image | slim Python, `git`, the docker *client*, lmer installed, the prebuilt UI |
+| `Dockerfile.platform` | the **platform** image | slim Python, `git`, `podman-remote` client, lmer installed, the prebuilt UI |
 
 They are separate artifacts on purpose. The platform serves HTTP and starts
-session containers through the host's runtime socket; it needs none of the
+session containers through the host's Podman socket; it needs none of the
 session image's toolchain, and a slim Python is its whole runtime.
 
 Against a bare-host install, the difference is only in how the platform
@@ -29,7 +29,7 @@ itself is deployed:
 - **Bare host** — `uv tool install lmer`, then `lmer platform setup-ui`
   (fetches a pinned Node into `~/.lmer/platform/node`, builds `web/`,
   installs the bundle to `~/.lmer/platform/ui`), then `lmer platform run`.
-- **This image** — `docker run …`, and the bundle is already there
+- **This image** — `podman run …`, and the bundle is already there
   (`LMER_PLATFORM_UI_DIST=/opt/lmer/ui`, preferred over the state-dir copy
   by `lmer_platform.ui_build.dist_dir`).
 
@@ -41,7 +41,7 @@ starts sessions as ordinary containers **beside** itself — never nested.
 
 ```bash
 # 1. Build (BUILD_UID/BUILD_GID must match the user that owns ~/.lmer)
-docker build -f Dockerfile.platform -t lmer-platform:dev \
+podman build -f Dockerfile.platform -t lmer-platform:dev \
     --build-arg BUILD_UID="$(id -u)" --build-arg BUILD_GID="$(id -g)" \
     --build-arg LMER_BUILD_COMMIT="$(git rev-parse HEAD)" .
 
@@ -53,7 +53,7 @@ scripts/platform-container-run.sh --image lmer-platform:dev --print
 ```
 
 The helper is deliberately small and readable: it derives the host home,
-uid/gid and socket, and prints the command it runs. It is spike-stage
+uid/gid and Podman socket, and prints the command it runs. It is spike-stage
 tooling, not a supported deployment unit — read it before you trust it, and
 copy what you need into whatever supervises the container for real
 (systemd unit, Compose file).
@@ -69,25 +69,26 @@ This is the one rule the whole topology stands on. The reason:
    (`src/lmer_cli/runtime.py:37`). There is no environment override, and
    that is deliberate — see below.
 2. When the containerized platform spawns a session it runs `lmer`, and
-   that `lmer` builds `docker run -v <host-path>:<container-path>` argument
+   that `lmer` builds `podman create -v <host-path>:<container-path>` argument
    lists from paths it derived from `Path.home()`.
-3. Those `-v` arguments are resolved by the **host's** daemon, over the
+3. Those `-v` arguments are resolved by the **host's** Podman service, over the
    mounted socket. The host has never heard of the platform container's
    filesystem.
 
 So every path lmer derives inside the platform container is a promise about
 the host, and a mount that renames it makes the platform lie in a way
 nothing checks. Mount `~/.lmer` at `/home/developer/.lmer` while `HOME` is
-`/home/developer` and the platform works fine right up until it spawns a
+/home/developer and the platform works fine right up until it spawns a
 session — at which point the session's `-v` arguments name
 `/home/developer/.lmer/...`, and:
 
-- if the host has no such path, the daemon **creates the directories**
-  (root-owned, empty). The session starts, sees an empty ask channel, an
-  empty transcript directory and an empty session-log directory, and the
-  platform reads its own — separate, still empty — copies. Nothing errors.
-- if the path is a bare name rather than absolute, Docker and Podman read
-  it as a **named volume** and helpfully create one. Same silence.
+- if the host has no such path, Podman **creates the directories**
+  (root-owned under rootful, or empty under rootless). The session starts,
+  sees an empty ask channel, an empty transcript directory and an empty
+  session-log directory, and the platform reads its own — separate, still
+  empty — copies. Nothing errors.
+- if the path is a bare name rather than absolute, Podman reads
+  it as a **named volume** and helpfully creates one. Same silence.
 - if the host *does* have such a path (an actual `developer` user), the
   session's files land in a stranger's home.
 
@@ -145,7 +146,7 @@ path, and `HOME` telling the truth, is the whole configuration.
 | Host path | Container path | Mode | Why |
 |-----------|----------------|------|-----|
 | `$HOME/.lmer` | **same absolute path** | rw | Config, shared secret, work-repo mirror, session registry, session logs, ask channels, transcripts, container-home, clone cache, user harnesses. Also the source of every session mount the platform constructs — hence path-identical. |
-| the runtime socket | `/var/run/docker.sock` | rw | Starting session containers. See [the socket](#the-container-runtime-socket). |
+| the Podman socket | **same absolute path** | rw | Starting session containers (so service-mode sessions launched from the platform also receive the real host socket path). See [the socket](#the-container-runtime-socket). |
 | `$HOME/.claude`, `$HOME/.claude.json` | same paths | ro | Harness credentials for spawned sessions (below). |
 | `$HOME/.codex`, `$HOME/.pi` | same paths | ro | Same, for the other built-in harnesses. |
 | `$HOME/.ssh`, `$HOME/.gitconfig` | same paths | ro | The platform's own `git` (work-repo mirror over SSH) and the first-run seeding of `~/.lmer/container-home`. |
@@ -319,58 +320,47 @@ root. On a spike host behind nothing, prefer loopback plus an SSH tunnel.
 
 One session type talks back to the API: the assistant, which is handed
 `LMER_PLATFORM_URL` and the shared secret in its environment. That URL
-comes from `container_base_url` (`src/lmer_platform/config.py:860`), which
+comes from `container_base_url` (`src/lmer_platform/config.py`), which
 answers "where can a container *this host starts* reach the platform" — and
 a session container is a normal bridged container, **not** in the host's
 network namespace. So host networking for the platform changes nothing
-here: a loopback bind still leaves the assistant with a stated reason
-instead of a URL, and the ways out are the same as on a bare host — bind a
-routable address, bind the wildcard on docker (the default bridge's gateway
-is then derived from the runtime, which works from inside this image
-because the docker client talks to the host daemon), or set
+here: a loopback or wildcard bind resolves through Podman's
+`host.containers.internal` alias; you can also bind a routable address or set
 `LMER_PLATFORM_CONTAINER_URL` explicitly.
 
 `LMER_PLATFORM_CONTAINER_URL` accepts a loopback URL, deliberately
-(`_override_reach`, `src/lmer_platform/config.py:833`): it is wrong for
-every container lmer starts today, but it is exactly what an operator whose
-sessions run in the host's network namespace would correctly write, and
-second-guessing an explicit setting is how an escape hatch stops being one.
-Which is to say: it is the right knob if you make the *sessions* host-network
-too, and the wrong one otherwise.
+(`_override_reach`): it is wrong for standard container networking, but it is
+exactly what an operator whose sessions run in the host's network namespace
+would correctly write, and second-guessing an explicit setting is how an
+escape hatch stops being one. Which is to say: it is the right knob if you
+make the *sessions* host-network too, and the wrong one otherwise.
 
 ## The container runtime socket
 
-Mount the host's runtime socket **rw at `/var/run/docker.sock`** and pass
-`--group-add <socket gid>`. Both are the conventions service mode already
-uses, including for Podman hosts, and the reasoning is written up once in
-[SERVICE-MODE.md](./SERVICE-MODE.md) ("Runtime Compatibility", "Socket
-permissions") rather than restated here. The short version: the image ships
-`docker-ce-cli` only, Podman's socket speaks a Docker-compatible API, and
-mounting whichever socket the host has at that one path means nothing
-inside the container needs runtime-conditional logic.
+Mount the host's Podman socket **rw at the same absolute path as on the host**
+(`--socket $SOCKET`, with `-e CONTAINER_HOST=unix://$SOCKET` and
+`LMER_CONTAINER_RUNTIME=podman`) and pass `--group-add <socket gid>`.
+`scripts/platform-container-run.sh` sets both automatically (matching the
+path-identity invariant so platform-started `--service` sessions on rootless
+Podman resolve `/run/user/<uid>/podman/podman.sock`); manual container runs
+without `-e CONTAINER_HOST` fall back to the image's default
+`CONTAINER_HOST=unix:///run/podman/podman.sock`.
+The image ships `podman-remote` (symlinked at `/usr/local/bin/podman`) so
+spawned sessions get native Podman flags (`--userns=keep-id`, etc.) against
+either a rootless or rootful host Podman socket.
 
 Say the size of that grant plainly: **read-write access to the runtime socket is
-root-equivalent on the host.** Anything that can talk to it can start a
-privileged container that bind-mounts `/`, which is the whole filesystem, as
-root. That is inherent to a platform whose job is starting containers — it is the
-same grant the bare-host install has, where the invoking user is in the socket's
-group — but in a container it is easy to read the isolation as a boundary, and it
-is not one. `--security-opt no-new-privileges` in the helper is hygiene inside
-the container and nothing more. So: who can reach the API, and over what, is a
-question about host root. See
+root-equivalent on the host (for rootful sockets, or full user privilege for rootless sockets).**
+Anything that can talk to it can start a container binding host paths or
+devices. That is inherent to a platform whose job is starting containers — it is
+the same grant the bare-host install has, where the invoking user can invoke
+`podman` directly — but in a container it is easy to read the isolation as a
+boundary, and it is not one. `--security-opt no-new-privileges` in the helper
+is hygiene inside the container and nothing more. So: who can reach the API,
+and over what, is a question about host access. See
 [the bind address](#networking) for the one setting that widens it.
 
-One divergence specific to *this* image, which service mode does not have:
-the image sets `LMER_CONTAINER_RUNTIME=docker`, so
-`lmer_cli.runtime.detect_runtime()` always answers docker here. That is the
-only client the image carries, and the image `ENV` beats a host-only
-`LMER_CONTAINER_RUNTIME=podman` in the mounted `~/.lmer/.env` (the daemon's
-`.env` load is first-wins), however the container is started. On a Podman host
-the in-container `lmer` therefore builds **docker-flavoured** run arguments
-(no `--userns=keep-id`) while a Podman engine executes them. Sessions on a
-Podman host are untested for that reason; treat them as part of the spike.
-
-SELinux is *not* part of that divergence, deliberately.
+SELinux is handled uniformly:
 `lmer_cli.runtime._is_selinux_enforcing()` reads `/sys/fs/selinux/enforce`
 rather than shelling out to `getenforce`, which this image does not carry
 (`selinux-utils` is not installed). The kernel exposes selinuxfs inside the
@@ -383,8 +373,8 @@ while the platform container itself ran fine.
 ## Upgrading
 
 ```bash
-docker pull <registry>/lmer-platform:<tag>   # or rebuild
-docker stop lmer-platform && docker rm lmer-platform
+podman pull <registry>/lmer-platform:<tag>   # or rebuild
+podman stop lmer-platform && podman rm lmer-platform
 scripts/platform-container-run.sh --image <registry>/lmer-platform:<tag>
 ```
 
@@ -441,7 +431,7 @@ daemon finds it by label and follows it again — see
 
 In this topology the `lmer` followers live **inside the platform
 container**, in its PID namespace. So every platform upgrade — every
-`docker restart`, every stop/run — kills all of them. Two consequences,
+`podman restart`, every stop/run — kills all of them. Two consequences,
 one benign and one not:
 
 - **Scrollback survives.** The canonical session log is written by the
@@ -498,8 +488,8 @@ a "worked" with no paste is not usable by whoever implements pass 2.
 
 ### Prerequisites
 
-- Docker (or Podman, knowing the caveat above) reachable by the invoking
-  user, and the session image present on the host or pullable.
+- Podman reachable by the invoking user (rootless or rootful socket active),
+  and the session image present on the host or pullable.
 - A working bare-host platform state directory at `~/.lmer` — ideally one
   that has already served sessions, so the registry is not empty.
 - `BUILD_UID`/`BUILD_GID` for the build equal to the uid/gid that owns
@@ -519,20 +509,20 @@ a "worked" with no paste is not usable by whoever implements pass 2.
    its `-v`, that `HOME` is your host home, and that `--user` matches
    `id -u`/`id -g`. Keep the notes it writes to stderr — an unmounted
    `config.json` path is named there, and that is checklist item (g).
-3. **Start it**, then `docker logs -f lmer-platform`. Expect the bind
+3. **Start it**, then `podman logs -f lmer-platform`. Expect the bind
    notice (`🛰  Platform listening on …`), the secret hint, possibly the
    mirror notice — and **no** "Control UI not built" line. Then open the UI,
    or reach the API:
 
    ```bash
-   SECRET="$(docker exec lmer-platform lmer platform secret)"
+   SECRET="$(podman exec lmer-platform lmer platform secret)"
    curl -sS -u ":$SECRET" http://127.0.0.1:8600/api/health
    ```
 
 4. **Spawn a session** from the UI (or `POST /api/sessions`), and use it:
    the terminal view must stream, and typed input must land. Note the
    session id.
-5. **Restart** — `docker restart lmer-platform` — and watch the logs
+5. **Restart** — `podman restart lmer-platform` — and watch the logs
    through startup. Then re-open the same session.
 6. **Work the checklist** below against what you just saw.
 
@@ -548,16 +538,16 @@ survived the last daemon` notice (`reattach.startup_notice`) is the signal,
 and `platform_reattach_failed` lines if anything raised instead. Then
 `POST /api/sessions/<id>/input` and record the status and message (expect
 `session … is not running (its process is gone)`). Compare the `pid` in
-`~/.lmer/platform/sessions/<id>.json` against `docker exec lmer-platform
+`~/.lmer/platform/sessions/<id>.json` against `podman exec lmer-platform
 ps -ef` **and** the host's own `ps -ef` — record all three. If a recorded
 pid *does* match a live process in the new container, say so loudly: that
 is the collision case, and it is worse than the skip.
 
 **(b) A path outside `~/.lmer` is read and not mounted.**
 Prediction: the mount set in this doc is complete for a default install.
-Where: `docker inspect` the session container the platform started and dump
+Where: `podman inspect` the session container the platform started and dump
 its `Mounts` — every `Source` must be a host path that exists **with
-content**. Then `docker exec lmer-platform ls -la "$HOME"`: any root-owned
+content**. Then `podman exec lmer-platform ls -la "$HOME"`: any root-owned
 directory in there that is not one of the mount points is a path the
 runtime invented for a mount, and each one is a gap in this doc's table.
 Look for the same on the host, under `~` and wherever a spawn touched.
@@ -573,7 +563,7 @@ is missing from the mount list, record which harness declared it.
 
 **(d) The UI is served from the baked bundle.**
 Prediction: `/opt/lmer/ui`, not a state-dir copy, not "unbuilt".
-Where: `docker exec lmer-platform sh -c 'echo "$LMER_PLATFORM_UI_DIST"; cat /opt/lmer/BUILD_INFO; ls /opt/lmer/ui'`,
+Where: `podman exec lmer-platform sh -c 'echo "$LMER_PLATFORM_UI_DIST"; cat /opt/lmer/BUILD_INFO; ls /opt/lmer/ui'`,
 and the absence of the "🖼  Control UI not built" startup line. Cross-check the commit in
 `BUILD_INFO` against what you built. If `~/.lmer/platform/ui` also exists
 from an earlier bare-host `setup-ui`, note it: the baked bundle must win
@@ -581,18 +571,14 @@ from an earlier bare-host `setup-ui`, note it: the baked bundle must win
 proves it.
 
 **(e) A session that dials back reaches the platform.**
-Prediction: with the default loopback bind, it does **not** — the
-assistant is told why instead of being given a URL.
+Prediction: with Podman's `host.containers.internal` (`source=host-alias`),
+a loopback or wildcard bind resolves automatically; behind a proxy or custom
+network `LMER_PLATFORM_CONTAINER_URL` overrides it.
 Where: start the assistant (`POST /api/assistant/start`) and read
 `~/.lmer/platform/assistant.env` for `LMER_PLATFORM_URL` /
-`LMER_PLATFORM_UNREACHABLE`; record the exact reason text. Then set
-`LMER_PLATFORM_BIND_ADDRESS=0.0.0.0` (plaintext, and this container holds a
-socket that is [root-equivalent on the host](#the-container-runtime-socket) —
-a spike host reachable by nobody else, only), restart, and record which rule
-produced the URL (`source=bridge-gateway` on docker) and whether the
-assistant's requests actually arrive. If you override with
-`LMER_PLATFORM_CONTAINER_URL`, record the value and that the loopback shape was
-accepted.
+`LMER_PLATFORM_UNREACHABLE`, and confirm the assistant's requests arrive. If
+you override with `LMER_PLATFORM_CONTAINER_URL`, record the value and that the
+loopback shape was accepted.
 
 **(f) The clone-cache updater writes to the mounted cache.**
 Prediction: mirror maintenance forked by the in-container `lmer` lands in
@@ -614,8 +600,8 @@ Where: read `~/.lmer/platform/config.json` and record those three fields
 verbatim (absent, or `null`, is the answer you want). Record the helper's
 notes about them from step 2, including whether it declined to forward
 `LMER_PLATFORM_SECRET_FILE` / `LMER_PLATFORM_WORK_REPO_MIRROR`. If a field is
-set: `docker exec lmer-platform ls -la <path>` — missing or empty is the
-prediction — and then compare `docker exec lmer-platform lmer platform secret`
+set: `podman exec lmer-platform ls -la <path>` — missing or empty is the
+prediction — and then compare `podman exec lmer-platform lmer platform secret`
 against the host's `cat ~/.lmer/platform/secret`. Two different values is the
 re-minted case, and it is the explanation for any client that suddenly gets a
 401.
@@ -628,7 +614,7 @@ part of it. Write it down verbatim.
 - **Session containers are unchanged.** Nothing here alters how a session
   is built, mounted or run. The platform in a container starts the same
   sessions the bare-host platform does, beside itself, through the host's
-  daemon. No nesting, no docker-in-docker.
+  Podman service. No nesting.
 - **The bare-host install stays supported.** `uv tool install` +
   `lmer platform setup-ui` + `lmer platform run` remains the reference
   deployment, and `setup-ui` is not deprecated by the baked bundle.
@@ -641,7 +627,7 @@ part of it. Write it down verbatim.
 ## See also
 
 - [SERVICE-MODE.md](./SERVICE-MODE.md) — the socket-mount and `--group-add`
-  convention this image reuses, and the Docker/Podman socket table.
+  convention this image reuses, and the Podman socket table.
 - [CONTAINER.md](./CONTAINER.md) — runtime detection, SELinux, build-time
   uid/gid handling for the session image.
 - [LMER-CLI.md](./LMER-CLI.md) — the environment variables the spawned

@@ -39,21 +39,16 @@ RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs epel-release && \
     microdnf clean all && \
     rm -rf /var/cache/dnf /var/cache/yum
 
-# Add Docker CE repo for docker-cli (needed for service mode target-exec).
-# install_weak_deps=0 skips docker-buildx-plugin (~72 MB) and
-# docker-compose-plugin (~31 MB) because service mode only runs docker exec/logs.
-RUN cat > /etc/yum.repos.d/docker-ce.repo <<'REPO'
-[docker-ce-stable]
-name=Docker CE Stable - $basearch
-baseurl=https://download.docker.com/linux/centos/$releasever/$basearch/stable
-enabled=1
-gpgcheck=1
-gpgkey=https://download.docker.com/linux/centos/gpg
-REPO
-
-RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs docker-ce-cli && \
+# Install podman-remote for service mode (target-exec / target-logs / target-switch).
+# Symlinked to /usr/local/bin/podman so service-mode scripts talk to the host's
+# Podman socket mounted at /run/podman/podman.sock via CONTAINER_HOST.
+RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs podman-remote && \
     microdnf clean all && \
-    rm -rf /var/cache/dnf /var/cache/yum
+    rm -rf /var/cache/dnf /var/cache/yum && \
+    ln -s /usr/bin/podman-remote /usr/local/bin/podman && \
+    test -x /usr/local/bin/podman
+
+ENV CONTAINER_HOST=unix:///run/podman/podman.sock
 
 # Playwright system dependencies (separate layer — large, rarely changes).
 # The xorg-x11-server-* / libXfont2 / libXdmcp / xdotool entries are the X

@@ -635,7 +635,7 @@ class TestRootUsernsRuntimeGate:
     security premise the IS_SANDBOX bypass relies on — pin the condition AND
     its position ahead of any image build."""
 
-    def _run_main(self, runtime, euid, ensure, engine_rootless=True):
+    def _run_main(self, runtime_env, euid, ensure, engine_rootless=True):
         import os
 
         from unittest.mock import patch as _patch
@@ -647,12 +647,18 @@ class TestRootUsernsRuntimeGate:
         )
 
         argv = ["chat", "--root-userns", "--no-task", "--exec", "true", REPO_URL]
-        with _patch.dict(os.environ, _BASE_ENV, clear=True):
+        env = dict(_BASE_ENV)
+        if runtime_env is not None:
+            env["LMER_CONTAINER_RUNTIME"] = runtime_env
+        from lmer_cli.runtime import detect_runtime as _real_detect_runtime
+
+        with _patch.dict(os.environ, env, clear=True):
             with _make_main_mocks():
-                with _patch("lmer_cli.cli.detect_runtime", return_value=runtime), \
+                with _patch("lmer_cli.cli.detect_runtime", _real_detect_runtime), \
                      _patch("lmer_cli.cli.os.geteuid", return_value=euid), \
                      _patch("lmer_cli.cli.engine_is_rootless", return_value=engine_rootless), \
-                     _patch("lmer_cli.cli.ensure_image", ensure):
+                     _patch("lmer_cli.cli.ensure_image", ensure), \
+                     _patch("lmer_cli.runtime.shutil.which", return_value="/usr/bin/runtime"):
                     from lmer_cli.cli import main
 
                     return main(argv)

@@ -3,9 +3,9 @@
 ``test_platform_container_run.py``).
 
 Each must accept exactly what ``lmer_cli.runtime.detect_runtime()`` accepts —
-trimmed, case-insensitive, ``docker`` or ``podman`` — and reject anything else
-before running it. Runtimes are stubs on a scratch ``PATH``; nothing here
-touches a real container engine.
+trimmed, case-insensitive ``podman`` — and reject anything else (including
+``docker``) before running it. Runtimes are stubs on a scratch ``PATH``;
+nothing here touches a real container engine.
 """
 
 import shutil
@@ -50,19 +50,19 @@ class TestMakefile:
         bin_dir.mkdir()
         return bin_dir
 
-    def test_a_mixed_case_padded_override_picks_that_runtime(self, bin_dir):
+    def test_a_mixed_case_padded_override_picks_podman(self, bin_dir):
         _stub(bin_dir, "docker")
         podman = _stub(bin_dir, "podman")
         result = _make(bin_dir, "info", value=" PodMan ")
         assert result.returncode == 0, result.stderr
         assert f"Container Runtime: {podman}" in result.stdout
 
-    @pytest.mark.parametrize("value", ["nerdctl", "/usr/bin/podman", "docker podman"])
+    @pytest.mark.parametrize("value", ["docker", "nerdctl", "/usr/bin/podman", "docker podman"])
     def test_an_unsupported_value_fails_the_recipe(self, bin_dir, value):
         _stub(bin_dir, "podman")
         result = _make(bin_dir, "build", value=value)
         assert result.returncode != 0
-        assert "is not supported; use docker or podman" in result.stderr
+        assert "is not supported; use podman" in result.stderr
 
     def test_a_missing_runtime_fails_the_recipe(self, bin_dir):
         _stub(bin_dir, "docker")
@@ -75,7 +75,7 @@ class TestMakefile:
         the containerized fallback, which must stop before running anything."""
         result = _make(bin_dir, "security-scan", value="nerdctl", dry_run=False)
         assert result.returncode != 0
-        assert "is not supported; use docker or podman" in result.stderr
+        assert "is not supported; use podman" in result.stderr
         assert "command not found" not in result.stderr
 
     @pytest.mark.parametrize("target", ["help", "version", "test"])
@@ -111,13 +111,14 @@ class TestLmerReset:
             },
         )
 
-    def test_an_unsupported_value_is_rejected_before_it_runs(self, host, tmp_path):
+    @pytest.mark.parametrize("value", ["docker", "evil"])
+    def test_an_unsupported_value_is_rejected_before_it_runs(self, host, tmp_path, value):
         _, bin_dir = host
         marker = tmp_path / "ran"
-        _stub(bin_dir, "evil", f"touch {marker}")
-        result = self._run(host, "evil")
+        _stub(bin_dir, value, f"touch {marker}")
+        result = self._run(host, value)
         assert result.returncode == 1
-        assert "is not supported; use docker or podman" in result.stderr
+        assert "is not supported; use podman" in result.stderr
         assert not marker.exists()
 
     def test_a_mixed_case_padded_override_drives_that_runtime(self, host, tmp_path):

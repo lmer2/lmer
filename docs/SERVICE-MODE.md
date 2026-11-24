@@ -2,12 +2,12 @@
 
 Run lmer against an **already-running** containerized project. Instead of
 cloning a fresh copy, lmer mounts your existing local checkout and uses
-`docker exec` to run commands (tests, migrations, etc.) inside the project's
-container. Works with both Docker and Podman.
+`podman exec` to run commands (tests, migrations, etc.) inside the project's
+container via Podman.
 
 ## Motivation
 
-Many projects run as Docker/Podman Compose stacks during development. Running
+Many projects run as Podman Compose stacks during development. Running
 tests or Django management commands requires the container's runtime
 environment (database connections, installed packages, service dependencies).
 Rather than building a sidecar/MCP bridge, service mode gives Claude direct
@@ -22,7 +22,7 @@ lmer <task> [target] --service <service-name> --checkout <host-path>
 | Argument | Purpose |
 |----------|---------|
 | `target` (positional) | Repo URL, MR/PR/issue link — used for git operations, branch checkout, MR comments. Unchanged from normal mode. |
-| `--service <name>` | Docker Compose service name (or container name/ID) to `docker exec` into. Must be running. |
+| `--service <name>` | Compose service name (or container name/ID) to `podman exec` into. Must be running. |
 | `--service-group <project>` | Compose **project** whose running services this session may target. The agent retargets with `target-switch`. See [Service groups](#service-groups-one-session-a-whole-stack). |
 | `--checkout <path>` | Path to existing local source checkout on the host. Mounted as `/workspace` instead of cloning. |
 
@@ -81,10 +81,9 @@ unchanged.
 
 ### Container Resolution
 
-When `--service` is provided, lmer resolves the running container using
-whichever runtime is detected on the host (`docker` or `podman`):
+When `--service` is provided, lmer resolves the running container using Podman:
 
-1. Try `<runtime> ps --filter name=<service>` to find a running container
+1. Try `podman ps --filter name=<service>` to find a running container
    matching the service name.
 2. If no match, fail with a clear error listing running containers.
 
@@ -95,7 +94,7 @@ The resolved container ID is passed to the lmer container as
 
 After resolution, lmer inspects the target container to discover:
 
-- **Working directory**: `<runtime> inspect --format '{{.Config.WorkingDir}}'`
+- **Working directory**: `podman inspect --format '{{.Config.WorkingDir}}'`
   — passed as `LMER_SERVICE_WORKDIR` so `target-exec` runs commands in the
   right directory.
 
@@ -103,7 +102,7 @@ After resolution, lmer inspects the target container to discover:
 
 | Mount | Container path | Access | Purpose |
 |-------|---------------|--------|---------|
-| Runtime socket | `/var/run/docker.sock` | RW | Required for exec access |
+| Runtime socket | `/run/podman/podman.sock` | RW | Required for exec access |
 | Checkout path | `/workspace` | RW | Source code (same files the target container sees) |
 
 The normal clone flow is **skipped** — `clone_and_exec.py` detects
@@ -112,28 +111,25 @@ The normal clone flow is **skipped** — `clone_and_exec.py` detects
 **Git operations** (branch checkout, MR fetch) still happen against
 `/workspace` since it's a real git checkout.
 
-### Runtime Compatibility (Docker & Podman)
+### Podman Socket Integration
 
-Service mode works with both Docker and Podman through a unified approach:
+Service mode uses Podman on the host and `podman-remote` inside the container:
 
-1. **Host-side**: `service.py` already accepts a `runtime` parameter from
-   `detect_runtime()` — all container queries (`ps`, `inspect`) use whichever
-   runtime is available on the host.
+1. **Host-side**: `service.py` runs `podman` queries (`ps`, `inspect`) to
+   resolve the target container or Compose group.
 
 2. **Socket discovery**: `_find_container_socket()` in `mounts.py` locates the
-   correct socket for the detected runtime:
-   - Docker: `/var/run/docker.sock`
+   Podman socket on the host:
    - Podman (rootless): `/run/user/<uid>/podman/podman.sock`
-   - Podman (rootful): `/var/run/podman/podman.sock`
+   - Podman (rootful): `/run/podman/podman.sock`
 
-3. **Inside the lmer container**: The host socket is **always mounted to
-   `/var/run/docker.sock`** regardless of which runtime is on the host. The
-   container image ships `docker-ce-cli`, which talks to whichever socket is
-   mounted at that path. Podman exposes a Docker-compatible API on its socket,
-   so `docker exec`, `docker logs`, and `docker inspect` all work transparently.
+3. **Inside the lmer container**: The host socket is mounted to
+   `/run/podman/podman.sock` (`CONTAINER_HOST=unix:///run/podman/podman.sock`),
+   and the container ships `podman-remote` (symlinked at `/usr/local/bin/podman`).
+   `podman exec`, `podman logs`, and `podman inspect` work directly against the
+   mounted host Podman socket.
 
-This means `target-exec` and `target-logs` always use the `docker` CLI —
-no runtime-conditional logic needed inside the container.
+This means `target-exec` and `target-logs` always invoke `podman`.
 
 4. **Socket permissions**: The socket file's GID is read at launch and passed
    via `--group-add <gid>` so the container's `developer` user can access it
@@ -188,7 +184,7 @@ Normal mode:                       Service mode:
 ────────────                       ─────────────
 1. Clone repo to /workspace        1. Bind-mount --checkout as /workspace
 2. Run everything in lmer          2. Resolve --service → container ID
-   container                       3. Mount docker.sock into lmer container
+   container                       3. Mount podman.sock into lmer container
                                    4. Git operations (branch/MR checkout)
                                       happen directly in /workspace
                                    5. Claude edits /workspace
@@ -220,8 +216,8 @@ lmer chat --service web --checkout ~/project/dev-env --match-uid ...
 ## Constraints
 
 - The target container **must be running** when lmer starts.
-- Container runtime socket access is required (security consideration — same
-  as any Docker-in-Docker pattern). Works with both Docker and Podman sockets.
+- Container runtime socket access is required (works with both rootless and
+  rootful Podman sockets).
 - The `--checkout` path should be the **same directory** (or parent of) that
   the target container has bind-mounted. Otherwise edits won't be visible
   to the running service. Note that the target container may only mount
@@ -656,9 +652,9 @@ saying so.
 | Aspect | Sidecar (POC) | Service mode |
 |--------|--------------|--------------|
 | Extra containers | MCP bridge sidecar | None |
-| Protocol | MCP over HTTP | `docker exec` via bash |
-| Dockerfile changes | Scaffold Dockerfile.lmer | None |
-| Compose override | Generated docker-compose.lmer.yml | None |
+| Protocol | MCP over HTTP | `podman exec` via bash |
+| Dockerfile changes | Scaffold Containerfile.lmer | None |
+| Compose override | Generated compose.lmer.yml | None |
 | Token management | Bearer token per session | None |
 | Code changes | ~1000 lines, 21 files | ~150 lines, 5 files |
 | Works with running stack | No (launches its own) | Yes |

@@ -619,7 +619,7 @@ def test_resolve_container_still_announces_by_default(monkeypatch, capsys):
     from lmer_cli import service
 
     monkeypatch.setattr(
-        service, "_docker_ps", lambda runtime, filter_arg: [("cid123456789", "web")]
+        service, "_podman_ps", lambda runtime, filter_arg: [("cid123456789", "web")]
     )
 
     service.resolve_container("a-runtime", "web")

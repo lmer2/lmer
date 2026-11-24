@@ -142,8 +142,8 @@ def test_the_package_is_installed_rather_than_mounted(content):
     assert re.search(r"^COPY\s+src/", content, re.MULTILINE), "the sources are not copied in"
 
 
-def test_git_and_a_docker_client_are_installed(content, commands):
-    """git pulls the work-repo mirror; the docker client starts sessions.
+def test_git_and_podman_remote_client_are_installed(content, commands):
+    """git pulls the work-repo mirror; podman-remote starts sessions.
 
     ``procps`` is here for a third reason, weaker but concrete: the spike runbook
     in docs/PLATFORM-CONTAINER.md compares a registry entry's recorded pid against
@@ -151,21 +151,20 @@ def test_git_and_a_docker_client_are_installed(content, commands):
     """
     assert re.search(r"apt-get install[^\n]*\bgit\b", commands), "git is not installed"
     assert re.search(r"apt-get install[^\n]*\bprocps\b", commands), (
-        "no procps — the runbook's `docker exec lmer-platform ps -ef` step cannot run"
+        "no procps — the runbook's `podman exec lmer-platform ps -ef` step cannot run"
     )
-    assert re.search(r"apt-get install[^\n]*\bdocker-ce-cli\b", commands), (
-        "no docker client — `lmer` cannot start a session container"
+    assert re.search(r"apt-get install[^\n]*\bpodman-remote\b", commands), (
+        "no podman client — `lmer` cannot start a session container"
     )
-    assert "signed-by=/etc/apt/keyrings/docker.asc" in content, (
-        "Docker's repository must be added with its key, not trusted blindly"
-    )
+    assert "ln -s /usr/bin/podman-remote /usr/local/bin/podman" in commands
+    assert "docker-ce-cli" not in content
+    assert "docker.asc" not in content
 
 
-def test_the_container_runtime_is_pinned_to_the_docker_client(content):
-    """The host's LMER_CONTAINER_RUNTIME (e.g. podman) rides the mounted
-    ~/.lmer/.env; image ENV is in os.environ first, so the first-wins load
-    cannot apply it here, however the container is started."""
-    assert re.search(r"^ENV\s+LMER_CONTAINER_RUNTIME=docker\s*$", content, re.MULTILINE)
+def test_the_container_runtime_is_pinned_to_podman_inside(content):
+    """Ensure the platform container drives podman-remote on /run/podman/podman.sock."""
+    assert re.search(r"^ENV\s+LMER_CONTAINER_RUNTIME=podman\s*$", content, re.MULTILINE)
+    assert re.search(r"^ENV\s+CONTAINER_HOST=unix:///run/podman/podman\.sock\s*$", content, re.MULTILINE)
 
 
 def test_the_uid_and_gid_are_build_args_defaulting_to_the_first_host_user(content, commands):

@@ -237,14 +237,14 @@ if [ "$MEASURE_BUILD" = 1 ]; then
         exit 2
     fi
     # $TAG is resolve_image_tag alone, which is NOT the whole of what
-    # `lmer build` targets: it honours $LMER_IMAGE first, and it builds with
-    # whichever runtime detect_runtime() picks — docker before podman when
-    # both are installed. Timing a podman start of a tag that docker built,
-    # or of the input-hash tag when LMER_IMAGE redirected the build, produces
-    # a green number about an image the build never touched — and a
-    # pre-existing warm image supplies exactly such a number
-    # (!309 adversarial review, F7). So resolve the *effective* target the
-    # way the build does, and refuse rather than measure across stores.
+    # `lmer build` targets: it honours $LMER_IMAGE first, and it verifies
+    # that detect_runtime() resolves to podman. Timing a podman start of
+    # a tag built by another runtime, or of the input-hash tag when
+    # LMER_IMAGE redirected the build, produces a green number about an image
+    # the build never touched — and a pre-existing warm image supplies
+    # exactly such a number (!309 adversarial review, F7). So resolve the
+    # *effective* target the way the build does, and refuse rather than
+    # measure across stores.
     RUNTIME_PY='from lmer_cli.runtime import detect_runtime; print(detect_runtime())'
     IMAGE_PY='
 import os

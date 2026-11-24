@@ -1532,12 +1532,19 @@ def test_refusals_carry_an_http_status(platform_root):
 #
 # The runtime is pinned in every one of these. The answer genuinely depends on
 # it, and what a CI host happens to have installed is not something a test may
-# quietly depend on — this host has docker and no podman, so an unpinned test
-# here would assert the *unreachable* branch and look like it was passing.
+# quietly depend on.
 
 def pin_runtime(monkeypatch, name):
     """Fix which container runtime ``container_base_url`` believes is here."""
     monkeypatch.setattr(cfg, "detect_runtime", lambda: name)
+
+
+def no_runtime(monkeypatch):
+    """Simulate a host with no detected container runtime."""
+    def undetectable():
+        raise cfg.RuntimeErrorDetect("podman is required; install Podman and try again")
+
+    monkeypatch.setattr(cfg, "detect_runtime", undetectable)
 
 
 def forbid_runtime_detection(monkeypatch):
@@ -1550,29 +1557,6 @@ def forbid_runtime_detection(monkeypatch):
     monkeypatch.setattr(
         cfg, "detect_runtime",
         lambda: pytest.fail("the runtime must not be consulted for this case"),
-    )
-
-
-def pin_gateway(monkeypatch, address):
-    """Fix what docker's default bridge gateway probe finds. ``None`` = nothing.
-
-    Injected in every docker case, and not only because CI need not have docker:
-    the probe shells out, and a test that let it run would assert whatever the
-    host it happens to run on has.
-    """
-    monkeypatch.setattr(cfg, "_docker_bridge_gateway", lambda **_k: address)
-
-
-def forbid_gateway_probe(monkeypatch):
-    """Fail the test if the bridge gateway is probed at all.
-
-    An override answers before any derivation, and a loopback bind is refused
-    without one — in both cases a subprocess would be waste, and "it gave the
-    right answer anyway" is not the property being claimed.
-    """
-    monkeypatch.setattr(
-        cfg, "_docker_bridge_gateway",
-        lambda **_k: pytest.fail("the bridge gateway must not be probed for this case"),
     )
 
 
@@ -1627,94 +1611,8 @@ def test_a_wildcard_bind_is_never_handed_over_as_a_destination(
     pin_runtime(monkeypatch, "podman")
     reach = cfg.container_base_url(cfg.load({"bind_address": "0.0.0.0"}))
     assert reach.url == HOST_ALIAS_URL
-    assert "0.0.0.0" not in reach.url
-
-
-def test_a_loopback_bind_on_docker_is_still_refused(platform_root, monkeypatch):
-    """The default bind, and the one case the bridge gateway cannot rescue.
-
-    ``host.docker.internal`` does not resolve on Linux without ``--add-host`` and
-    ``lmer_cli.runtime.base_run_args`` passes none, so there is no name for the
-    host. Nor is there an address: the gateway reaches this host, and a socket on
-    ``lo`` is not on it — so deriving one here would trade a stated reason for a
-    connection refused, which is the error an operator hits first. The probe is
-    not even run.
-    """
-    pin_runtime(monkeypatch, "docker")
-    forbid_gateway_probe(monkeypatch)
-    reach = cfg.container_base_url(cfg.load())
-    assert reach.url is None
-    assert reach.reachable is False
-    assert "--add-host" in reach.reason
-    assert "127.0.0.1" in reach.reason
-    # Both ways out, named where the operator will read them.
-    assert cfg.ENV_BIND_ADDRESS in reach.reason
-    assert cfg.ENV_CONTAINER_URL in reach.reason
-
-
-def test_a_wildcard_bind_on_docker_derives_the_bridge_gateway(
-    platform_root, monkeypatch
-):
-    """The case an operator hits by default, and it needs no configuration.
-
-    A socket on ``0.0.0.0`` is listening on the bridge gateway address too, so
-    this is a route that exists rather than a name that might resolve: validated
-    from a stock container, where the gateway answered 401 from ``/api/health``.
-    """
-    pin_runtime(monkeypatch, "docker")
-    pin_gateway(monkeypatch, "172.17.0.1")
-    reach = cfg.container_base_url(cfg.load({"bind_address": "0.0.0.0"}))
-    assert reach.url == f"http://172.17.0.1:{cfg.DEFAULT_BIND_PORT}"
-    assert reach.source == "bridge-gateway"
-    assert reach.reason is None
-
-
-def test_the_derived_url_carries_the_bind_port_and_the_probed_address(
-    platform_root, monkeypatch
-):
-    """Neither half is a constant: the port is the operator's, the address the daemon's."""
-    pin_runtime(monkeypatch, "docker")
-    pin_gateway(monkeypatch, "10.200.0.1")
-    reach = cfg.container_base_url(
-        cfg.load({"bind_address": "::", "bind_port": 8180})
-    )
-    assert reach.url == "http://10.200.0.1:8180"
-
-
-def test_a_gateway_that_cannot_be_found_falls_through_to_the_honest_reason(
-    platform_root, monkeypatch
-):
-    """A derivation must never produce a URL it has no evidence for.
-
-    And the reason has to name what actually failed: after this rule, "docker
-    resolves no host-gateway name" would send the operator after the wrong thing
-    on a wildcard bind — the bind is fine, the probe was not.
-    """
-    pin_runtime(monkeypatch, "docker")
-    pin_gateway(monkeypatch, None)
-    reach = cfg.container_base_url(
-        cfg.load({"bind_address": "0.0.0.0", "bind_port": 8180})
-    )
-    assert reach.url is None
-    assert reach.reachable is False
-    assert "could not be determined" in reach.reason
-    assert "--add-host" not in reach.reason, (
-        "the missing host-gateway name is not what went wrong here"
-    )
-    # The port is in the reason because a reader may be able to find an address
-    # this host could not — taskdef/orchestrate/instructions.txt tells it how.
-    assert "8180" in reach.reason
-    assert cfg.ENV_BIND_ADDRESS in reach.reason
-    assert cfg.ENV_CONTAINER_URL in reach.reason
-
-
-def test_the_docker_rule_leaves_podman_alone(platform_root, monkeypatch):
-    """Podman had an answer for a wildcard bind already, and keeps it."""
-    pin_runtime(monkeypatch, "podman")
-    forbid_gateway_probe(monkeypatch)
-    reach = cfg.container_base_url(cfg.load({"bind_address": "0.0.0.0"}))
-    assert reach.url == HOST_ALIAS_URL
     assert reach.source == "host-alias"
+    assert "0.0.0.0" not in reach.url
 
 
 def test_a_derivation_never_borrows_the_vocabulary_of_a_setting(
@@ -1726,8 +1624,7 @@ def test_a_derivation_never_borrows_the_vocabulary_of_a_setting(
     worked out must not be reported in those terms — nothing downstream may tell
     an operator they configured something they did not.
     """
-    pin_runtime(monkeypatch, "docker")
-    pin_gateway(monkeypatch, "172.17.0.1")
+    pin_runtime(monkeypatch, "podman")
     derived = cfg.container_base_url(cfg.load({"bind_address": "0.0.0.0"}))
     assert derived.source not in ("override", "bind")
 
@@ -1736,10 +1633,7 @@ def test_a_derivation_never_borrows_the_vocabulary_of_a_setting(
 
 
 def test_a_host_with_no_container_runtime_says_so(platform_root, monkeypatch):
-    def undetectable():
-        raise cfg.RuntimeErrorDetect("Neither Docker nor Podman found in PATH")
-
-    monkeypatch.setattr(cfg, "detect_runtime", undetectable)
+    no_runtime(monkeypatch)
     reach = cfg.container_base_url(cfg.load())
     assert reach.url is None
     assert "no container runtime could be detected" in reach.reason
@@ -1754,15 +1648,14 @@ def test_an_operator_override_beats_every_derivation(platform_root, monkeypatch)
     assert reach.source == "override"
 
 
-def test_an_override_beats_the_bridge_gateway_too(platform_root, monkeypatch):
-    """Rule 1 stays rule 1 with the docker rule in front of it.
+def test_an_override_beats_host_alias_derivation_too(platform_root, monkeypatch):
+    """Rule 1 stays rule 1 even when host-alias derivation could answer.
 
     An operator behind a proxy, or on a custom network, wrote something this
     could derive around — and a derivation quietly winning would make the escape
     hatch untrustworthy exactly where it is needed.
     """
-    pin_runtime(monkeypatch, "docker")
-    forbid_gateway_probe(monkeypatch)
+    pin_runtime(monkeypatch, "podman")
     monkeypatch.setenv(cfg.ENV_CONTAINER_URL, "http://10.0.0.5:9000")
     reach = cfg.container_base_url(cfg.load({"bind_address": "0.0.0.0"}))
     assert reach.url == "http://10.0.0.5:9000"
@@ -1778,7 +1671,7 @@ def test_an_override_beats_the_bridge_gateway_too(platform_root, monkeypatch):
 def test_an_override_that_cannot_work_anywhere_is_refused(
     platform_root, monkeypatch, override, complaint
 ):
-    """Only the shapes that fail under every runtime; the rest is the operator's call."""
+    """Only the shapes that fail everywhere; the rest is the operator's call."""
     pin_runtime(monkeypatch, "podman")
     monkeypatch.setenv(cfg.ENV_CONTAINER_URL, override)
     reach = cfg.container_base_url(cfg.load())
@@ -1787,12 +1680,12 @@ def test_an_override_that_cannot_work_anywhere_is_refused(
 
 
 def test_a_loopback_override_is_left_alone(platform_root, monkeypatch):
-    """Wrong under every runtime lmer starts — and still the operator's to make.
+    """Wrong under standard container networking — and still the operator's to make.
 
     Second-guessing an explicit setting is how an escape hatch stops being one:
     a container in the host's own network namespace would correctly be told this.
     """
-    pin_runtime(monkeypatch, "docker")
+    pin_runtime(monkeypatch, "podman")
     monkeypatch.setenv(cfg.ENV_CONTAINER_URL, "http://127.0.0.1:8600")
     assert cfg.container_base_url(cfg.load()).url == "http://127.0.0.1:8600"
 
@@ -1838,30 +1731,6 @@ def test_the_assistant_is_given_the_url_and_the_secret(
         assert values[assistant.ENV_PLATFORM_CREDENTIAL] != secret
         assert assistant.ENV_PLATFORM_UNREACHABLE not in values
 
-
-def test_a_docker_host_with_a_wildcard_bind_needs_no_configuration(
-    platform_root, fake_lmer, long_lived, monkeypatch
-):
-    """The whole point of the docker rule, at the call site that spends it.
-
-    ``_prepare_environment`` is where the derivation becomes a variable the
-    session can read, and it runs once per start — so the probe it triggers is
-    one subprocess per assistant, not per tick.
-    """
-    pin_runtime(monkeypatch, "docker")
-    pin_gateway(monkeypatch, "172.17.0.1")
-    config = cfg.load({"lmer_bin": str(fake_lmer), "bind_address": "0.0.0.0"})
-    cfg.ensure_secret(config)
-
-    with started(config):
-        values = env_file_values()
-        assert values[assistant.ENV_PLATFORM_URL] == (
-            f"http://172.17.0.1:{cfg.DEFAULT_BIND_PORT}"
-        )
-        assert values[assistant.ENV_PLATFORM_CREDENTIAL] == (
-            cfg.active_assistant_credential()
-        )
-        assert assistant.ENV_PLATFORM_UNREACHABLE not in values
 
 
 def test_lmer_would_read_the_file_the_spawn_named(config, long_lived, monkeypatch):
@@ -1999,7 +1868,7 @@ def test_an_unreachable_platform_is_explained_instead_of_faked(
     config, long_lived, monkeypatch
 ):
     """The whole point of not deriving a URL blindly: the session is told why."""
-    pin_runtime(monkeypatch, "docker")
+    no_runtime(monkeypatch)
     cfg.ensure_secret(config)
 
     with started(config):
@@ -2008,7 +1877,7 @@ def test_an_unreachable_platform_is_explained_instead_of_faked(
         assert assistant.ENV_PLATFORM_CREDENTIAL not in values, (
             "a credential with nothing to spend it on is still a credential"
         )
-        assert "--add-host" in values[assistant.ENV_PLATFORM_UNREACHABLE]
+        assert cfg.ENV_BIND_ADDRESS in values[assistant.ENV_PLATFORM_UNREACHABLE]
 
 
 def test_a_host_with_no_secret_yet_gets_no_url_either(
@@ -2305,7 +2174,7 @@ def test_the_taskdef_teaches_the_assistant_to_name_the_runs_it_starts(platform_r
 
 @pytest.mark.parametrize("environment, reachable", [
     ({"LMER_PLATFORM_URL": "http://host.containers.internal:8600"}, True),
-    ({"LMER_PLATFORM_UNREACHABLE": "bound to 127.0.0.1 and the runtime is docker"},
+    ({"LMER_PLATFORM_UNREACHABLE": "no container runtime could be detected on this host"},
      False),
     # The env file could not be written at all: no URL and no reason either.
     ({}, False),
@@ -2370,7 +2239,7 @@ def test_an_unreachable_session_is_taught_to_find_the_gateway_itself(
 ):
     """The host's derivation can fail where the container's own read succeeds.
 
-    ``/proc/net/route`` is inside the container and needs no docker CLI, no
+    ``/proc/net/route`` is inside the container and needs no container CLI, no
     ``ip``, and no permission the session lacks — so on a wildcard bind the agent
     can often name the address the daemon could not, which turns "the fleet is
     broken" into one actionable sentence for the operator.
@@ -2379,7 +2248,7 @@ def test_an_unreachable_session_is_taught_to_find_the_gateway_itself(
         monkeypatch,
         cfg._unreachable_reason(
             cfg.load({"bind_address": "0.0.0.0", "bind_port": 8180}),
-            "wildcard", "docker",
+            "wildcard", None,
         ),
     )
     assert "/proc/net/route" in rendered
@@ -2421,7 +2290,7 @@ def test_a_second_start_does_not_rewrite_what_the_live_one_was_given(
     cfg.ensure_secret(config)
 
     with started(config):
-        pin_runtime(monkeypatch, "docker")
+        no_runtime(monkeypatch)
         with pytest.raises(assistant.AssistantAlreadyRunning):
             assistant.start(config)
         assert env_file_values()[assistant.ENV_PLATFORM_URL] == HOST_ALIAS_URL
@@ -2431,7 +2300,7 @@ def test_a_rotation_rewrites_the_environment_for_the_new_incarnation(
     config, long_lived, monkeypatch
 ):
     """A rotation is a stop and a start, so the successor gets its own file."""
-    pin_runtime(monkeypatch, "docker")
+    no_runtime(monkeypatch)
     cfg.ensure_secret(config)
 
     with started(config):

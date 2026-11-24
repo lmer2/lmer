@@ -200,16 +200,9 @@ class TestBuildWorkspaceMount:
         with patch("lmer_cli.mounts._is_selinux_enforcing", return_value=False):
             _is_selinux_enforcing.cache_clear()
             bind_path = Path("/tmp/workspace")
-            args = build_workspace_mount("docker", "my-workspace", bind_path)
+            args = build_workspace_mount("podman", "my-workspace", bind_path)
             assert f"{bind_path}:/workspace:rw" in args[1]
             assert "my-workspace" not in args[1]
-
-    def test_workspace_tmpfs_fallback_docker(self):
-        """Test tmpfs fallback for Docker when no mount specified"""
-        args = build_workspace_mount("docker", None, None)
-
-        assert "--mount" in args
-        assert "type=tmpfs,destination=/workspace" in args
 
     def test_workspace_tmpfs_fallback_podman(self):
         """Test tmpfs fallback for Podman when no mount specified"""
@@ -664,14 +657,14 @@ class TestBuildCheckoutMount:
     def test_mounts_checkout_as_workspace(self):
         with patch("lmer_cli.mounts._is_selinux_enforcing", return_value=False):
             _is_selinux_enforcing.cache_clear()
-            args = build_checkout_mount("docker", Path("/home/user/myproject"))
+            args = build_checkout_mount("podman", Path("/home/user/myproject"))
         assert args == ["-v", "/home/user/myproject:/workspace:rw"]
 
-    def test_does_not_mount_docker_socket(self):
+    def test_does_not_mount_podman_socket(self):
         with patch("lmer_cli.mounts._is_selinux_enforcing", return_value=False):
             _is_selinux_enforcing.cache_clear()
-            args = build_checkout_mount("docker", Path("/home/user/myproject"))
-        assert not any("docker.sock" in a for a in args)
+            args = build_checkout_mount("podman", Path("/home/user/myproject"))
+        assert not any("podman.sock" in a for a in args)
         assert not any("--group-add" in a for a in args)
 
 
@@ -684,10 +677,10 @@ class TestBuildServiceModeMounts:
         with patch("lmer_cli.mounts._is_selinux_enforcing", return_value=False):
             _is_selinux_enforcing.cache_clear()
             with patch("lmer_cli.mounts._find_container_socket", return_value=mock_sock):
-                args = build_service_mode_mounts("docker", Path("/home/user/myproject"))
+                args = build_service_mode_mounts("podman", Path("/home/user/myproject"))
         assert "-v" in args
         assert "/home/user/myproject:/workspace:rw" in args
-        assert any("docker.sock" in str(a) for a in args)
+        assert any("/run/podman/podman.sock:rw" in str(a) for a in args)
         assert "--group-add" in args
         assert "999" in args
 
@@ -695,9 +688,9 @@ class TestBuildServiceModeMounts:
         with patch("lmer_cli.mounts._is_selinux_enforcing", return_value=False):
             _is_selinux_enforcing.cache_clear()
             with patch("lmer_cli.mounts._find_container_socket", return_value=None):
-                args = build_service_mode_mounts("docker", Path("/home/user/myproject"))
+                args = build_service_mode_mounts("podman", Path("/home/user/myproject"))
         assert "/home/user/myproject:/workspace:rw" in args
-        assert not any("docker.sock" in str(a) for a in args)
+        assert not any("podman.sock" in str(a) for a in args)
 
 
 class TestResolveHostUvCacheDir:

@@ -295,7 +295,7 @@ class TestCredentialMounts:
 
     def test_default_harness_mounts_claude_credentials(self, tmp_path, monkeypatch):
         self._fake_home(tmp_path, monkeypatch, [".claude/.credentials.json", ".claude.json"])
-        args, _ = build_user_mounts("docker")
+        args, _ = build_user_mounts("podman")
         joined = " ".join(args)
         assert ".claude/.credentials.json:/home/developer/.claude/.credentials.json" in joined
         assert ".claude.json:/home/developer/.claude.json" in joined
@@ -305,20 +305,20 @@ class TestCredentialMounts:
             tmp_path, monkeypatch,
             [".claude/.credentials.json", ".codex/auth.json"],
         )
-        args, _ = build_user_mounts("docker", get_harness("codex"))
+        args, _ = build_user_mounts("podman", get_harness("codex"))
         joined = " ".join(args)
         assert ".codex/auth.json:/home/developer/.codex/auth.json" in joined
         assert ".claude" not in joined.replace(".codex", "")
 
     def test_missing_host_files_are_skipped(self, tmp_path, monkeypatch):
         self._fake_home(tmp_path, monkeypatch, [])
-        args, ssh = build_user_mounts("docker", get_harness("pi"))
+        args, ssh = build_user_mounts("podman", get_harness("pi"))
         assert args == []
         assert ssh is False
 
     def test_pi_auth_path(self, tmp_path, monkeypatch):
         self._fake_home(tmp_path, monkeypatch, [".pi/agent/auth.json"])
-        args, _ = build_user_mounts("docker", get_harness("pi"))
+        args, _ = build_user_mounts("podman", get_harness("pi"))
         assert any(
             ".pi/agent/auth.json:/home/developer/.pi/agent/auth.json" in a
             for a in args
@@ -332,7 +332,7 @@ class TestCredentialMounts:
         # config pi only reads, so it mounts ro (auth.json stays rw for
         # token refresh).
         self._fake_home(tmp_path, monkeypatch, [".pi/agent/models.json"])
-        args, _ = build_user_mounts("docker", get_harness("pi"))
+        args, _ = build_user_mounts("podman", get_harness("pi"))
         assert any(
             ".pi/agent/models.json:/home/developer/.pi/agent/models.host.json:ro" in a
             for a in args
@@ -344,7 +344,7 @@ class TestCredentialMounts:
 
     def test_pi_auth_json_stays_read_write(self, tmp_path, monkeypatch):
         self._fake_home(tmp_path, monkeypatch, [".pi/agent/auth.json"])
-        args, _ = build_user_mounts("docker", get_harness("pi"))
+        args, _ = build_user_mounts("podman", get_harness("pi"))
         assert any(
             ".pi/agent/auth.json:/home/developer/.pi/agent/auth.json:rw" in a
             for a in args
@@ -359,7 +359,7 @@ class TestCredentialMounts:
             [".claude/.credentials.json", ".claude.json", ".codex/auth.json"],
         )
         args, _ = build_user_mounts(
-            "docker", get_harness("claude"), [get_harness("codex")]
+            "podman", get_harness("claude"), [get_harness("codex")]
         )
         joined = " ".join(args)
         assert ".claude/.credentials.json:/home/developer/.claude/.credentials.json" in joined
@@ -368,7 +368,7 @@ class TestCredentialMounts:
     def test_extra_harnesses_missing_host_files_skipped(self, tmp_path, monkeypatch):
         self._fake_home(tmp_path, monkeypatch, [".claude/.credentials.json"])
         args, _ = build_user_mounts(
-            "docker", get_harness("claude"), [get_harness("codex")]
+            "podman", get_harness("claude"), [get_harness("codex")]
         )
         joined = " ".join(args)
         assert ".claude/.credentials.json" in joined
@@ -377,7 +377,7 @@ class TestCredentialMounts:
     def test_duplicate_harness_mounts_credentials_once(self, tmp_path, monkeypatch):
         self._fake_home(tmp_path, monkeypatch, [".codex/auth.json"])
         codex = get_harness("codex")
-        args, _ = build_user_mounts("docker", codex, [codex, codex])
+        args, _ = build_user_mounts("podman", codex, [codex, codex])
         assert len([a for a in args if ".codex/auth.json" in a]) == 1
 
     def test_no_extra_harnesses_matches_session_only_behavior(self, tmp_path, monkeypatch):
@@ -385,8 +385,8 @@ class TestCredentialMounts:
             tmp_path, monkeypatch,
             [".claude/.credentials.json", ".claude.json", ".codex/auth.json"],
         )
-        baseline, _ = build_user_mounts("docker", get_harness("claude"))
-        with_empty_extra, _ = build_user_mounts("docker", get_harness("claude"), [])
+        baseline, _ = build_user_mounts("podman", get_harness("claude"))
+        with_empty_extra, _ = build_user_mounts("podman", get_harness("claude"), [])
         assert with_empty_extra == baseline
         assert ".codex" not in " ".join(baseline)
 
@@ -607,7 +607,7 @@ class TestBuildCacheBust:
     def _build_cmd(self, tmp_path, **kwargs):
         with patch("lmer_cli.build.subprocess.call", return_value=0) as call, \
              patch("lmer_cli.build._build_provenance", return_value="test"):
-            build_image_local("docker", "img:v1", tmp_path, pull=False, **kwargs)
+            build_image_local("podman", "img:v1", tmp_path, pull=False, **kwargs)
             return call.call_args[0][0]
 
     def test_no_bust_args_by_default(self, tmp_path):
@@ -650,7 +650,7 @@ class TestHandleBuildUpdateHarnessCli:
         from lmer_cli import cli
 
         monkeypatch.setenv("LMER_IMAGE", "img:test")
-        with patch.object(cli, "detect_runtime", return_value="docker"), \
+        with patch.object(cli, "detect_runtime", return_value="podman"), \
              patch.object(cli, "build_image", return_value=True) as build:
             rc = cli._handle_build(["--update-harness", "all"])
 
@@ -661,7 +661,7 @@ class TestHandleBuildUpdateHarnessCli:
         from lmer_cli import cli
 
         monkeypatch.setenv("LMER_IMAGE", "img:test")
-        with patch.object(cli, "detect_runtime", return_value="docker"), \
+        with patch.object(cli, "detect_runtime", return_value="podman"), \
              patch.object(cli, "build_image", return_value=True) as build:
             rc = cli._handle_build(["--update-claude"])
 

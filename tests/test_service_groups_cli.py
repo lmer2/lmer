@@ -83,20 +83,20 @@ class TestStartingMember:
 
     def test_service_inside_a_group_supplies_the_starting_container(self):
         with patch("lmer_cli.cli.resolve_group", return_value=self.MEMBERS):
-            target = resolve_service_target("docker", "web", "stack")
+            target = resolve_service_target("podman", "web", "stack")
         assert target == ("aaa111", "/srv/app", "web")
 
     def test_group_alone_starts_targetless(self):
         """No invented default: the agent picks, and nothing is picked for it."""
         with patch("lmer_cli.cli.resolve_group", return_value=self.MEMBERS):
-            assert resolve_service_target("docker", None, "stack") == (
+            assert resolve_service_target("podman", None, "stack") == (
                 None, None, None,
             )
 
     def test_non_member_is_refused_with_the_member_list(self):
         with patch("lmer_cli.cli.resolve_group", return_value=self.MEMBERS):
             with pytest.raises(ServiceError) as exc:
-                resolve_service_target("docker", "worker", "stack")
+                resolve_service_target("podman", "worker", "stack")
         message = str(exc.value)
         assert "worker" in message and "web" in message and "db" in message
 
@@ -107,7 +107,7 @@ class TestStartingMember:
             side_effect=ServiceError("No running containers in compose project"),
         ):
             with pytest.raises(ServiceError):
-                resolve_service_target("docker", None, "stack")
+                resolve_service_target("podman", None, "stack")
 
     def test_single_service_mode_is_untouched(self):
         """Without a group, resolution is exactly the pre-#312 pair of calls."""
@@ -116,7 +116,7 @@ class TestStartingMember:
         ) as resolve, patch(
             "lmer_cli.cli.inspect_container_workdir", return_value="/app"
         ):
-            assert resolve_service_target("docker", "web", None) == (
+            assert resolve_service_target("podman", "web", None) == (
                 "ccc333", "/app", "web",
             )
-        resolve.assert_called_once_with("docker", "web")
+        resolve.assert_called_once_with("podman", "web")

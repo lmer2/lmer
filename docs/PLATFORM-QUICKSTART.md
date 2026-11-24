@@ -112,9 +112,9 @@ LMER_PLATFORM_CONTAINER_URL=https://example.host:8180 \
     lmer platform run --bind 127.0.0.1 --port 7180
 ```
 
-Without the variable, a wildcard bind lets the daemon derive a container
-address on its own (podman's host alias, or docker's bridge gateway); behind a
-loopback bind + proxy it cannot, so the variable is required in this shape.
+Without the variable, a loopback or wildcard bind resolves through Podman's
+`host.containers.internal` alias; behind a reverse proxy or loopback-only
+tunnel it cannot reach the external endpoint, so set the variable explicitly.
 
 **Gotcha:** sessions capture the container URL at *spawn time*. If you change
 it — moving behind a proxy, changing ports — a surviving assistant from the

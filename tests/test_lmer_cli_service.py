@@ -32,7 +32,7 @@ class TestResolveContainer:
         """Compose label match short-circuits before name matching."""
         label = _ps_result("abc123def456\tmyappdev-myapp-1\n")
         with patch("lmer_cli.service.subprocess.run", side_effect=[label]) as m:
-            cid = resolve_container("docker", "myapp")
+            cid = resolve_container("podman", "myapp")
         assert cid == "abc123def456"
         first_args = m.call_args_list[0].args[0]
         assert any(
@@ -46,16 +46,16 @@ class TestResolveContainer:
         with patch(
             "lmer_cli.service.subprocess.run", side_effect=[no_label, by_name]
         ):
-            cid = resolve_container("docker", "my-service")
+            cid = resolve_container("podman", "my-service")
         assert cid == "abc123def456"
 
     def test_substring_match_is_ignored(self):
         """Substring-collision regression: with --service myapp and no compose
-        label, docker's substring filter returns both myappdev-database-1
+        label, the runtime's substring filter returns both myappdev-database-1
         and myappdev-myapp-1; neither matches exactly, so we error
         rather than pick one."""
         no_label = _ps_result("")
-        # Docker returns substring matches; neither name equals 'myapp'.
+        # Substring filter matches; neither name equals 'myapp'.
         by_name = _ps_result(
             "bfa20c97f890\tmyappdev-database-1\n"
             "06f9080e172f\tmyappdev-myapp-1\n"
@@ -68,7 +68,7 @@ class TestResolveContainer:
             side_effect=[no_label, by_name, running],
         ):
             with pytest.raises(ServiceError, match="No running container matched"):
-                resolve_container("docker", "myapp")
+                resolve_container("podman", "myapp")
 
     def test_label_match_with_multiple_containers_errors(self):
         """If the compose service has scaled replicas, refuse to pick one."""
@@ -79,7 +79,7 @@ class TestResolveContainer:
             with pytest.raises(
                 ServiceError, match="Multiple containers share compose service"
             ):
-                resolve_container("docker", "svc")
+                resolve_container("podman", "svc")
 
     def test_raises_on_no_match(self):
         no_label = _ps_result("")
@@ -90,7 +90,7 @@ class TestResolveContainer:
             side_effect=[no_label, no_name, running],
         ):
             with pytest.raises(ServiceError, match="No running container matched"):
-                resolve_container("docker", "nonexistent")
+                resolve_container("podman", "nonexistent")
 
     def test_raises_on_runtime_failure(self):
         with patch(
@@ -98,13 +98,13 @@ class TestResolveContainer:
             side_effect=FileNotFoundError("not found"),
         ):
             with pytest.raises(ServiceError, match="Failed to query"):
-                resolve_container("docker", "svc")
+                resolve_container("podman", "svc")
 
     def test_raises_on_nonzero_return(self):
         err = _ps_result("", returncode=1, stderr="permission denied")
         with patch("lmer_cli.service.subprocess.run", return_value=err):
             with pytest.raises(ServiceError, match="permission denied"):
-                resolve_container("docker", "svc")
+                resolve_container("podman", "svc")
 
 
 class TestInspectContainerWorkdir:
@@ -115,18 +115,18 @@ class TestInspectContainerWorkdir:
         mock_result.returncode = 0
         mock_result.stdout = "/app\n"
         with patch("lmer_cli.service.subprocess.run", return_value=mock_result):
-            assert inspect_container_workdir("docker", "abc123") == "/app"
+            assert inspect_container_workdir("podman", "abc123") == "/app"
 
     def test_returns_fallback_on_empty(self):
         mock_result = MagicMock()
         mock_result.returncode = 0
         mock_result.stdout = ""
         with patch("lmer_cli.service.subprocess.run", return_value=mock_result):
-            assert inspect_container_workdir("docker", "abc123") == "/"
+            assert inspect_container_workdir("podman", "abc123") == "/"
 
     def test_returns_fallback_on_error(self):
         with patch("lmer_cli.service.subprocess.run", side_effect=Exception("fail")):
-            assert inspect_container_workdir("docker", "abc123") == "/"
+            assert inspect_container_workdir("podman", "abc123") == "/"
 
 
 def _inspect_result(rows: list[tuple[str, str, str, str]]) -> MagicMock:
@@ -153,16 +153,16 @@ class TestResolveGroup:
         with patch(
             "lmer_cli.service.subprocess.run", side_effect=[ps, inspect]
         ) as m:
-            members = resolve_group("docker", "stack", announce=False)
+            members = resolve_group("podman", "stack", announce=False)
 
         assert [m_.service for m_ in members] == ["db", "web"]  # sorted by service
         assert members[1].container_id == "aaa111"
-        assert members[1].container_name == "stack-web-1"  # docker's slash stripped
+        assert members[1].container_name == "stack-web-1"  # leading slash stripped
         assert members[1].workdir == "/srv/app"
         ps_args = m.call_args_list[0].args[0]
         assert "label=com.docker.compose.project=stack" in ps_args
         # Every member inspected in one call, not one call each.
-        assert m.call_args_list[1].args[0][:2] == ["docker", "inspect"]
+        assert m.call_args_list[1].args[0][:2] == ["podman", "inspect"]
         assert len(m.call_args_list) == 2
 
     def test_twelve_members_still_cost_two_calls(self):
@@ -178,7 +178,7 @@ class TestResolveGroup:
         with patch(
             "lmer_cli.service.subprocess.run", side_effect=[ps, inspect]
         ) as m:
-            members = resolve_group("docker", "stack", announce=False)
+            members = resolve_group("podman", "stack", announce=False)
 
         assert len(members) == 12
         assert len(m.call_args_list) == 2
@@ -190,7 +190,7 @@ class TestResolveGroup:
             ("ccc333", "/stray", "", '{"com.docker.compose.project":"stack"}'),
         ])
         with patch("lmer_cli.service.subprocess.run", side_effect=[ps, inspect]):
-            members = resolve_group("docker", "stack", announce=False)
+            members = resolve_group("podman", "stack", announce=False)
 
         assert members[0].service == "stray"
         assert members[0].workdir == "/"  # empty WorkingDir falls back
@@ -200,7 +200,7 @@ class TestResolveGroup:
         ps = _ps_result("ddd444\tstack-web-1\n")
         inspect = _inspect_result([("ddd444", "/stack-web-1", "/app", "not-json")])
         with patch("lmer_cli.service.subprocess.run", side_effect=[ps, inspect]):
-            members = resolve_group("docker", "stack", announce=False)
+            members = resolve_group("podman", "stack", announce=False)
 
         assert [m_.service for m_ in members] == ["stack-web-1"]
 
@@ -217,7 +217,7 @@ class TestResolveGroup:
             side_effect=[empty, all_ids, inspect],
         ):
             with pytest.raises(ServiceError) as exc:
-                resolve_group("docker", "stcak", announce=False)
+                resolve_group("podman", "stcak", announce=False)
 
         assert "stcak" in str(exc.value)
         assert "other" in str(exc.value)
@@ -231,7 +231,7 @@ class TestResolveGroup:
             side_effect=[ps, failed, failed],
         ) as m:
             with pytest.raises(ServiceError, match="no such object"):
-                resolve_group("docker", "stack", announce=False)
+                resolve_group("podman", "stack", announce=False)
         templates = [
             call.args[0][-1] for call in m.call_args_list[1:]
         ]
@@ -276,7 +276,7 @@ class TestScaledServices:
     def _members(self):
         ps, inspect = self._scaled()
         with patch("lmer_cli.service.subprocess.run", side_effect=[ps, inspect]):
-            return resolve_group("docker", "stack", announce=False)
+            return resolve_group("podman", "stack", announce=False)
 
     def test_the_service_name_does_not_depend_on_the_replica_count(self):
         """The name a member is addressed by must not move when a sibling stops:
@@ -316,7 +316,7 @@ class TestScaledServices:
              '{"com.docker.compose.service":"web"}'),
         ])
         with patch("lmer_cli.service.subprocess.run", side_effect=[ps, inspect]):
-            members = resolve_group("docker", "stack", announce=False)
+            members = resolve_group("podman", "stack", announce=False)
 
         assert [m.service for m in members] == ["web"]
         assert member_of(members, "web").container_id == "aaa111"
@@ -338,7 +338,7 @@ class TestPartialInspect:
         partial.returncode = 1
         partial.stderr = "Error: No such object: bbb222"
         with patch("lmer_cli.service.subprocess.run", side_effect=[ps, partial]):
-            members = resolve_group("docker", "stack", announce=False)
+            members = resolve_group("podman", "stack", announce=False)
 
         assert [m.service for m in members] == ["web"]
 
@@ -352,18 +352,17 @@ class TestPartialInspect:
             ("bbb222", "/stack-db-1", "/", '{"com.docker.compose.service":"db"}'),
         ])
         with patch("lmer_cli.service.subprocess.run", side_effect=[ps, mixed]):
-            members = resolve_group("docker", "stack", announce=False)
+            members = resolve_group("podman", "stack", announce=False)
 
         assert [m.service for m in members] == ["db"]
 
 
 class TestIdFieldFallback:
-    """Neither id spelling can take the feature down on either runtime."""
+    """Neither id spelling can take the feature down across Podman versions."""
 
     def test_the_second_spelling_is_tried_when_the_first_yields_nothing(self):
-        """The podman question this removes: docker takes both spellings, and a
-        runtime that resolves template keys the other way gets the other one
-        rather than a group that never resolves."""
+        """Fallback: a runtime or template resolver that prefers ``{{.Id}}``
+        gets the second spelling rather than a group that never resolves."""
         ps = _ps_result("aaa111\tstack-web-1\n")
         unknown_field = _ps_result(
             "", returncode=125, stderr='template: unknown field ".ID"'
@@ -376,7 +375,7 @@ class TestIdFieldFallback:
             "lmer_cli.service.subprocess.run",
             side_effect=[ps, unknown_field, good],
         ) as m:
-            members = resolve_group("docker", "stack", announce=False)
+            members = resolve_group("podman", "stack", announce=False)
 
         assert [member.service for member in members] == ["web"]
         assert m.call_args_list[2].args[0][-1].startswith("{{.Id}}")
@@ -390,6 +389,6 @@ class TestIdFieldFallback:
         with patch(
             "lmer_cli.service.subprocess.run", side_effect=[ps, good]
         ) as m:
-            resolve_group("docker", "stack", announce=False)
+            resolve_group("podman", "stack", announce=False)
 
         assert len(m.call_args_list) == 2

@@ -11,13 +11,13 @@
 # (see lmer_platform.ui_build). Here the bundle is built during the image build
 # and baked in, so deploying the platform is a pull.
 #
-#   docker build -f Dockerfile.platform -t lmer-platform:dev \
+#   podman build -f Dockerfile.platform -t lmer-platform:dev \
 #       --build-arg BUILD_UID="$(id -u)" --build-arg BUILD_GID="$(id -g)" \
 #       --build-arg LMER_BUILD_COMMIT="$(git rev-parse HEAD)" .
 #   scripts/platform-container-run.sh --image lmer-platform:dev
 #
 # Running it is not a one-liner, so the run helper is the example: this container
-# builds `docker run -v <host-path>:...` arguments that the *host's* daemon
+# builds `podman create -v <host-path>:...` arguments that the *host's* engine
 # resolves, which makes every path it derives from $HOME a claim about the host.
 # So $HOME/.lmer is bind-mounted at the IDENTICAL absolute path, HOME is the
 # host's home, --user matches the BUILD_UID/BUILD_GID above, and the network is
@@ -75,31 +75,19 @@ LABEL org.opencontainers.image.description="lmer orchestrator platform — contr
 #   registry entry's recorded pid against the processes in *this* container's PID
 #   namespace, and python:3.12-slim ships no ps to do it with. A few hundred
 #   kilobytes for the tool the checklist is written around.
-# docker-ce-cli: the *client* only. `lmer` starts session containers by talking
-#   to the host's daemon over the bind-mounted socket; this image runs no engine
-#   of its own. Debian ships no client-only package (its docker.io is the whole
-#   engine), so the client comes from Docker's own repository the way the session
-#   image gets it. Not pinned to an exact apt version deliberately: the client is
-#   wire-compatible across engine versions, and an exact pin makes "that version
-#   left the repository" a build failure. The keyring is what makes the download
-#   verifiable, and the suite is read from the base image rather than hardcoded so
-#   a base-image Debian bump does not silently install a foreign build.
+# podman-remote: the client only. `lmer` starts session containers by talking to
+#   the host's Podman socket via CONTAINER_HOST. platform-container-run.sh mounts
+#   the socket at its host path and sets CONTAINER_HOST to match; the ENV below
+#   is only the fallback for a hand-run container. This image runs no engine of
+#   its own.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
-        curl \
         git \
-        procps && \
-    install -m 0755 -d /etc/apt/keyrings && \
-    curl -fsSL https://download.docker.com/linux/debian/gpg \
-        -o /etc/apt/keyrings/docker.asc && \
-    chmod a+r /etc/apt/keyrings/docker.asc && \
-    printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian %s stable\n' \
-        "$(dpkg --print-architecture)" \
-        "$(. /etc/os-release && echo "$VERSION_CODENAME")" \
-        > /etc/apt/sources.list.d/docker.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends docker-ce-cli && \
+        procps \
+        podman-remote && \
+    ln -s /usr/bin/podman-remote /usr/local/bin/podman && \
+    test -x /usr/local/bin/podman && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
@@ -133,12 +121,11 @@ RUN pip install --no-cache-dir .
 ENV LMER_PLATFORM_UI_DIST=/opt/lmer/ui
 COPY --from=ui-builder /build/web/dist /opt/lmer/ui
 
-# The daemon drives the host's engine through the docker client on the mounted
-# socket, whatever that engine is. Image ENV is in os.environ before the daemon's
-# first-wins .env load, so a host-only LMER_CONTAINER_RUNTIME=podman in the
-# mounted ~/.lmer/.env cannot reach detect_runtime() here, however this
-# container is started.
-ENV LMER_CONTAINER_RUNTIME=docker
+# The daemon drives the host's engine through podman-remote on the mounted
+# socket. Image ENV is in os.environ before the daemon's first-wins .env load,
+# so a host .env cannot reach detect_runtime() here.
+ENV LMER_CONTAINER_RUNTIME=podman
+ENV CONTAINER_HOST=unix:///run/podman/podman.sock
 
 # Bake build provenance so a running platform can answer "what commit is this
 # image?" — /opt/lmer has no .git. Placed after the heavy layers so a changing
@@ -164,8 +151,8 @@ WORKDIR /home/developer
 # here; publishing it is the operator's `-p`, as is the reachable bind above.
 EXPOSE 8600
 
-# `lmer platform` with the subcommand as the command, so `docker run <image>`
-# serves the control plane and `docker run <image> status` (or secret, rescan,
+# `lmer platform` with the subcommand as the command, so `podman run <image>`
+# serves the control plane and `podman run <image> status` (or secret, rescan,
 # runs, adopt, forget, spawn, resume) reaches the same CLI without an override of
 # the entrypoint. `setup-ui` is reachable too but cannot work here: the runtime
 # stage carries no web/ sources to build, and the bundle it would install is

@@ -33,11 +33,11 @@ def fake(tmp_path, monkeypatch):
     registry.ensure_sessions_dir()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    shim = bin_dir / "docker"
+    shim = bin_dir / "podman"
     shim.write_text(f'#!/bin/sh\nexec {sys.executable} {FAKE} "$@"\n')
     shim.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv(runtime.RUNTIME_ENV, "docker")
+    monkeypatch.setenv(runtime.RUNTIME_ENV, "podman")
     container_follow._supports_sig_proxy.cache_clear()
     state = tmp_path / "containers"
     monkeypatch.setenv("FAKE_RUNTIME_STATE", str(state))
@@ -66,11 +66,11 @@ def labelled(fake, session_id, script="exit 0", *, start=True):
         repo_host=None, repo_project=None, run_slug=None, platform_session=session_id,
         platform_instance=containers.platform_instance(),
     )
-    subprocess.run(["docker", "create", *labels, "--cidfile", str(cid_file),
+    subprocess.run(["podman", "create", *labels, "--cidfile", str(cid_file),
                     "fake-image", "/bin/sh", "-c", script], check=True)
     cid = cid_file.read_text()
     if start:
-        subprocess.run(["docker", "start", cid], check=True)
+        subprocess.run(["podman", "start", cid], check=True)
         assert wait_until(lambda: (fake.state / cid / "exit").exists() or "sleep" in script,
                           budget=SETTLE)
     return cid
@@ -355,7 +355,7 @@ def test_a_queued_sweep_removal_fails_closed_when_the_registry_cannot_be_listed(
     cid = labelled(fake, "s-1")
     half_removed(fake, cid)
     _unlistable_by_scandir(monkeypatch)
-    containers._sweep_remove("docker", containers._platform_filter(), cid)
+    containers._sweep_remove("podman", containers._platform_filter(), cid)
     assert (fake.state / cid).exists()
     assert rm_calls(fake, cid) == []
 
@@ -385,7 +385,7 @@ def test_a_queued_sweep_removal_checks_the_registry_in_full_again(fake, monkeypa
     half_removed(fake, cid)
     registry.register("s-live", pid=os.getpid(), log_path=str(fake.tmp / "live.log"))
     _unreadable(monkeypatch, "s-live")
-    containers._sweep_remove("docker", containers._platform_filter(), cid)
+    containers._sweep_remove("podman", containers._platform_filter(), cid)
     assert (fake.state / cid).exists()
     assert rm_calls(fake, cid) == []
 
@@ -400,8 +400,8 @@ def test_the_platform_rm_runs_in_a_session_of_its_own(monkeypatch):
         return subprocess.CompletedProcess(args, 0, "", "")
 
     monkeypatch.setattr(containers.subprocess, "run", run)
-    containers._rm("docker", "c1")
-    containers._kill("docker", "c1")
+    containers._rm("podman", "c1")
+    containers._kill("podman", "c1")
     assert seen == [("rm", True), ("kill", False)]
 
 
@@ -488,10 +488,10 @@ def test_a_stop_thread_that_cannot_start_does_not_leave_the_queue_busy(monkeypat
 def test_a_queued_sweep_removal_checks_again_before_acting(fake):
     """The runtime may have recovered while the job waited its turn."""
     cid = labelled(fake, "s-1")
-    containers._sweep_remove("docker", containers._platform_filter(), cid)
+    containers._sweep_remove("podman", containers._platform_filter(), cid)
     assert (fake.state / cid).exists()
     half_removed(fake, cid)
-    containers._sweep_remove("docker", containers._platform_filter(), cid)
+    containers._sweep_remove("podman", containers._platform_filter(), cid)
     assert not (fake.state / cid).exists()
 
 
@@ -504,7 +504,7 @@ def test_the_sweep_spares_a_running_container_it_cannot_inspect(fake, monkeypatc
     assert containers.wait_for_removals(timeout=SETTLE)
     assert (fake.state / cid).exists()
     monkeypatch.delenv("FAKE_RUNTIME_FAIL_INSPECT")
-    subprocess.run(["docker", "rm", "--force", cid], check=True)
+    subprocess.run(["podman", "rm", "--force", cid], check=True)
 
 
 def test_a_sweep_that_cannot_remove_warns_once_per_container(fake, monkeypatch, caplog):

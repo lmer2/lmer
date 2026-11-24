@@ -17,7 +17,7 @@ LINES="${2:-50}"
 # so a broken one cannot stand between the agent and the logs it asked for —
 # which is the moment those logs are most likely to be what it needs.
 if [ -n "$1" ]; then
-    exec docker logs --tail "$LINES" -f "$1"
+    exec podman logs --tail "$LINES" -f "$1"
 fi
 
 SERVICE_CONTAINER="$LMER_SERVICE_CONTAINER"
@@ -46,4 +46,4 @@ if [ -z "$SERVICE_CONTAINER" ]; then
     exit 1
 fi
 
-exec docker logs --tail "$LINES" -f "$SERVICE_CONTAINER"
+exec podman logs --tail "$LINES" -f "$SERVICE_CONTAINER"

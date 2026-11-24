@@ -261,7 +261,7 @@ See [RELEASE-FLOW.md](./RELEASE-FLOW.md).
 12. **Real environments, safely shared.** Service mode reuses a running
     stack; slots keep agents from colliding on it.
 13. **A compliant base.** The session image is built on a FIPS-capable
-    base and runs on Docker or Podman.
+    base and runs on Podman.
 14. **Releases are boring on purpose.** Signed tags, tokenless publishing
     and a public-before-internal order make shipping a checklist, not an
     event.

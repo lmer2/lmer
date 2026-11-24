@@ -82,17 +82,17 @@ def test_a_cut_never_leaves_a_separator_before_the_suffix():
 # --- create, against the fake runtime -----------------------------------------
 
 
-@pytest.fixture(params=["docker", "podman"])
-def fake(request, tmp_path, monkeypatch):
+@pytest.fixture
+def fake(tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    shim = bin_dir / request.param
+    shim = bin_dir / "podman"
     shim.write_text(f'#!/bin/sh\nexec {sys.executable} {FAKE} "$@"\n')
     shim.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_RUNTIME_STATE", str(tmp_path / "containers"))
-    monkeypatch.setenv("FAKE_RUNTIME_FLAVOR", request.param)
-    return request.param
+    monkeypatch.setenv("FAKE_RUNTIME_FLAVOR", "podman")
+    return "podman"
 
 
 def _args(rt, name, cid_file):

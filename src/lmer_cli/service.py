@@ -1,8 +1,8 @@
 """
-Service mode: resolve running Docker containers for target-exec.
+Service mode: resolve running Podman containers for target-exec.
 
 This module handles finding and inspecting running containers so lmer
-can use `docker exec` to run commands inside a project's dev environment.
+can use `podman exec` to run commands inside a project's dev environment.
 """
 
 import json
@@ -24,7 +24,7 @@ class ServiceError(Exception):
     pass
 
 
-def _docker_ps(runtime: str, filter_arg: str) -> list[tuple[str, str]]:
+def _podman_ps(runtime: str, filter_arg: str) -> list[tuple[str, str]]:
     """
     Run `runtime ps --filter <filter_arg>` and return [(id, name), ...].
 
@@ -64,13 +64,13 @@ def resolve_container(
     1. Compose service label `com.docker.compose.service=<service_name>`.
     2. Exact container name `<service_name>`.
 
-    Docker's `--filter name=` is a *substring* match, so this function
+    Podman's `--filter name=` is a *substring* match, so this function
     post-filters the results to enforce an exact-name match. This is what
     keeps `--service myapp` from accidentally selecting
     `myappdev-database-1`.
 
     Args:
-        runtime: Container runtime ('docker' or 'podman')
+        runtime: Container runtime ('podman')
         service_name: Compose service name OR exact container name
         announce: Whether a successful resolution prints its line to stderr.
             True for the interactive path, where the line confirms that
@@ -87,7 +87,7 @@ def resolve_container(
         ServiceError: If no unambiguous match is found
     """
     # 1. Compose service label
-    label_matches = _docker_ps(
+    label_matches = _podman_ps(
         runtime, f"label={COMPOSE_SERVICE_LABEL}={service_name}"
     )
     if len(label_matches) == 1:
@@ -106,11 +106,11 @@ def resolve_container(
             f"{names}. Pass an exact container name to disambiguate."
         )
 
-    # 2. Exact container name. Docker's name filter is a substring match,
+    # 2. Exact container name. The name filter is a substring match,
     # so we ask for it and then keep only true-equal matches.
     name_matches = [
         (cid, name)
-        for cid, name in _docker_ps(runtime, f"name={service_name}")
+        for cid, name in _podman_ps(runtime, f"name={service_name}")
         if name == service_name
     ]
     if len(name_matches) == 1:
@@ -148,7 +148,7 @@ def inspect_container_workdir(runtime: str, container_id: str) -> str:
     Get the working directory configured in a container.
 
     Args:
-        runtime: Container runtime ('docker' or 'podman')
+        runtime: Container runtime ('podman')
         container_id: Container ID to inspect
 
     Returns:
@@ -307,7 +307,7 @@ def resolve_group(
     accepting either replica's container name.
 
     Args:
-        runtime: Container runtime ('docker' or 'podman')
+        runtime: Container runtime ('podman')
         project: Compose project name — the group
         announce: Whether a successful resolution prints its line to stderr,
             for the same reason :func:`resolve_container` takes the flag.
@@ -315,7 +315,7 @@ def resolve_group(
     Raises:
         ServiceError: when the project has no running containers.
     """
-    ids = [cid for cid, _ in _docker_ps(
+    ids = [cid for cid, _ in _podman_ps(
         runtime, f"label={COMPOSE_PROJECT_LABEL}={project}"
     )]
     members = [
