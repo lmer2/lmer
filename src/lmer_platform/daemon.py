@@ -182,6 +182,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     spawn_cmd.add_argument("--harness", help="Harness name")
     spawn_cmd.add_argument(
+        "--allow-unlisted-push", dest="allow_unlisted_push", action="store_true",
+        help="Start a push-delivering task even when LMER_PUSH_ALLOW_LIST / "
+             "taskdef push_allow does not cover the repository (#196)",
+    )
+    spawn_cmd.add_argument(
         "--ports", type=int, default=0,
         help="Number of host ports to publish for the session",
     )
@@ -808,6 +813,7 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
         agents=args.agents,
         harness=args.harness,
         ports=args.ports,
+        allow_unlisted_push=args.allow_unlisted_push,
     )
     try:
         result = spawn_session(config, request)

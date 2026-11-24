@@ -132,6 +132,27 @@ into a junk entry.
 > live push grant. Only the **top-level** `push_allow` key grants, and only
 > a list of strings there counts.
 
+### `push_delivery:` — whether the task's deliverable is a push
+
+```yaml
+push_delivery: true
+```
+
+The spawn-time push allow-list check (#196, see `LMER_PUSH_ALLOW_WARNING` in
+[LMER-CLI.md](./LMER-CLI.md)) **refuses** a launch whose target repository no
+allow-list entry names only when the task delivers by pushing; every other
+task gets a warning and starts. A taskdef says which it is with a top-level
+boolean `push_delivery`. Without one, lmer falls back to its canonical
+push-delivering names (`develop`, `followup`, `masterplan`, `modernize`,
+`release`), so a taskdef under any other name — an adopter's `implement` or
+`fix` — should declare `push_delivery: true`, and a read-only task that
+happens to carry one of those names declares `push_delivery: false`.
+
+It resolves exactly like `push_allow:` — **trusted tiers only**, fail-soft,
+and only a real YAML boolean counts (`"yes"` or `1` is ignored and the name
+fallback applies). The declaration changes only what happens at launch:
+`gate-push` enforces the allow list for every task whatever it says.
+
 ## Tier ownership
 
 Each tier has one clear owner:

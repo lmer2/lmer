@@ -164,7 +164,7 @@ from work_repo.utils import (
     classify_target, is_work_item, repository_of, sanitize_task_target,
 )
 from lmer_schema.manifest import ManifestError, load_manifest
-from lmer_cli.env_sources import env_with_overrides
+from lmer_cli.env_sources import current_env_value, env_with_overrides
 from lmer_cli.harness import (
     CODEX_SEED_ERROR_ENV, EFFORT_LEVELS, HARNESSES, REASONING_EFFORT_ENV, known_harnesses,
 )
@@ -177,6 +177,7 @@ from lmer_cli.mounts import (
     format_mount_links,
 )
 from lmer_cli.push_allow import PUSH_ALLOW_WARNING_ENV, check_spawn_push_allow
+from lmer_cli.runtime import default_env_file_candidates
 from lmer_cli.resolve import is_likely_url
 from lmer_cli.supervisor import (
     CONTAINER_SESSION_LOG_DIR,
@@ -364,6 +365,11 @@ REPO_URL_FLAG = "--repo-url"
 #: removed: see :func:`spawn_session`.
 NO_REPO_ENV = "LMER_NO_REPO"
 
+#: The CLI flag that lets a push-delivering task launch against a repository
+#: the push allow list does not cover (#196); emitted from
+#: :attr:`SpawnRequest.allow_unlisted_push`.
+ALLOW_UNLISTED_PUSH_FLAG = "--allow-unlisted-push"
+
 #: ``lmer`` flags the platform reserves for itself, refused in ``extra_args``,
 #: which arrives verbatim from the ``POST /api/sessions`` body — reachable input
 #: rather than a caller mistake, hence a refusal rather than a note in the docs.
@@ -465,6 +471,12 @@ _RESERVED_ARGS = (
     # Emitted from ``repo_url`` and recorded as the run's repo; a second spelling
     # would clone something the entry does not name.
     REPO_URL_FLAG,
+    # Emitted from ``SpawnRequest.allow_unlisted_push`` (#196). The platform
+    # runs the spawn-time push allow-list check itself, before the child
+    # exists, from that typed field: a spelling in extra_args would reach the
+    # child's check while the platform's own refused or warned on a different
+    # premise, and the override would be one nobody's request body shows.
+    ALLOW_UNLISTED_PUSH_FLAG,
 )
 
 
@@ -911,6 +923,11 @@ class SpawnRequest:
                     f"{request.source_session_id!r}"
                 )
             _reject_unsafe_session_id(request.source_session_id)
+        if not isinstance(request.allow_unlisted_push, bool):
+            raise SpawnError(
+                "allow_unlisted_push must be true or false, got "
+                f"{request.allow_unlisted_push!r}"
+            )
         if request.allow_unsigned_source is not None:
             if request.allow_unsigned_source != request.source_session_id:
                 raise SpawnError(
@@ -2844,6 +2861,22 @@ def _clone_url_without_secrets(url: str) -> Optional[str]:
     return None if url_has_embedded_credential(url) else url
 
 
+def _push_allow_notice(push_check) -> str:
+    """The spawn-time push allow-list notice the child should carry, or ``""``.
+
+    Mirrors ``lmer_cli.cli._apply_spawn_push_check``: an uncovered target warns
+    for a push-delivering task or a configured list; a covered one warns only
+    when its grants limit the refs and the task delivers a push.
+    """
+    if push_check is None or not push_check.warning:
+        return ""
+    if not push_check.allowed:
+        if push_check.push_delivering or push_check.configured:
+            return push_check.warning
+        return ""
+    return push_check.warning if push_check.push_delivering else ""
+
+
 def _build_command(
     config: PlatformConfig, request: SpawnRequest, *, launch_uid: Optional[str] = None
 ) -> list:
@@ -2937,7 +2970,7 @@ def _build_command(
     if launch_uid:
         cmd += [f"{LAUNCH_UID_FLAG}={launch_uid}"]
     if request.allow_unlisted_push:
-        cmd += ["--allow-unlisted-push"]
+        cmd += [ALLOW_UNLISTED_PUSH_FLAG]
     cmd += [str(arg) for arg in request.extra_args]
     return cmd
 
@@ -3994,7 +4027,11 @@ def _spawn_session(
         push_check = check_spawn_push_allow(
             repo_url or identity_url,
             taskdef=request.taskdef,
-            allow_list=os.environ.get("LMER_PUSH_ALLOW_LIST", ""),
+            # The value the child will load, not the daemon's startup copy: a
+            # .env edit must reach the next launch without a restart (#196).
+            allow_list=current_env_value(
+                "LMER_PUSH_ALLOW_LIST", default_env_file_candidates()
+            ) or "",
         )
         if (
             not push_check.allowed
@@ -4002,7 +4039,11 @@ def _spawn_session(
             and push_check.configured
             and not request.allow_unlisted_push
         ):
-            raise SpawnError(push_check.warning)
+            raise SpawnError(
+                f"{push_check.warning} To start anyway, send "
+                '"allow_unlisted_push": true in the spawn request '
+                f"(lmer platform spawn {ALLOW_UNLISTED_PUSH_FLAG})."
+            )
     command = _build_command(config, request, launch_uid=launch_uid)
 
     # Before anything is created on disk, so a range with no free port leaves no
@@ -4063,15 +4104,7 @@ def _spawn_session(
             ),
             "LMER_PLATFORM_ASSISTANT_NAME": config.assistant_name,
             authority.ENV: supervisor_level,
-            PUSH_ALLOW_WARNING_ENV: (
-                push_check.warning
-                if (
-                    push_check is not None
-                    and not push_check.allowed
-                    and (push_check.push_delivering or push_check.configured)
-                )
-                else ""
-            ),
+            PUSH_ALLOW_WARNING_ENV: _push_allow_notice(push_check),
             # Blank when the seed was read, never absent, so the child's .env
             # seeding cannot supply one of its own.
             CODEX_SEED_ERROR_ENV: seed_error,

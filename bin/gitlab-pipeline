@@ -39,7 +39,7 @@ sys.path.insert(0, src_dir)
 if __name__ == "__main__":
     from lmer_cli.venv_bootstrap import ensure_repo_venv
 
-    ensure_repo_venv(__file__)
+    ensure_repo_venv(__file__, probe_module="lmer_cli.gitlab_pipeline")
 
 from lmer_cli.gitlab_pipeline import (
     GitLabPipelineClient,

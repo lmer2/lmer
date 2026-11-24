@@ -243,10 +243,29 @@ that lacks a valid comment.
 Developer-invoked Python scripts in `bin/` (`bin/gate-check`, `bin/gate-commit`,
 `bin/gate-push`, `bin/gate-checkpoint`, `bin/gitlab-pipeline`) use
 `#!/usr/bin/env python3` and call `lmer_cli.venv_bootstrap.ensure_repo_venv(__file__)`
-when executed as `__main__`, selecting the active checkout/main-worktree `.venv`,
-`LMER_PYTHON`, or container `/Agents/global/.venv` rather than hardcoding
-`/Agents/global/.venv/bin/python3` in shebangs (while `hooks/*.py` keep the
-container venv pin so workspace `.venv` mounts cannot shadow Claude hooks).
+when executed as `__main__`, instead of hardcoding
+`/Agents/global/.venv/bin/python3` in shebangs (`hooks/*.py` keep the container
+venv pin so workspace `.venv` mounts cannot shadow Claude hooks).
+
+The bootstrap trusts an interpreter only after it has imported what the script
+needs (`lmer_cli.gates`, or `lmer_cli.gitlab_pipeline` for `gitlab-pipeline`)
+with the checkout's `src/` first on `sys.path`; a venv whose `python3` merely
+exists is not enough:
+
+1. If the interpreter that `env` found can import the probe module, the script
+   runs there with no re-exec.
+2. Otherwise each candidate is probed in a subprocess, in this order, and the
+   script re-execs into the first that passes: the checkout's `.venv`, the main
+   checkout's `.venv` (from a linked worktree), `$LMER_PYTHON` (a path, or a
+   bare name looked up on `PATH`), `/Agents/global/.venv`, and the interpreter
+   that owns the `lmer` console script on `PATH` (a `uv tool install --editable`
+   or `pip` host install; read from the script's shebang, else the sibling
+   `python3`).
+3. If no candidate passes, or every exec fails, the script keeps running under
+   the original interpreter and shows that interpreter's `ImportError`.
+
+The internal `_LMER_VENV_REEXEC` guard stops a re-exec loop and is cleared
+right after the re-exec, so processes a gate spawns bootstrap afresh.
 
 ## Paths built from caller input: pass the name through `store.path_component`
 

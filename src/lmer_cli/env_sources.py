@@ -5,6 +5,8 @@ import json
 import os
 from collections.abc import Iterable, Mapping, MutableMapping
 
+from dotenv import dotenv_values
+
 
 DEFAULT_SOURCES_ENV = "LMER_PLATFORM_ENV_DEFAULTS"
 
@@ -82,3 +84,31 @@ def drop_env_file_defaults(
         if name in sources:
             target.pop(name, None)
             sources.pop(name, None)
+
+
+def current_env_value(
+    name: str,
+    candidates: "Iterable[tuple[str, os.PathLike]]",
+) -> str | None:
+    """*name*'s value as a fresh spawn would see it, without touching the env.
+
+    The read-only counterpart of :func:`drop_env_file_defaults` followed by a
+    first-wins ``.env`` load, for code that decides in the platform daemon
+    itself before a child exists (the spawn-time push allow-list check, #196).
+    A value the daemon's loader took from a ``.env`` file at startup is
+    re-read from *candidates* (highest priority first) as they are now; an
+    exported value — never recorded as a file default — is returned as is.
+    ``None`` when neither the environment nor any file sets it.
+    """
+    if name not in _sources(os.environ):
+        return os.environ.get(name)
+    for _location, env_file in candidates:
+        try:
+            if not os.path.isfile(env_file):
+                continue
+            value = dotenv_values(dotenv_path=str(env_file)).get(name)
+        except OSError:
+            continue
+        if value is not None:
+            return value
+    return None

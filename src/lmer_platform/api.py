@@ -4133,6 +4133,11 @@ def create_app(
                 session_metadata=body.get("session_metadata"),
                 source_session_id=body.get("source_session_id"),
                 allow_unsigned_source=body.get("allow_unsigned_source"),
+                # Typed for the same reason as the fields above:
+                # --allow-unlisted-push is reserved in extra_args, and the
+                # platform's own allow-list check reads this field (#196).
+                # Not coerced: a non-boolean is refused, never truthy-read.
+                allow_unlisted_push=body.get("allow_unlisted_push", False),
                 # Not a launch flag like the ones above it: the slot resolves
                 # against ``config.slots`` and supplies the preset, which is why
                 # naming both is refused rather than ordered (issue #245).
@@ -6180,6 +6185,7 @@ def create_app(
                 # rather than being reported as an empty one.
                 answer=body.get("answer") or "",
                 allow_unsigned_source=body.get("allow_unsigned_source"),
+                allow_unlisted_push=body.get("allow_unlisted_push", False),
             )
             result = answer_run(config, request)
         except AnswerError as exc:
@@ -6260,6 +6266,7 @@ def create_app(
                 # Resume validates it against the record it resolved before a
                 # child process is started.
                 allow_unsigned_source=body.get("allow_unsigned_source"),
+                allow_unlisted_push=body.get("allow_unlisted_push", False),
             )
             result = resume_run(config, request)
         except ResumeError as exc:

@@ -485,7 +485,7 @@ class TestHostScopedGitCredentials:
                     os.environ.pop(key, None)
 
     def test_unsanitize_gitlab_token_host(self):
-        assert clone_and_exec._unsanitize_gitlab_token_host("gitlab_fullctl_com") == "gitlab.fullctl.com"
+        assert clone_and_exec._unsanitize_gitlab_token_host("gitlab_example_com") == "gitlab.example.com"
         assert clone_and_exec._unsanitize_gitlab_token_host("my__gitlab_example_com") == "my-gitlab.example.com"
         assert clone_and_exec._unsanitize_gitlab_token_host("worklog") is None
         assert clone_and_exec._unsanitize_gitlab_token_host("") is None
@@ -545,7 +545,7 @@ class TestHostScopedGitCredentials:
         self, session_home, monkeypatch
     ):
         monkeypatch.setenv("GITLAB_TOKEN", "generic-token")
-        monkeypatch.setenv("LMER_WORK_REPO", "https://git.example.com/agents/work.git")
+        monkeypatch.setenv("LMER_WORK_REPO", "https://git.example.com/group/project.git")
         written = clone_and_exec._configure_host_git_credentials()
         assert len(written) == 1
         assert os.environ["GIT_CONFIG_KEY_0"] == "credential.https://git.example.com.helper"
