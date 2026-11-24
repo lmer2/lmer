@@ -91,7 +91,7 @@ Federal Information Processing Standard (FIPS) 140-2 is a U.S. government standa
 
 1. **Oracle Linux 9** - Enterprise-grade Linux with FIPS support
 2. **FIPS Mode Enabled** - Cryptographic operations restricted to approved algorithms
-3. **Python 3.11** - With FIPS-compliant OpenSSL bindings
+3. **Python 3.14** - With FIPS-compliant OpenSSL bindings
 4. **Security Hardening** - Runs as non-root user with minimal capabilities
 5. **Resource Limits** - CPU, memory, and process limits to prevent fork bombs
 
@@ -519,11 +519,45 @@ test:
 
 ## Container Image Details
 
-- **Base Image**: `oraclelinux:9-slim-fips`
+- **Base Image**: `oraclelinux:9-slim-fips` (with Python 3.14)
 - **Image Name**: `lmer`
 - **Container Name**: ephemeral (named per-run by `lmer`)
 - **User**: `developer` (non-root)
 - **Working Directory**: `/workspace` (default), `/home/developer/Agents/global` (development)
+
+### Multi-Stage Image Variants (`--variant` / `LMER_IMAGE_VARIANT`)
+
+`Containerfile` defines three progressive build targets so routine sessions stay minimal:
+
+| Variant | Tag Suffix | Contents |
+|---------|------------|----------|
+| `base` (default) | *(none, e.g. `lmer:dev-<hash>`)* | Bare-minimum OL9 FIPS, Python 3.14, git, curl, jq, openssl, `uv`, and the `/Agents/global/.venv` runtime |
+| `dev` | `-dev` | Adds compilers (`gcc`, `gcc-c++`, `make`, `python3.14-devel`, `openssl-devel`) and interactive utilities (`vim`, `tmux`, `tree`, `ag`, `wget`, `procps-ng`) |
+| `browser` | `-browser` | Adds X11/Xvfb/GTK/Mesa/NSS shared libraries, `chrome-agent==0.5.8`, and the `/usr/bin/chromium -> /opt/addons/chromium/bin/chromium` shim (auto-attaches the `chromium` + `node` addons) |
+
+Select at launch via `--variant <base|dev|browser>` or `LMER_IMAGE_VARIANT`, and build locally via `lmer build --variant <base|dev|browser|all>`.
+
+### Runtime OCI Overlay Addons (`--addon` / `--no-addon` / `--addon-pull`)
+
+Harnesses and large optional runtimes live in `FROM scratch` OCI images built from `Containerfile.addons` and mounted read-only into `/opt/addons/<name>` (`--mount=type=image,...,rw=false`). `Ctl/container/entrypoint.sh` and `~/.bashrc` automatically wire `/opt/addons/*/bin` onto `PATH` and source `/opt/addons/*/env.sh`.
+
+| Addon | Auto-selected when | Dependencies | Contents |
+|-------|--------------------|--------------|----------|
+| `node` | Any node-dependent addon is selected | *(none)* | Node.js 24 LTS runtime |
+| `claude` | Session or `--agents` harness is `claude` | *(none)* | Native Claude Code CLI + preinstalled `superpowers` plugin |
+| `codex` | Session or `--agents` harness is `codex` | `node` | OpenAI Codex CLI |
+| `pi` | Session or `--agents` harness is `pi` | `node` | `pi-coding-agent` CLI |
+| `agy` | Session or `--agents` harness is `agy` | *(none)* | Google Antigravity CLI native binary |
+| `chromium` | `--variant browser` (or explicit `--addon chromium`) | `node` | Playwright CLI + Chromium binary |
+| `forges` | Explicit `--addon forges` | *(none)* | `gh`, `glab`, `actionlint` |
+| `mise` | Explicit `--addon mise` | *(none)* | `mise` tool manager CLI |
+| `service` | `--service` or `--service-group` | *(none)* | `podman-remote` client (`podman` symlink) |
+
+Freshness & auto-pull:
+- `LMER_ADDON_PULL` (or `--addon-pull`): `daily` (default — refreshes registry addons older than 24h using cached timestamps under `~/.lmer/addon-pulls/`, falling back with a warning to the cached local image if offline), `missing`, `always`, or `never`.
+- `LMER_ADDON_SOURCE`: `auto` (default — builds missing addons locally when `Containerfile.addons` is present, otherwise pulls from registry), `local`, or `registry`.
+- `LMER_ADDONS` / `LMER_NO_ADDONS`: comma-separated addons to add or suppress (paired with `--addon` / `--no-addon`).
+- Build overlays explicitly with `lmer build --addon <name|all>` or `lmer build --addons-only --addon all`.
 
 ## Notes
 

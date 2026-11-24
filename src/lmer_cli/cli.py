@@ -82,7 +82,33 @@ from .mounts import (
     resolve_host_clone_cache_dir,
     resolve_host_uv_cache_dir,
 )
-from .build import DEFAULT_IMAGE, checkout_commit, ensure_image, build_image, resolve_image_tag
+from .addons import (
+    ADDONS,
+    ADDONS_CONTAINERFILE,
+    ADDON_PULL_ENV,
+    ADDON_PULL_POLICIES,
+    ADDONS_ENV,
+    NO_ADDONS_ENV,
+    UnknownAddonError,
+    build_addon_mounts,
+    build_addons,
+    ensure_addons,
+    parse_addon_list,
+    resolve_addon_pull_policy,
+    resolve_addons,
+)
+from .build import (
+    DEFAULT_IMAGE,
+    DEFAULT_VARIANT,
+    IMAGE_VARIANTS,
+    VARIANT_ENV,
+    UnknownVariantError,
+    build_image,
+    checkout_commit,
+    ensure_image,
+    resolve_image_tag,
+    resolve_variant,
+)
 from .keep_id import image_id as remap_image_id, record_remap, remap_recorded
 from .harness import (
     CODEX_SEED_ERROR_ENV,
@@ -712,6 +738,10 @@ def parse_args(
     parser.add_argument("--allow-unsigned-source", dest="allow_unsigned_source", metavar="SESSION_UID", help="Explicitly continue fresh when the selected schema-2 source has no final session_end. Must exactly equal --session, so the decision authorizes only that source; omit it to cancel/wait after a refusal.")
     parser.add_argument("--no-supervisor", dest="no_supervisor", action="store_true", help="Bypass lmer-supervisor and exec the harness directly (debug aid for rendering issues)")
     parser.add_argument("--harness", dest="harness", help=f"Agent harness to run in the container (default: claude, or LMER_HARNESS; when neither is set, LMER_LLM_NAME can imply one, e.g. gpt-* selects codex). Known: {', '.join(sorted(known_harnesses()))} (incl. any user-installed harnesses from ~/.lmer/harnesses; see docs/HARNESSES.md)")
+    parser.add_argument("--variant", dest="variant", choices=IMAGE_VARIANTS, help=f"Container image variant ({', '.join(IMAGE_VARIANTS)}; default: {DEFAULT_VARIANT}; env: {VARIANT_ENV})")
+    parser.add_argument("--addon", action="append", metavar="NAME", dest="addons", help=f"Runtime OCI overlay addon to mount read-only at /opt/addons/<name>. Repeatable (env: {ADDONS_ENV}). Known: {', '.join(sorted(ADDONS))}")
+    parser.add_argument("--no-addon", action="append", metavar="NAME", dest="no_addons", help=f"Disable an auto-selected runtime addon. Repeatable (env: {NO_ADDONS_ENV}). Known: {', '.join(sorted(ADDONS))}")
+    parser.add_argument("--addon-pull", dest="addon_pull", choices=ADDON_PULL_POLICIES, help=f"Freshness policy for registry addon pulls ({', '.join(ADDON_PULL_POLICIES)}; default: daily; env: {ADDON_PULL_ENV})")
     parser.add_argument("--model", dest="model", help="Model the harness runs, exported to the container as LMER_LLM_NAME (env: LMER_LLM_NAME; the flag wins over it, and over a preset's env). Forwarded verbatim to the harness's own --model flag by the runner scripts — lmer never validates it, the harness rejects what it does not know. Also implies the harness when neither --harness nor LMER_HARNESS is set (e.g. --model gpt-5.5 selects codex).")
     parser.add_argument("--effort", dest="effort", help=f"Reasoning effort the harness runs at, exported to the container as LMER_REASONING_EFFORT (env: LMER_REASONING_EFFORT; the flag wins over it, and over a preset's env). One of: {', '.join(EFFORT_LEVELS)} (case-insensitive); an unknown level is refused. Each harness maps it to its own effort setting (max becomes xhigh where that is the top tier; auto leaves the harness default).")
     parser.add_argument("--fastapi-port-range", dest="fastapi_port_range", help="Port range LOW-HIGH the FastAPI endpoint may bind to (default 8700-8799)")
@@ -2422,10 +2452,13 @@ def _handle_build(argv: list[str]) -> int:
     Returns:
         Exit code (0 for success, non-zero for errors)
     """
-    parser = argparse.ArgumentParser(prog="lmer build", description="Build the container image")
+    parser = argparse.ArgumentParser(prog="lmer build", description="Build the container image and/or runtime addons")
     parser.add_argument("--no-pull", action="store_true", help="Don't pass --pull to podman build (skip refreshing base image layers)")
     parser.add_argument("--force", action="store_true", help="Delete existing image before building")
     parser.add_argument("--local", metavar="PATH", type=Path, help="Path to local repo checkout to build from (useful when installed via pip/uv)")
+    parser.add_argument("--variant", choices=(*IMAGE_VARIANTS, "all"), help=f"Image variant to build ({', '.join(IMAGE_VARIANTS)}, or 'all'; default: {DEFAULT_VARIANT}; env: {VARIANT_ENV})")
+    parser.add_argument("--addon", action="append", metavar="NAME", dest="addons", help=f"Build runtime OCI addon image(s) from Containerfile.addons. Repeatable. Known: {', '.join(sorted(ADDONS))}, or 'all'")
+    parser.add_argument("--addons-only", action="store_true", help="Build only requested --addon images without rebuilding the container image")
     parser.add_argument("--update-claude", action="store_true", help="Force re-install of Claude Code CLI (bust Podman build cache for that layer); alias for --update-harness claude")
     parser.add_argument("--update-harness", action="append", metavar="NAME", dest="update_harness", help=f"Force re-install of a harness CLI (bust Podman build cache for its install layer). Repeatable. Known: {', '.join(sorted(HARNESSES))}, or 'all'")
     args = parser.parse_args(argv)
@@ -2453,6 +2486,23 @@ def _handle_build(argv: list[str]) -> int:
     if args.update_claude:
         update_harnesses.add("claude")
 
+    requested_addons = [a.strip().lower() for a in (args.addons or []) if a and a.strip()]
+    unknown_addons = [a for a in requested_addons if a != "all" and a not in ADDONS]
+    if unknown_addons:
+        error(f"❌ Unknown addon(s) for --addon: {', '.join(sorted(set(unknown_addons)))} (known: {', '.join(sorted(ADDONS))}, or 'all')")
+        return 2
+    if "all" in requested_addons:
+        addons_to_build = sorted(ADDONS)
+    else:
+        addons_to_build = list(dict.fromkeys(requested_addons))
+    for h_name in sorted(update_harnesses):
+        if h_name in ADDONS and h_name not in addons_to_build:
+            addons_to_build.append(h_name)
+
+    if args.addons_only and not addons_to_build:
+        error("❌ --addons-only requires --addon <name|all> (or --update-harness <name>)")
+        return 2
+
     # `build` is dispatched before main()'s .env load, so without this the
     # settings that steer a build — the runtime (LMER_CONTAINER_RUNTIME, which
     # decides the image store), the keep-id pre-warm toggles
@@ -2470,6 +2520,7 @@ def _handle_build(argv: list[str]) -> int:
         only=(
             RUNTIME_ENV,
             "LMER_IMAGE",
+            VARIANT_ENV,
             "LMER_ROOT_USERNS",
             "LMER_CONTAINER_USER",
             "LMER_NO_PREWARM",
@@ -2484,17 +2535,63 @@ def _handle_build(argv: list[str]) -> int:
 
     repo_root = repo_root_path()
     build_root = args.local or repo_root
-    # Resolve image tag from the install method (not the --local checkout)
-    # so the built image matches what 'lmer chat' will look for.
-    image = os.environ.get("LMER_IMAGE") or resolve_image_tag(repo_root)
-    if not image:
-        error("Could not determine image version. Set LMER_IMAGE or fix your installation.")
-        return 2
 
-    success(f"Building image {image}...")
-    if build_image(runtime, image, build_root, force=args.force, pull=not args.no_pull, update_harnesses=sorted(update_harnesses)):
-        return 0
-    return 1
+    # Installed CLIs running `--local <checkout>` need at least the default harness
+    # addon built locally whenever addon registry images aren't published yet.
+    if (
+        args.local is not None
+        and not args.addons_only
+        and not addons_to_build
+        and (build_root / ADDONS_CONTAINERFILE).exists()
+    ):
+        addons_to_build = ["claude"]
+
+    if not args.addons_only:
+        try:
+            if args.variant == "all":
+                variants = list(IMAGE_VARIANTS)
+            else:
+                variants = [resolve_variant(args.variant)]
+        except UnknownVariantError as exc:
+            error(f"❌ {exc}")
+            return 2
+
+        explicit_image = os.environ.get("LMER_IMAGE")
+        for variant in variants:
+            # Resolve image tag from the install method (not the --local checkout)
+            # so the built image matches what 'lmer chat' will look for.
+            image = (
+                explicit_image
+                if (explicit_image and len(variants) == 1)
+                else resolve_image_tag(repo_root, variant=variant)
+            )
+            if not image:
+                error("Could not determine image version. Set LMER_IMAGE or fix your installation.")
+                return 2
+            success(f"Building image {image} (variant={variant})...")
+            if not build_image(
+                runtime,
+                image,
+                build_root,
+                force=args.force,
+                pull=not args.no_pull,
+                update_harnesses=sorted(update_harnesses),
+                variant=variant,
+            ):
+                return 1
+
+    if addons_to_build:
+        if not build_addons(
+            runtime,
+            addons_to_build,
+            build_root,
+            force=args.force,
+            pull=not args.no_pull,
+            bust_cache=bool(update_harnesses),
+        ):
+            return 1
+
+    return 0
 
 
 def _resolve_container_user(ns) -> tuple[str, bool]:
@@ -2962,11 +3059,34 @@ def main(argv: list[str] | None = None) -> int:
     else:
         success("✅ Selected no-task (exec mode)")
 
+    # Resolve image variant, addon pull policy, and runtime OCI addons.
+    # Validated early (before runtime detection) so unknown names fail fast.
+    try:
+        image_variant = resolve_variant(ns.variant)
+        addon_pull_policy = resolve_addon_pull_policy(ns.addon_pull)
+    except (UnknownVariantError, ValueError) as exc:
+        error(f"❌ {exc}")
+        return 2
+
     # Service mode: resolve checkout path early. A group attaches the session to
     # every running member of a compose project, so it puts the session into
     # service mode exactly as a single --service does; what differs is only
     # which container target-exec starts on (issue #312).
     service_mode = bool(ns.service or ns.service_group)
+    explicit_addons = [*parse_addon_list(os.environ.get(ADDONS_ENV)), *(ns.addons or [])]
+    disabled_addons = [*parse_addon_list(os.environ.get(NO_ADDONS_ENV)), *(ns.no_addons or [])]
+    try:
+        active_addons = resolve_addons(
+            session_harness=harness.name,
+            extra_harnesses=[h.name for h in agent_extra_harnesses],
+            variant=image_variant,
+            service_mode=service_mode,
+            explicit_addons=explicit_addons,
+            disabled_addons=disabled_addons,
+        )
+    except UnknownAddonError as exc:
+        error(f"❌ {exc}")
+        return 2
     checkout_path: Path | None = None
     if ns.checkout:
         checkout_path = Path(ns.checkout).resolve()
@@ -3202,7 +3322,7 @@ def main(argv: list[str] | None = None) -> int:
         warning("⚠️  Container user is root inside the container")
 
     # Resolve image name and ensure it exists (auto-build or pull if missing)
-    image = os.environ.get("LMER_IMAGE") or resolve_image_tag(repo_root)
+    image = os.environ.get("LMER_IMAGE") or resolve_image_tag(repo_root, variant=image_variant)
     if not image:
         error("Could not determine image version. Set LMER_IMAGE or fix your installation.")
         return 1
@@ -3212,8 +3332,19 @@ def main(argv: list[str] | None = None) -> int:
         # --root-userns skips keep-id, so a build on this launch has no remap
         # to pre-warm and must not spend minutes paying one (issue #351).
         container_root=is_root_container_user(container_user),
+        variant=image_variant,
     )
     if not image_readiness.available:
+        return 1
+
+    addons_ok, addon_images = ensure_addons(
+        runtime,
+        active_addons,
+        repo_root,
+        skip_build=ns.skip_build,
+        pull_policy=addon_pull_policy,
+    )
+    if not addons_ok:
         return 1
 
     # Build podman run args
@@ -3250,6 +3381,9 @@ def main(argv: list[str] | None = None) -> int:
     ci_baseline = resolve_gate_ci_baseline(scope)
     _announce_resource_limits(limits, gpu, ci_baseline)
     run += base_run_args(runtime, exec_mode, container_user, limits, gpu)
+    if addon_images:
+        run += build_addon_mounts(addon_images)
+        success(f"🧩 Runtime addons: {', '.join(name for name, _ in addon_images)}")
 
     # In developer mode, mount local repo dirs into the container to override
     # baked-in assets (for live development). In installed mode, the container
@@ -3643,6 +3777,17 @@ def main(argv: list[str] | None = None) -> int:
         # Always the resolved name — the container never re-derives it from
         # the model hint.
         "LMER_HARNESS": harness.name,
+        "LMER_IMAGE_VARIANT": image_variant,
+        "LMER_ACTIVE_ADDONS": ",".join(active_addons) if active_addons else None,
+        # Forward host-exported agy credentials only when agy is the session
+        # harness or one of its --agents addons, so unrelated sessions do not
+        # inherit host Gemini/Google API keys.
+        **{
+            k: os.environ[k]
+            for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH")
+            if (harness.name == "agy" or "agy" in active_addons) and os.environ.get(k)
+        },
+        "LMER_MISE_AUTO_INSTALL": os.environ.get("LMER_MISE_AUTO_INSTALL"),
         # Harness-specific fixed environment (registry defaults; a host-
         # exported value wins, matching the other passthrough vars here).
         **{k: os.environ.get(k, v) for k, v in harness.extra_env},

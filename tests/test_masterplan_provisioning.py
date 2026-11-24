@@ -608,8 +608,11 @@ def test_runner_materializes_readonly_symlink_settings(tmp_path):
 # ── Containerfile bake guard (critical: must not shadow global settings) ──
 
 
+ADDONS_CONTAINERFILE = Path(__file__).parent.parent / "Containerfile.addons"
+
+
 def test_containerfile_removes_baked_settings_json():
-    """Guard: the superpowers bake must remove ~/.claude/settings.json.
+    """Guard: the superpowers bake in Containerfile.addons must remove ~/.claude/settings.json.
 
     `claude plugin marketplace add`/`install` persist state into
     ~/.claude/settings.json. If that regular file survives into the image, the
@@ -618,11 +621,11 @@ def test_containerfile_removes_baked_settings_json():
     session, dropping the permissions allowlist, hooks, and statusLine. The bake
     must end by removing it so the runtime symlink is created instead.
     """
-    source = CONTAINERFILE.read_text()
+    source = ADDONS_CONTAINERFILE.read_text()
     assert "claude plugin install superpowers@claude-plugins-official" in source
     assert re.search(
         r"rm\s+-f\s+/home/developer/\.claude/settings\.json", source
-    ), "Containerfile must rm the baked ~/.claude/settings.json after the plugin bake"
+    ), "Containerfile.addons must rm the baked ~/.claude/settings.json after the plugin bake"
 
 
 def test_containerfile_does_not_leave_disable_all_as_persistence():
@@ -631,7 +634,7 @@ def test_containerfile_does_not_leave_disable_all_as_persistence():
     Leaving it would re-create the shadowing settings.json (enabledPlugins),
     reintroducing the bug the rm fixes.
     """
-    source = CONTAINERFILE.read_text()
+    source = ADDONS_CONTAINERFILE.read_text()
     assert "plugin disable --all" not in source
 
 

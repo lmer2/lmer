@@ -381,6 +381,53 @@ class TestPiRunner:
         assert not record.exists()
 
 
+@_skip_if_real_binary("agy")
+class TestAgyRunner:
+    def test_default_flags_and_env(self, tmp_path):
+        _, argv, env = run_harness_runner("agy", tmp_path)
+        assert env.get("LMER_HARNESS") == "agy"
+        assert env.get("LMER_SESSION_ID")
+        assert "--dangerously-skip-permissions" not in argv
+
+    def test_danger_zone_passes_skip_permissions(self, tmp_path):
+        _, argv, _ = run_harness_runner("agy", tmp_path, env={"LMER_DANGER_ZONE": "1"})
+        assert "--dangerously-skip-permissions" in argv
+
+    def test_model_and_native_max_effort(self, tmp_path):
+        _, argv, _ = run_harness_runner(
+            "agy",
+            tmp_path,
+            env={"LMER_LLM_NAME": "gemini-3.1-pro", "LMER_REASONING_EFFORT": "max"},
+        )
+        assert argv[argv.index("--model") + 1] == "gemini-3.1-pro"
+        assert argv[argv.index("--effort") + 1] == "max"
+
+    def test_invalid_effort_warns_and_skips(self, tmp_path):
+        out, argv, _ = run_harness_runner(
+            "agy", tmp_path, env={"LMER_REASONING_EFFORT": "turbo"}
+        )
+        assert "Ignoring LMER_REASONING_EFFORT" in out
+        assert "--effort" not in argv
+
+    def test_settings_and_global_context_provisioned(self, tmp_path):
+        global_dir = _global_agent_files(tmp_path, "agy/settings.json", '{"modelProvider": "gemini"}\n')
+        (global_dir / "AGENTS.md").write_text("global rule line\n")
+        run_harness_runner("agy", tmp_path, env={"LMER_GLOBAL_DIR": str(global_dir)})
+        assert (
+            tmp_path / ".gemini" / "antigravity-cli" / "settings.json"
+        ).read_text() == '{"modelProvider": "gemini"}\n'
+        context = (tmp_path / ".gemini" / "config" / "AGENTS.md").read_text()
+        assert "global rule line" in context
+        assert "lmer-managed" in context
+
+    def test_memory_restored_when_persistence_enabled(self, tmp_path):
+        record = _stub_work_cli(tmp_path)
+        run_harness_runner("agy", tmp_path, env={"LMER_PERSIST_AGENT_MEMORY": "1"})
+        assert "memory restore" in record.read_text()
+        context = (tmp_path / ".gemini" / "config" / "AGENTS.md").read_text()
+        assert "Agent memory" in context
+
+
 class TestProvisionConfigFallback:
     """harness_provision_config's optional third argument: the
     lowest-priority fallback source a user-installed harness's runner passes

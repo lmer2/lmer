@@ -451,7 +451,7 @@ class TestRegistryIntegration:
         monkeypatch.setenv("LMER_IMAGE", "img:test")
         with patch.object(cli, "detect_runtime", return_value="podman"), patch.object(
             cli, "build_image", return_value=True
-        ) as build:
+        ) as build, patch.object(cli, "build_addons", return_value=True):
             rc = cli._handle_build(["--update-harness", "all"])
         assert rc == 0
         assert build.call_args.kwargs["update_harnesses"] == sorted(HARNESSES)

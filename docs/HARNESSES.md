@@ -35,50 +35,50 @@ nothing (or an unset `LMER_LLM_NAME`) falls back to `claude`. The CLI
 announces an autoselection (`🤖 Harness: codex (auto-selected from
 LMER_LLM_NAME=…)`).
 
-All harness CLIs are baked into the single container image; no rebuild is
-needed to switch. To force a re-install of one harness's CLI during an image
-build:
+Built-in harness CLIs are packaged as **runtime OCI overlay images** (`Containerfile.addons`: `claude`, `codex`, `pi`, `agy`) mounted read-only at `/opt/addons/<name>` (`--mount=type=image`) rather than baked into the base image, so switching harnesses requires no base image rebuild and fast-moving CLIs can be refreshed independently via `--addon-pull` or `lmer build`:
 
 ```bash
-lmer build --update-harness codex        # repeatable; also: --update-harness all
+lmer build --update-harness codex        # rebuilds the codex addon overlay with cache busting
+lmer build --addons-only --addon all     # rebuild all runtime addon overlays
 lmer build --update-claude               # legacy alias for --update-harness claude
 ```
 
 ## Supported harnesses
 
-| Harness    | CLI / upstream                                        | Install (baked in image)                                  |
+| Harness    | CLI / upstream                                        | Install (OCI overlay addon)                               |
 |------------|-------------------------------------------------------|-----------------------------------------------------------|
 | `claude`   | Claude Code (Anthropic)                               | `curl -fsSL https://claude.ai/install.sh \| bash`          |
-| `codex`    | Codex CLI (OpenAI, github.com/openai/codex)           | `npm install -g @openai/codex`                             |
-| `pi`       | pi (github.com/earendil-works/pi, ex badlogic/pi-mono)| `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` |
+| `codex`    | Codex CLI (OpenAI, github.com/openai/codex)           | `npm install -g @openai/codex` (auto-mounts `node` addon) |
+| `pi`       | pi (github.com/earendil-works/pi, ex badlogic/pi-mono)| `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` (auto-mounts `node` addon) |
+| `agy`      | Google Antigravity CLI (`antigravity.google/cli`)     | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` |
 
 ## Capability matrix
 
-**Full tier** (claude) — everything lmer offers. **Core tier** (codex, pi) —
+**Full tier** (claude) — everything lmer offers. **Core tier** (codex, pi, agy) —
 terminal task sessions work end-to-end; the claude-only features degrade
 gracefully and are listed explicitly:
 
-| Capability                                   | claude | codex | pi  |
-|----------------------------------------------|:------:|:-----:|:---:|
-| Repo clone + task instructions (`/start` flow)| ✅     | ✅¹   | ✅¹ |
-| AGENTS.md project context                    | ✅²    | ✅    | ✅  |
-| User `~/.lmer/AGENTS.md` + human identity    | ✅     | ✅³   | ✅³ |
-| Model selection (`LMER_LLM_NAME`)            | ✅     | ✅    | ✅  |
-| Reasoning effort (`LMER_REASONING_EFFORT`)   | ✅     | ✅⁴   | ✅⁴ |
-| Danger zone (`LMER_DANGER_ZONE`)             | ✅     | ✅    | ⚠️⁵ |
-| Permission prompts for tool use              | ✅     | ✅    | ❌⁵ |
-| Gate commands / `work` CLI / hooks scripts   | ✅     | ✅    | ✅  |
-| Supervisor auto-start + FastAPI endpoint     | ✅     | ✅    | ✅  |
-| Slash commands (`agent-files` commands)      | ✅     | ✅⁷   | ✅⁷ |
-| Skills (`agent-files` skills)                | ✅     | ❌    | ❌  |
-| Browser automation (`chrome-agent`)          | ✅¹¹   | ⚠️¹¹  | ⚠️¹¹ |
-| Output styles (`agent-files` output-styles)  | ✅⁹    | ❌    | ❌  |
-| Lifecycle hook guards                        | ✅¹⁰   | ⚠️¹⁰  | ❌¹⁰ |
-| Agent memory persistence (`work memory`)     | ✅     | ✅⁸   | ✅⁸ |
-| Masterplan workflow                          | ✅     | ❌    | ❌  |
-| Slack chat mode / service mode               | ✅     | ❌    | ❌  |
-| MCP servers (`.mcp.json`)                    | ✅     | ❌⁶   | ❌⁶ |
-| Activity signal (working/waiting/idle)       | ✅¹²   | ✅¹²  | ⚠️¹² |
+| Capability                                   | claude | codex | pi  | agy |
+|----------------------------------------------|:------:|:-----:|:---:|:---:|
+| Repo clone + task instructions (`/start` flow)| ✅     | ✅¹   | ✅¹ | ✅¹ |
+| AGENTS.md project context                    | ✅²    | ✅    | ✅  | ✅  |
+| User `~/.lmer/AGENTS.md` + human identity    | ✅     | ✅³   | ✅³ | ✅³ |
+| Model selection (`LMER_LLM_NAME`)            | ✅     | ✅    | ✅  | ✅  |
+| Reasoning effort (`LMER_REASONING_EFFORT`)   | ✅     | ✅⁴   | ✅⁴ | ✅  |
+| Danger zone (`LMER_DANGER_ZONE`)             | ✅     | ✅    | ⚠️⁵ | ✅  |
+| Permission prompts for tool use              | ✅     | ✅    | ❌⁵ | ✅  |
+| Gate commands / `work` CLI / hooks scripts   | ✅     | ✅    | ✅  | ✅  |
+| Supervisor auto-start + FastAPI endpoint     | ✅     | ✅    | ✅  | ✅  |
+| Slash commands (`agent-files` commands)      | ✅     | ✅⁷   | ✅⁷ | ❌  |
+| Skills (`agent-files` skills)                | ✅     | ❌    | ❌  | ❌  |
+| Browser automation (`chrome-agent`)          | ✅¹¹   | ⚠️¹¹  | ⚠️¹¹ | ⚠️¹¹ |
+| Output styles (`agent-files` output-styles)  | ✅⁹    | ❌    | ❌  | ❌  |
+| Lifecycle hook guards                        | ✅¹⁰   | ⚠️¹⁰  | ❌¹⁰ | ❌¹⁰ |
+| Agent memory persistence (`work memory`)     | ✅     | ✅⁸   | ✅⁸ | ✅⁸ |
+| Masterplan workflow                          | ✅     | ❌    | ❌  | ❌  |
+| Slack chat mode / service mode               | ✅     | ❌    | ❌  | ❌  |
+| MCP servers (`.mcp.json`)                    | ✅     | ❌⁶   | ❌⁶ | ❌⁶ |
+| Activity signal (working/waiting/idle)       | ✅¹²   | ✅¹²  | ⚠️¹² | ❌  |
 
 1. Non-claude harnesses have no `/start` slash command; the supervisor types a
    plain-text instruction to run `bash /Agents/global/hooks/start.sh` instead
@@ -201,6 +201,7 @@ variable:
 | `claude`   | `~/.claude/.credentials.json`, `~/.claude.json`         | `CLAUDE_API_KEY`                       |
 | `codex`    | `~/.codex/auth.json` (`codex login` on the host)        | `CODEX_API_KEY` (non-interactive only) |
 | `pi`       | `~/.pi/agent/auth.json` (pi's in-TUI `/login`), `~/.pi/agent/models.json` (custom provider/model registry) | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, … |
+| `agy`      | `~/.gemini/antigravity-cli/settings.json` (ro), `~/.config/gcloud/application_default_credentials.json` (ro) | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AGY_ADC_AUTH` |
 
 Fan-out children authenticate the way the session does. Claude Code removes
 `CLAUDE_CODE_OAUTH_TOKEN` from its shell tools' environment, so the shell

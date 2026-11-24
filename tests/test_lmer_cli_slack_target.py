@@ -456,6 +456,12 @@ def _make_main_mocks(
         )
     )
     stack.enter_context(
+        patch(
+            "lmer_cli.cli.ensure_addons",
+            return_value=(True, []),
+        )
+    )
+    stack.enter_context(
         patch("lmer_cli.cli.base_run_args", return_value=[])
     )
 

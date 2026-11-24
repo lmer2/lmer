@@ -68,5 +68,6 @@ web/dist/
 
 # Docker
 Containerfile
+Containerfile.addons
 Dockerfile.platform
 .dockerignore

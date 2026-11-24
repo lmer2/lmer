@@ -38,7 +38,7 @@ chrome_agent_session_key() {
         [ "$pid" = "0" ] || [ "$pid" = "1" ] && return 0
         comm="$(cat "/proc/$pid/comm" 2>/dev/null)" || return 0
         case "$comm" in
-            claude|codex|pi|node)
+            claude|codex|pi|agy|node)
                 # Field 22 of /proc/<pid>/stat is starttime in clock ticks.
                 start="$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)"
                 printf '%s-%s\n' "$pid" "${start:-0}"
