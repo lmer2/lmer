@@ -40,6 +40,7 @@ from lmer_cli.connector_process import OwnedProcess, reclaim_orphan, spawn_child
 from lmer_cli.connector_recovery import Recovery
 from lmer_cli.threads import ThreadError, ThreadRef, parse_thread
 
+from slack_chat import budget as replies_budget
 from slack_chat import registry as thread_registry
 from slack_chat.client import CALL_WINDOW_SECONDS, SlackClient, SlackError, recent_calls
 from slack_chat.connector import ATTACH_FROM_NOW_ENV, ATTACH_SINCE_ENV, poll_intervals
@@ -415,8 +416,9 @@ class ThreadConnectors:
         """What this daemon spends of the token's ``conversations.replies`` budget.
 
         The first figure is measured, in this process. Connectors poll from
-        processes of their own, so theirs is the configured rate, and a host
-        ``lmer`` on the same token is in neither.
+        processes of their own, so theirs is the configured rate. The host
+        figure that follows is measured across every process on this host,
+        a host ``lmer`` on the same token included.
         """
         poll, idle = poll_intervals(self._environ)
         with self._lock:
@@ -429,6 +431,22 @@ class ThreadConnectors:
             f"recent conversations.replies calls: {recent_calls('conversations.replies')} from "
             f"this daemon in the last {CALL_WINDOW_SECONDS:g}s, plus {live} live Slack "
             f"connector(s) polling {every} (configured, at most {live * 60 / poll:g}/min)"
+        ) + self._host_replies_volume()
+
+    def _host_replies_volume(self) -> str:
+        """What every process on this host drew from the token's budget: measured (#687)."""
+        token = (self._environ.get("SLACK_BOT_TOKEN") or "").strip()
+        if not token:
+            return ""
+        budget = replies_budget.Budget(token, environ=self._environ)
+        try:
+            drawn = budget.recent()
+        except OSError:
+            return ""
+        return (
+            f"; this host drew {sum(drawn.values())} in the last {replies_budget.WINDOW_SECONDS:g}s "
+            f"({drawn[replies_budget.FOREGROUND]} foreground, {drawn[replies_budget.BACKGROUND]} "
+            f"background) of its {budget.budget}/min budget ({replies_budget.BUDGET_ENV})"
         )
 
     def prepare(self, permalink: object, *, checks: bool = True) -> ThreadRef:

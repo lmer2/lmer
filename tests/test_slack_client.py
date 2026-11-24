@@ -821,6 +821,76 @@ class TestRateLimitsAndVolume:
         assert client_module.recent_calls("conversations.replies") == 0
 
 
+class TestHostBudget:
+    """Every conversations.replies attempt draws on the token's host-wide budget (#687)."""
+
+    REPLY = {"ok": True, "messages": [{"ts": "1.0"}]}
+
+    @staticmethod
+    def _budget(tmp_path, limit, reserve=0):
+        from slack_chat import budget
+        return budget.Budget(BOT_TOKEN, environ={"LMER_SLACK_REPLIES_BUDGET": str(limit),
+                                                 "LMER_SLACK_REPLIES_RESERVE": str(reserve)},
+                             root=tmp_path, sleep=lambda s: pytest.fail("waited past the budget"))
+
+    def test_a_spent_budget_is_reported_as_slacks_rate_limit_without_a_request(self, tmp_path, monkeypatch):
+        shared = self._budget(tmp_path, 1)
+        client = SlackClient(bot_token=BOT_TOKEN, budget=shared)
+        request, calls = _sequence(self.REPLY)
+        monkeypatch.setattr(client.session, "request", request)
+
+        client.get_replies("C1", "1.0")
+        with pytest.raises(SlackError) as caught:
+            SlackClient(bot_token=BOT_TOKEN, budget=shared).get_replies("C1", "1.0")
+        assert len(calls) == 1, "the refused call never reached Slack"
+        assert caught.value.code == "ratelimited" and caught.value.transient
+        assert 59 <= caught.value.retry_after <= 60
+        assert "LMER_SLACK_REPLIES_BUDGET" in str(caught.value)
+
+    def test_each_429_retry_draws_too(self, tmp_path, monkeypatch):
+        shared = self._budget(tmp_path, 10)
+        client = SlackClient(bot_token=BOT_TOKEN, retries=2, budget=shared)
+        request, _ = _sequence(1, 1, self.REPLY)
+        monkeypatch.setattr(client.session, "request", request)
+        monkeypatch.setattr("time.sleep", lambda s: None)
+
+        client.get_replies("C1", "1.0")
+        assert shared.recent() == {"foreground": 3, "background": 0}
+
+    def test_only_the_budgeted_method_draws(self, tmp_path, monkeypatch):
+        shared = self._budget(tmp_path, 1)
+        client = SlackClient(bot_token=BOT_TOKEN, budget=shared)
+        request, calls = _sequence({"ok": True, "ts": "2.0", "channel": "C1"})
+        monkeypatch.setattr(client.session, "request", request)
+
+        for _ in range(3):
+            client.post_message("C1", "1.0", "hello")
+        assert len(calls) == 3 and shared.recent() == {"foreground": 0, "background": 0}
+
+    def test_a_background_client_leaves_the_reserve(self, tmp_path, monkeypatch):
+        shared = self._budget(tmp_path, 2, reserve=1)
+        poller = SlackClient(bot_token=BOT_TOKEN, budget=shared, budget_class="background",
+                             cancelled=lambda: True)
+        request, calls = _sequence(self.REPLY)
+        monkeypatch.setattr(poller.session, "request", request)
+
+        poller.get_replies("C1", "1.0")
+        with pytest.raises(SlackError) as caught:
+            poller.get_replies("C1", "1.0")
+        assert caught.value.code == client_module.BUDGET_WAIT_CANCELLED and len(calls) == 1
+        reader = SlackClient(bot_token=BOT_TOKEN, budget=shared)
+        monkeypatch.setattr(reader.session, "request", request)
+        reader.get_replies("C1", "1.0")
+        assert len(calls) == 2, "a foreground read still had the reserve"
+
+    def test_the_default_budget_is_the_tokens_host_wide_one(self, monkeypatch):
+        from slack_chat import budget
+        one, two = SlackClient(bot_token=BOT_TOKEN), SlackClient(bot_token=BOT_TOKEN)
+        assert one.budget.path == two.budget.path
+        assert one.budget.path.parent == budget.directory()
+        assert one.budget_class == budget.FOREGROUND
+
+
 class TestUploadTimeout:
     def test_a_request_timeout_does_not_shorten_the_file_upload(self, monkeypatch):
         client = SlackClient(bot_token=BOT_TOKEN, timeout=5.0)
@@ -838,3 +908,57 @@ class TestUploadTimeout:
         monkeypatch.setattr(client_module.requests, "post", post)
         assert client.upload_external(b"data", filename="a.txt") == "F1"
         assert seen["timeout"] == client_module._UPLOAD_TIMEOUT
+
+
+class TestHostBudgetFailures:
+    REPLY = {"ok": True, "messages": [{"ts": "1.0"}]}
+
+    def test_an_unusable_budget_record_does_not_stop_the_read(self, monkeypatch, caplog):
+        from slack_chat import budget
+
+        class Broken(budget.Budget):
+            def try_take(self, priority=budget.FOREGROUND):
+                raise PermissionError("read-only state directory")
+
+        client = SlackClient(bot_token=BOT_TOKEN, budget=Broken(BOT_TOKEN))
+        request, calls = _sequence(self.REPLY)
+        monkeypatch.setattr(client.session, "request", request)
+        assert client.get_replies("C1", "1.0") == [{"ts": "1.0"}]
+        assert len(calls) == 1 and "slack_budget_unavailable" in caplog.text
+
+    def test_any_budget_failure_fails_open_and_is_logged_once_then_on_recovery(self, monkeypatch, caplog):
+        from slack_chat import budget
+        failure = [RecursionError("deeply nested record")]
+
+        class Flaky(budget.Budget):
+            def try_take(self, priority=budget.FOREGROUND):
+                if failure:
+                    raise failure[0]
+                return 0
+
+        client = SlackClient(bot_token=BOT_TOKEN, budget=Flaky(BOT_TOKEN))
+        request, calls = _sequence(*[self.REPLY] * 5)
+        monkeypatch.setattr(client.session, "request", request)
+        caplog.set_level("WARNING")
+        for _ in range(3):
+            assert client.get_replies("C1", "1.0") == [{"ts": "1.0"}]
+        failure.clear()
+        for _ in range(2):
+            client.get_replies("C1", "1.0")
+        assert len(calls) == 5
+        assert caplog.text.count("slack_budget_unavailable") == 1
+        assert caplog.text.count("slack_budget_recovered") == 1
+
+    def test_a_stop_during_a_budget_wait_says_so(self, tmp_path):
+        from slack_chat import budget
+        full = budget.Budget(BOT_TOKEN, environ={"LMER_SLACK_REPLIES_BUDGET": "1", "LMER_SLACK_REPLIES_RESERVE": "0"},
+                             root=tmp_path, sleep=lambda s: None)
+        full.acquire()
+        client = SlackClient(bot_token=BOT_TOKEN, budget=full, budget_class="background", cancelled=lambda: True)
+        with pytest.raises(SlackError) as caught:
+            client.get_replies("C1", "1.0")
+        assert caught.value.code == client_module.BUDGET_WAIT_CANCELLED
+
+    def test_stray_whitespace_does_not_split_the_tokens_budget(self):
+        from slack_chat import budget
+        assert budget.token_hash(BOT_TOKEN) == budget.token_hash(f" {BOT_TOKEN}\n")

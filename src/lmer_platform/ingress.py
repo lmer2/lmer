@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+import contextlib
 import logging
 import os
 import threading
@@ -10,6 +10,7 @@ import time
 
 from lmer_cli.assistant_mentions import Settings
 from matrix_chat.client import MatrixAccount, MatrixClient, MatrixError
+from slack_chat import push
 from slack_chat.client import SlackClient
 
 from . import ingress_store, mention_routing
@@ -19,6 +20,25 @@ logger = logging.getLogger(__name__)
 IO_TIMEOUT = 10
 SYNC_TIMEOUT_MS = 5000
 RETRY_MAX = 30
+
+
+def _pushed_channel_message(request):
+    """``(channel, thread_ts, ts)`` for a thread reply, ``()`` for another channel
+    message, ``None`` for anything else.
+
+    Channel messages arrive only once the app subscribes to ``message.channels``
+    / ``message.groups`` (#687). They are hints for thread connectors, never
+    assistant requests: a mention arrives as its own ``app_mention``.
+    """
+    event = (request.payload or {}).get("event")
+    if request.type != "events_api" or not isinstance(event, dict) or event.get("type") != "message":
+        return None
+    if event.get("channel_type") not in ("channel", "group"):
+        return None
+    channel, thread_ts, ts = event.get("channel"), event.get("thread_ts"), event.get("ts")
+    if all(isinstance(value, str) and value for value in (channel, thread_ts, ts)) and thread_ts != ts:
+        return channel, thread_ts, ts
+    return ()
 
 
 class IngressError(Exception):
@@ -47,6 +67,7 @@ class Ingress:
         self._stopping = False
         self._matrix_since = None
         self._matrix_synced_rooms = set()
+        self._push = None
         self._replay_locks = {name: asyncio.Lock() for name in ("slack", "matrix")}
         self._states = {}
         for transport, required in (
@@ -80,7 +101,7 @@ class Ingress:
         self._update(transport, up=False, state="retrying", last_error=reason)
         logger.warning("assistant_ingress_error transport=%s reason=%s", transport, reason)
 
-    @asynccontextmanager
+    @contextlib.asynccontextmanager
     async def lifespan(self, app):
         self._stopping = False
         for transport in ("slack", "matrix"):
@@ -159,6 +180,12 @@ class Ingress:
         conversation = event.get("channel") if isinstance(event, dict) else None
         self._update("slack", last_event_at=utc_now_iso())
         try:
+            pushed = _pushed_channel_message(request)
+            if pushed is not None:
+                await socket.send_socket_mode_response(SocketModeResponse(envelope_id=request.envelope_id))
+                if pushed and self._push is not None:
+                    await self._push_safely("hint", self._push.thread_event, *pushed)
+                return
             retained = await _blocking(ingress_store.slack_event, request)
             await socket.send_socket_mode_response(SocketModeResponse(envelope_id=request.envelope_id))
             if not retained:
@@ -174,6 +201,43 @@ class Ingress:
             if reader is not None:
                 reader.session.close()
             self._events.discard(task)
+
+    async def _push_safely(self, step, fn, *args):
+        """A failed push record costs connectors latency; it must not end Slack ingress."""
+        try:
+            return await _blocking(fn, *args)
+        except OSError as exc:
+            logger.warning("slack_push_%s_failed error=%s", step, type(exc).__name__)
+            return None
+
+    async def _push_health(self, socket, publisher):
+        """Publish push health from the socket, apart from the mention replay.
+
+        A new session object is a reconnect even if no sample saw the socket
+        down: on a refresh Slack asks for, the SDK swaps sessions back to back.
+        """
+        session, heartbeat_at = None, 0.0
+        try:
+            while True:
+                current = socket.current_session if await socket.is_connected() else None
+                if current is None:
+                    if session is not None:
+                        await self._push_safely("disconnect", publisher.disconnected)
+                elif current is not session:
+                    # Socket Mode has no replay: whatever was said while it was
+                    # down is read now, by every connector once.
+                    nudged = await self._push_safely("connect", publisher.connected)
+                    heartbeat_at = time.monotonic()
+                    logger.info("slack_push_connected nudged=%s", nudged)
+                elif time.monotonic() - heartbeat_at >= push.HEARTBEAT_SECONDS:
+                    await self._push_safely("heartbeat", publisher.heartbeat)
+                    heartbeat_at = time.monotonic()
+                session = current
+                await asyncio.sleep(push.TICK_SECONDS)
+        except Exception as exc:
+            # Mentions do not depend on push: connectors poll, and ingress stays up.
+            logger.warning("slack_push_health_failed error=%s: thread connectors poll", type(exc).__name__)
+            await self._push_safely("disconnect", publisher.disconnected)
 
     async def _slack(self):
         # deferred: import cost — aiohttp (~160 ms) and slack_sdk (~200 ms with it) load only for a Slack ingress
@@ -227,13 +291,14 @@ class Ingress:
         sdk_logger.propagate = False
         sdk_logger.addHandler(errors)
         async with aiohttp.ClientSession() as session:
+            self._push = publisher = push.Publisher(self.env["SLACK_BOT_TOKEN"])
             reader = SlackClient(self.env["SLACK_BOT_TOKEN"], timeout=IO_TIMEOUT, retries=0)
             web = AsyncWebClient(token=self.env["SLACK_BOT_TOKEN"], session=session,
                                  timeout=IO_TIMEOUT, logger=sdk_logger)
             socket = ReportingSocket(app_token=self.env["SLACK_APP_TOKEN"], web_client=web,
                                      logger=sdk_logger)
             socket.socket_mode_request_listeners.append(self._slack_event)
-            replay = None
+            replay = health = None
             try:
                 await web.auth_test()
                 socket.wss_uri = await socket.issue_new_wss_url()
@@ -241,6 +306,7 @@ class Ingress:
                     await asyncio.wait_for(socket.connect(), timeout=IO_TIMEOUT)
                 except TimeoutError:
                     raise IngressError(errors.reason or "TimeoutError") from None
+                health = asyncio.create_task(self._push_health(socket, publisher))
                 while True:
                     # Its own task, shielded: cancelling this loop on shutdown then
                     # reaches the socket close below at once, as the event handler's
@@ -254,6 +320,11 @@ class Ingress:
                         self._update("slack", last_error="disconnected")
                     await asyncio.sleep(1)
             finally:
+                if health is not None:
+                    health.cancel()
+                    await asyncio.gather(health, return_exceptions=True)
+                with contextlib.suppress(OSError):
+                    publisher.disconnected()
                 try:
                     await socket.close()
                 finally:

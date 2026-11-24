@@ -510,6 +510,13 @@ every channel for mentions and needs no public HTTP endpoint.
 - Set `SLACK_BOT_TOKEN` to the installed bot token and `SLACK_APP_TOKEN` to the
   app-level token with `connections:write`, for the same app/workspace.
 - Enable Socket Mode and subscribe to bot events `app_mention` and `message.im`.
+- Optionally also subscribe to `message.channels` (public channels) and
+  `message.groups` (private channels). They need only the history scopes below.
+  The daemon then hears replies in connected threads as they are sent, so a
+  reply reaches its session within seconds and connectors stop polling Slack
+  every few seconds. Nothing else is configured: each channel switches over once
+  a pushed reply arrives in it, and falls back to polling if replies stop being
+  pushed. See [COMMS.md](./COMMS.md), "The `conversations.replies` budget".
 - Grant `app_mentions:read` and `im:history`, plus the existing history scopes
   for context reads (`channels:history` for public channels and `groups:history`
   for private channels). Keep `chat:write` for replies and `im:write` to start

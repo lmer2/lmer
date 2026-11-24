@@ -1,6 +1,7 @@
 """Slack Web API client for chat operations."""
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -16,7 +17,10 @@ from urllib.parse import urlparse
 import requests
 
 from lmer_cli import runref, thread_posts
+from slack_chat import budget as replies_budget
 
+#: The code of the error a background client raises when it is stopped while waiting for the budget.
+BUDGET_WAIT_CANCELLED = "budget_wait_cancelled"
 
 # Maximum number of times to retry after an HTTP 429 response.
 _MAX_RETRIES = 3
@@ -170,6 +174,11 @@ class SlackError(Exception):
         self.retry_after = retry_after
 
 
+def _budget_message(endpoint: str, exhausted: "replies_budget.Exhausted") -> str:
+    return (f"Slack API rate limited by this host's {endpoint} budget "
+            f"({replies_budget.BUDGET_ENV}; a call is due in {exhausted.retry_after:.1f}s)")
+
+
 def _rate_limited_message(endpoint: str, retries: int, retry_after: Optional[int]) -> str:
     detail = f"Retry-After {retry_after}s" if retry_after is not None else "no Retry-After"
     return f"Slack API rate limited after {retries} retries (HTTP 429 on {endpoint}; {detail})"
@@ -193,7 +202,8 @@ class SlackClient:
     BASE_URL = "https://slack.com/api"
 
     def __init__(self, bot_token: Optional[str] = None, *, timeout: Optional[float] = None,
-                 retries: int = _MAX_RETRIES):
+                 retries: int = _MAX_RETRIES, budget_class: str = replies_budget.FOREGROUND,
+                 cancelled: Optional[Any] = None, budget: Optional["replies_budget.Budget"] = None):
         """Initialize SlackClient.
 
         Args:
@@ -201,6 +211,11 @@ class SlackClient:
                        environment variable.
             timeout: Optional requests timeout for each HTTP call.
             retries: Number of HTTP 429 retries; zero reports rate limiting immediately.
+            budget_class: How this client draws on the host's
+                ``conversations.replies`` budget: ``foreground`` for a caller
+                someone is waiting on, ``background`` for a connector's poll.
+            cancelled: For a background client, ends a wait for the budget.
+            budget: The budget to draw on; the token's host-wide one by default.
 
         Raises:
             SlackError: If no token is available.
@@ -217,6 +232,10 @@ class SlackClient:
                 "Slack bot token required. Set SLACK_BOT_TOKEN environment "
                 "variable or pass bot_token parameter."
             )
+
+        self.budget_class = budget_class
+        self.cancelled = cancelled
+        self.budget = budget if budget is not None else replies_budget.Budget(self.bot_token)
 
         self.session = requests.Session()
         self.session.headers.update({
@@ -254,6 +273,23 @@ class SlackClient:
         if self.timeout is not None:
             kwargs.setdefault("timeout", self.timeout)
         for attempt in range(self.retries + 1):
+            if endpoint in replies_budget.BUDGETED_METHODS:
+                # Every attempt, a 429 retry included: Slack counts those too.
+                try:
+                    self.budget.acquire(self.budget_class, cancelled=self.cancelled)
+                except replies_budget.Exhausted as exc:
+                    if exc.cancelled:
+                        raise SlackError("stopped while waiting for the conversations.replies budget",
+                                         code=BUDGET_WAIT_CANCELLED, transient=True) from None
+                    raise SlackError(
+                        _budget_message(endpoint, exc), code="ratelimited", transient=True,
+                        retry_after=math.ceil(exc.retry_after),
+                    ) from None
+                except Exception as exc:
+                    # The budget guards Slack's limit; an unusable record must not stop reads.
+                    replies_budget.report_usable(exc)
+                else:
+                    replies_budget.report_usable()
             _count_call(endpoint)
             try:
                 response = self.session.request(method, url, **kwargs)

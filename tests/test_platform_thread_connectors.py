@@ -789,8 +789,10 @@ class TestOneLiveSessionPerThread:
         assert "retry in 60s or later" in message
         assert message.endswith(
             "from this daemon in the last 60s, plus 1 live Slack connector(s) polling "
-            "every 3s, slowing to 30s when quiet (configured, at most 20/min)"
-        )
+            "every 3s, slowing to 30s when quiet (configured, at most 20/min); this host "
+            "drew 1 in the last 60s (1 foreground, 0 background) of its 40/min budget "
+            "(LMER_SLACK_REPLIES_BUDGET)"
+        ), "the host-wide figure is measured: the one refused call is on record (#687)"
 
     def test_a_rate_limited_matrix_alias_refuses_at_once(self, platform_root, monkeypatch):
         """A homeserver 429 is left to the spawn to wait out, unlocked, as Slack's is."""

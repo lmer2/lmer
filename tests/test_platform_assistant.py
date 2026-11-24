@@ -2986,7 +2986,8 @@ def test_a_thread_slack_cannot_verify_is_refused_naming_the_method(thread_compon
     volume = (
         r"; recent conversations\.replies calls: \d+ from this daemon in the last 60s, plus 0 "
         r"live Slack connector\(s\) polling every 3s, slowing to 30s when quiet "
-        r"\(configured, at most 0/min\)"
+        r"\(configured, at most 0/min\); this host drew \d+ in the last 60s "
+        r"\(\d+ foreground, \d+ background\) of its 40/min budget \(LMER_SLACK_REPLIES_BUDGET\)"
     ) if code == "ratelimited" else ""
     assert re.search(r"\)" + re.escape(later) + volume + r"\Z", str(caught.value))
     assert caught.value.transient is (code == "ratelimited")
