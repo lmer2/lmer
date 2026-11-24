@@ -101,7 +101,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from lmer_cli.comms import option_conflict
 
@@ -536,8 +536,14 @@ def answer_question(
     *,
     source: str = "operator",
     option: Optional[int] = None,
+    authorize: Optional[Callable[[], None]] = None,
 ) -> dict:
     """Record the operator's reply to one live session's question.
+
+    *authorize*, when given, is called once the question is known to exist and
+    to be open, before the reader is asked or anything is written; it refuses by
+    raising. A question that is missing, answered or closed is refused as such
+    first, so a caller's own refusal never hides what became of the question.
 
     Returns the answer as a dict. The session's own poll picks the file up —
     nothing is signalled, and nothing needs to be: the container is already
@@ -582,6 +588,8 @@ def answer_question(
             f"question {question_id} was closed by the session at {when}{why} — "
             "it stopped waiting for a reply, so nothing would read one"
         )
+    if authorize is not None:
+        authorize()
     reader = _reader_state(session_id)
     if reader != READER_LIVE:
         # Last of the three refusals, after both records the session wrote about

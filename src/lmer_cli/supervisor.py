@@ -608,6 +608,11 @@ class _MessageBody(BaseModel):
     #: its own, not ``meta``: an image that predates it ignores the field and
     #: the record reads as carrying no authority.
     authority: Optional[str] = None
+    #: The daemon's grant to the assistant on this session and the scopes its
+    #: message declares (#603). Fields an older image ignores, so its record
+    #: keeps the #594 ``authority`` level the daemon also sends.
+    grant: Optional[list] = None
+    scope: Optional[list] = None
 
 
 class _ThreadRequestBody(BaseModel):
@@ -1805,7 +1810,8 @@ def _build_fastapi_app(
                     "vouches for them"
                 ),
             )
-        if body.authority is not None and caller != CALLER_CONTROL:
+        if (body.authority is not None or body.grant is not None or body.scope is not None) \
+                and caller != CALLER_CONTROL:
             raise HTTPException(
                 status_code=403,
                 detail="authority is stamped by the platform, never by the session",
@@ -1837,6 +1843,8 @@ def _build_fastapi_app(
                     meta=body.meta,
                     session_caller=caller == CALLER_AGENT,
                     authority=body.authority,
+                    grant=body.grant,
+                    scope=body.scope,
                 )
                 if body.wait and message.kind == _comms.KIND_QUESTION:
                     log.claim(message.id, ttl=body.wait)

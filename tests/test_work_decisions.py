@@ -379,3 +379,17 @@ def test_schema_form_rows_name_the_execution(tmp_path):
                                                    "data": {"by": "agent"}}) + "\n")
     rows = decisions.decision_rows([(rdir, {"schema": 2, "name": "human-review-report"})])
     assert rows[0]["run"] == "human-review-report/20261106-112920-2-6329"
+
+
+@pytest.mark.parametrize("stamp, kept", [
+    ("answer+confirm", "answer+confirm"),
+    ("steer", "steer"),
+    ("none", "none"),
+    ("full", "full"),
+    ("confirm+answer", "none"),
+    ("steer+root", "none"),
+    (None, "none"),
+])
+def test_a_scope_stamp_is_kept_as_written_and_anything_else_is_none(stamp, kept):
+    assert decisions._authority("uber-lmer", stamp) == kept
+    assert decisions._authority("peer-ul", stamp) == "none"

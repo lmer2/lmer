@@ -311,96 +311,216 @@ address or its successor.
 
 ## Supervisor authority
 
-`supervisor_authority` is a project setting that says how far the operator has
-delegated to the project's assistant when it talks to that project's workers
-(issue #594). It is `none` unless the operator sets it, for every project,
-existing or new, and in legacy no-project mode. Projects opt in.
+`supervisor_authority` is a project setting. It is the set of **scopes** the
+operator has granted the project's assistant when it talks to that project's
+workers (#594; scopes since #603). For every project, existing or new, and in
+legacy no-project mode, it grants nothing unless the operator sets it, so
+projects opt in. Project settings offers the recommended set as one click:
+`answer`, `confirm`, `steer` and `lifecycle`. `scope` is opt-in.
 
-| Level | What a worker accepts from the assistant |
+| Scope | A worker accepts from the assistant… |
 | --- | --- |
-| `none` | Nothing on the operator's behalf. The worker acts on the assistant's messages only where it needed no approval anyway, and asks the operator for the rest. |
-| `approvals` | Answers to the worker's own approval and confirmation asks, and "go" on a brief or direction inside the run's task. Not wider scope or new work. |
-| `full` | Direction and scope within the run's target, as the operator would give them. |
+| `answer` | answers to its clarifying and design questions inside its issue or spec ("which file", "A or B" where the spec decides, "is this in scope") |
+| `confirm` | yes or no to confirmation asks inside the task ("proceed with approach A?", "ok to rebase?", "push the fix?") |
+| `steer` | direction inside the run's target (address these review findings, trim comments, stop early on nits, re-run the gate, reorder steps) |
+| `scope` | added work inside the same target (fold in a minor fix, extend a catch-all, cover a related case a review found) |
+| `lifecycle` | an instruction to pause, hold or wrap up. The wind-down itself stays a platform verb |
 
-No level reaches the operator-only gates:
+A set is written three ways. In settings and API bodies it is a list
+(`["answer", "confirm"]`). On the command line and in env it is a comma list
+(`answer,confirm`). In a stamp it is `+`-joined (`authority=answer+confirm`),
+and an empty set is stamped `none`. Unknown names are refused.
+
+No scope reaches the operator-only gates:
 - spec and plan approval, including goal freeze and amend;
 - creating or placing a repository;
 - merging any merge request, and releases and tags;
 - pushes outside the push allow list;
 - destructive or remote-deleting operations;
 - authorising work on a new target;
+- policy calls on public projects;
 - anything the taskdef or the assistant's own message marks operator-only.
 
 A message's text can narrow what the worker accepts, never widen it (the limit
 issue #518 drew).
 
 **What the platform does:**
-- **The stamp.** On a `message` or `answer` the assistant's credential posts
-  through the session comms, steering and ask-answer routes, the daemon
-  resolves the level and sends it to the session's bus. The worker sees
-  `[Ratchet · authority=approvals] …` as the tag that opens the turn, and
-  `lmer-signal` shows `· authority=…` beside an answer it was handed. The level
-  comes from the credential and the settings, never from the body: a caller's
-  `meta.authority` is dropped, and operator, connector and peer-UL records carry
-  no stamp. An assistant tag with no level (an older daemon or container image)
-  carries `none`. A `command` must be one line starting with `/`, since it is
-  typed untagged; above `none` the only command the assistant may send is a
-  bare `/followup`, since a harness may pass any other name to its model as an
-  untagged turn. No typed text, author or option keeps a control character
-  (newline and tab aside in prose), since one could erase the tag at the
-  worker's terminal: the assistant's are refused, and a human's are cleaned.
-  On a drop-in harness, which gets no paste framing, every tagged record is
-  typed on one line, whoever sent it, so a later line cannot open a turn behind
-  a stamp of its own. See [COMMS.md](./COMMS.md) §4.
-- **Resolution.** The level is resolved at send time, from the session's spawn
-  override if it has one, else the project's current setting, else `none`. A
-  changed setting applies to the next message.
-- **The override.** `lmer-ctl spawn … --supervisor-authority LEVEL`
-  (`POST /api/sessions` `supervisor_authority`) sets a per-run override. From
-  the operator it stands as given. From the assistant's credential it may only
-  narrow the project's level: a higher one is refused with a 400, and later
-  resolution caps it at the project's current level.
-- **The startup context.** The worker gets its level at launch in
-  `LMER_SUPERVISOR_AUTHORITY`. The orchestrator-ask prompt fragment explains
-  the levels, the stamp rule, the operator-only gates and the audit rule (log
-  the message id and level it acted on).
+- **Messages declare their scope.** `lmer-ctl send <id> --scope steer[,confirm]`
+  (`POST /api/sessions/{id}/comms` `scope`, a list or a comma list) declares
+  what the message asks the worker to accept. If any declared scope is not
+  granted, the daemon refuses the message with a 403 that names it. It never
+  sends the message stamped lower. A granted message reaches the worker
+  tagged `[Ratchet · authority=steer] …`. A message that declares nothing is
+  informational: it is stamped `authority=none` and approves nothing, whatever
+  the grant. Only the assistant's messages declare a scope. The operator's, a
+  connector's or a peer UL's declaration is refused (400, and 403 on a peer
+  send), and their records carry no stamp.
+- **Answers take their scope from the question.** A worker says what an
+  answer decides with `lmer-signal ask --kind answer|confirm|steer|scope|lifecycle`,
+  which is kept on the question only when the agent asked it. With the
+  assistant's answer the daemon sends the session's grant, and the bus that
+  holds the question accepts the answer only if the question's kind is granted.
+  The answer is then stamped with that kind. A question asked without `--kind`
+  needs both `answer` and `confirm`, and an answer to it is stamped
+  `authority=answer+confirm`. A refused answer is a 400, and the question stays
+  open for a human. The assistant's close of that question, and its message in
+  reply to it while it is open, are refused the same way: the daemon sends the
+  grant with them too. An assistant answer that reaches the bus with no grant,
+  filed through the ask directory and lifted onto the bus or sent by an older
+  daemon, is held to an empty grant and refused. So the daemon files the
+  assistant's answer in the ask directory only for a session whose health shows
+  no bus. While a reachable session's health does not answer, it refuses the
+  answer with a 409 (retry, or answer on the bus by the question's id) rather
+  than say yes to an answer the lift would refuse. A session the host does not
+  know is a 404, and one that has exited or has no control plane is a 422 that
+  says to relay the question to the operator. The check lives on the bus because
+  the bus holds the question; the daemon's journal can lag a question that was
+  just asked. On a session with no bus, nothing would check a filed answer, so
+  the daemon checks it itself: such a question has no kind, and the answer needs
+  `answer` and `confirm` (a 400 otherwise). It checks only a question that is
+  still open: one already answered, closed or unknown is refused as such
+  first. So on a project that grants nothing,
+  the assistant cannot answer any worker question: it relays the decision to
+  the operator instead.
+- **The stamp comes from the platform.** The grant comes from the credential
+  and the settings, never from the body. A caller's `meta.authority` and
+  `meta.question_scope` are dropped. The bus refuses `grant`, `scope` and
+  `authority` from any caller but the daemon's control token, and stamps only
+  the assistant's own channel. The worker sees the stamp as the tag that opens
+  the turn, and `lmer-signal` shows `· authority=…` beside an answer it was
+  handed. A `command` must be one line starting with `/`, since it is typed
+  untagged. While any scope is granted, the only command the assistant may
+  send is a bare `/followup`, since a harness may pass any other name to its
+  model as an untagged turn. No typed text, author or option keeps a control
+  character (newline and tab aside in prose), since one could erase the tag at
+  the worker's terminal: the assistant's are refused, and a human's are
+  cleaned. On a drop-in harness, which gets no paste framing, every tagged
+  record is typed on one line, whoever sent it, so a later line cannot open a
+  turn behind a stamp of its own. See [COMMS.md](./COMMS.md) §4.
+- **Resolution.** The grant is resolved at send time, from the session's spawn
+  override if it has one, else the project's current setting, else nothing. A
+  changed setting applies to the next message. A recorded override that cannot
+  be read grants nothing; it never falls back to the project's setting.
+- **The override.** `lmer-ctl spawn … --supervisor-scopes answer,confirm`
+  (`POST /api/sessions` `supervisor_scopes`) sets a per-run override, and `''`
+  grants nothing. `--supervisor-authority LEVEL` (`supervisor_authority`) is a
+  deprecated alias that takes a #594 level. From the operator the override
+  stands as given. From the assistant's credential it must be a subset of the
+  project's grant: anything wider is refused with a 400, and at send time it is
+  intersected with the project's current grant.
+- **The startup context.** The worker gets its grant at launch in
+  `LMER_SUPERVISOR_SCOPES`. The orchestrator-ask prompt fragment explains the
+  scopes, the stamp rule, `--kind`, the operator-only gates and the audit rule
+  (log the message id and stamp it acted on).
 - **Operator-only questions.** `lmer-signal ask --operator-only` marks a gate
   question. The bus refuses an answer or a close to it from `uber-lmer` or
-  `peer-ul` at any level. Neither connector binds the assistant's own thread
-  posts as its answer. Slack refuses any bot's post; matrix binds only a reply
-  from an MXID in `LMER_MATRIX_OPERATOR_USERS`, and with that unset or empty
-  binds none, so the question is answered on Slack or the platform. On a session with a bus, the ask-directory answer
-  route refuses the assistant (409) until the question reaches the bus, where
-  the same refusal applies ([COMMS.md](./COMMS.md) §6). A question the session
-  has closed unanswered is answered by file for every caller, which returns the
-  reason the session gave.
+  `peer-ul` whatever the grant. Neither connector binds the assistant's own
+  thread posts as its answer. Slack refuses any bot's post. Matrix binds only a
+  reply from an MXID in `LMER_MATRIX_OPERATOR_USERS`, and with that unset or
+  empty it binds none, so the question is answered on Slack or the platform. On
+  a session with a bus, the ask-directory answer route refuses the assistant
+  (409) until the question reaches the bus, where the same refusals apply
+  ([COMMS.md](./COMMS.md) §6). A question the session has closed unanswered is
+  answered by file for every caller, which returns the reason the session gave.
+- **Wind-down.** A wind-down's prompt names whoever asked for it. The
+  operator's says "The operator has asked you to wind this session down". The
+  assistant's says "The assistant (Ratchet), not the operator, has asked you
+  …", and a connector's names the connector the same way. A note is credited
+  the same way. The wind-down verb needs no scope. Its prompt is typed by the
+  platform and is not yet a stamped bus record (#629), so `lifecycle` is
+  verifiable only on messages sent with `--scope lifecycle`.
 
 **Who can change the setting.** It is written with
-`PATCH /api/projects/{workspace_id}` `{"settings": {"supervisor_authority": …}}`
-(null clears it) or the selector in Project settings, both operator-only. The
-assistant's own settings routes (`POST /api/assistant/config`, `/start`,
-`/rotate`) refuse the key, so the assistant cannot grant itself a level. It is
+`PATCH /api/projects/{workspace_id}` `{"settings": {"supervisor_authority": [...]}}`
+(null or `[]` clears it), or with the scope picker in Project settings. Both
+are operator-only. The picker saves exactly the scopes it shows; unlike the
+form's list settings, it does not merge in a scope granted elsewhere since the
+form loaded. A #594 level name is still accepted and stored as its set.
+The assistant's own settings routes (`POST /api/assistant/config`, `/start`,
+`/rotate`) refuse the key, so the assistant cannot grant itself a scope. It is
 not an assistant launch setting and never reaches an assistant start.
 
-**Limits.** The platform enforces the stamp and the operator-only refusals
-above. Everything else about what a level permits is honoured by the worker
-following its instructions. Some doors the platform does not close:
-- **Raw keystrokes at `none`.** `lmer-ctl send --no-newline` (`POST /input`
-  without `sanitize`), terminal tickets and the no-bus fallback type into a
-  worker untagged, and so does a wind-down's note. When the worker's effective
-  level is above `none`, the assistant's credential is refused all of them (403;
-  an open terminal is checked on every input frame, in the same operation that
-  writes it, and closed) and must use the bus. A session whose registry entry is
-  missing or unreadable counts as a worker here. A wind-down the assistant asks
-  for names it, not the operator, as the note's author. At `none` they stay
-  open, so the assistant can still answer a worker's terminal dialog. That also
-  means it could type a turn that looks stamped there.
+**Levels from #594.** A setting, override or stamp written before scopes is
+read through a frozen map:
+
+| Level | Scopes |
+| --- | --- |
+| `none` | none |
+| `approvals` | `answer`, `confirm` |
+| `full` | `answer`, `confirm`, `steer`, `scope`, `lifecycle` |
+
+The map is frozen, so a scope added later never joins a stored `full`.
+
+**Version skew.** The bus gained `grant` and `scope` fields with scopes. An
+image that predates them ignores both, so the daemon also sends the #594 level
+the grant covers. That level is `full` only if all five scopes are granted,
+`approvals` only if `answer`, `confirm` and `steer` are, and `none` otherwise.
+This is stricter than the frozen read map above, because a #594 `approvals`
+worker also takes a "go" on a brief or direction from the assistant, and that
+is `steer`. A grant of `answer` and `confirm` alone therefore reaches an older
+worker as `none`, and that is exactly what a **project or a per-spawn override
+stored as `approvals`** reads as. From the daemon upgrade, an older worker with
+either one stops taking the assistant's approvals. Its #594 bus still accepts
+the assistant's answer, since it never refuses one for its level, but the
+answer is stamped `none` and approves nothing, so the worker asks again and the
+operator decides. A worker spawned without an override takes them again once
+it restarts on the new image, or once its project also grants `steer`. A
+worker spawned with a #594 `approvals` override (`lmer-ctl spawn
+--supervisor-authority approvals`) reads at most `answer` and `confirm`
+whatever its project grants, because a project grant can narrow an override but
+never widen it. Granting `steer` therefore changes nothing for it, and only a
+restart on the new image brings it back. A message that declares no
+scope is sent as `none`. Otherwise a worker started before the upgrade keeps
+its #594 behaviour, and it never sees more than is granted. The spawn exports
+the same level as `LMER_SUPERVISOR_AUTHORITY` for its prompt.
+
+**Deploy order: the daemon first, then the images.** A new image behind an
+older daemon receives no grant: it stamps `none`, and it refuses every
+assistant answer and close, so those questions stay open on the bus until the
+daemon is upgraded. One case goes further. If the assistant answers by file
+while the older daemon cannot read the session's health, the old route files
+the answer. The new image's bus then refuses it, since a lifted answer carries
+no grant, and only logs the refusal. The file stays, so the platform's ask
+dock, the fleet view and the assistant's badge show the question as answered,
+and an operator's answer by file gets a 409, while the bus question stays open
+and the worker keeps waiting. `lmer-signal list --open` and
+`GET /api/comms/questions` still show it open, and a human answers it on the
+bus by its id. Nothing is approved outside the grant. Upgrading the daemon
+first rules the case out: a current daemon never files an assistant answer for
+a session that keeps a bus, or whose bus it cannot yet tell.
+
+The assistant has the same skew. After the daemon is upgraded, an assistant
+still running the old image has an `lmer-ctl` without `--scope`, so every
+message it starts is stamped `authority=none` until it is rotated onto the new
+image. Its answers are unaffected, because the daemon sends the grant on the
+answer route whatever client posted the answer. **Deploy step: rotate every
+assistant right after upgrading the daemon** (`POST /api/assistant/rotate-all`,
+or "Ask every Ratchet to rotate" in the UI).
+
+**Limits.** The platform enforces the stamp, the declared-scope refusal, the
+answer's scope check and the operator-only refusals above. Everything else
+about what a scope permits is honoured by the worker following its
+instructions. Some doors the platform does not close:
+- **Raw keystrokes with nothing granted.** `lmer-ctl send --no-newline`
+  (`POST /input` without `sanitize`), terminal tickets and the no-bus fallback
+  type into a worker untagged, and so does a wind-down's note. While any scope
+  is granted on the worker, the assistant's credential is refused all of them
+  (403). An open terminal is checked on every input frame, in the same
+  operation that writes it, and is closed when the check fails. The assistant
+  must use the bus instead. A session whose registry entry is missing or
+  unreadable counts as a worker here. With nothing granted they stay open, so
+  the assistant can still answer a worker's terminal dialog. That also means it
+  could type a turn that looks stamped there.
 - **`/api/runs/answer`.** An answer through this route reaches the restarted
   run with no provenance.
+- **Sessions whose image predates the bus.** The daemon checks the grant
+  before it files the assistant's answer, but the worker reads the file
+  directly: the answer carries no stamp, and its question cannot carry a kind
+  or be operator-only.
 - **Operator overrides.** An operator's per-run override stands for that
-  session's life: lowering the project's level does not reach it.
+  session's life: narrowing the project's grant does not reach it.
 - **Restarted runs.** A run restarted through `/api/runs/answer` or a resume
-  starts with the project's level, not a previous session's override.
+  starts with the project's grant, not a previous session's override.
 
 ## Moves and archive
 

@@ -105,7 +105,7 @@ line in the log and the same object on the wire.
 | `options` | [str] | Questions only. At most 12, each at most 200 characters. A hint, not a menu. |
 | `attachments` | [obj] | `{"name", "bytes", "media_type", "path"}` — references into the session's upload store. |
 | `local_only` | bool? | Supervisor-only routing field, absent by default. Terminal candidates carry `true`: retained locally and omitted from every HTTP bus read, including replay (§5). Callers cannot set it through `POST /messages`. |
-| `meta` | obj | Rendering and lifecycle status, never message routing. The supervisor sets `delivered` (`cli` or `pty`) on an accepted answer, `late: true` and `answered_by` on a late one, `option` on an answer that named its choice by index (§6), `session_origin` on a session's own record posted for it, `off_thread` on a question it keeps off the chat threads and on every answer or close to one (§6), and `authority` on an assistant record the daemon stamped with its delegated level (§4). Every key in that list is reserved: a caller's own copy of one is dropped rather than stored. The platform daemon stamps `credential` (`operator` or `connector`) on a record it posts through its API with that credential and drops a caller's own copy; a session's post cannot carry it onto a human channel, because the supervisor refuses a session post on any channel but `agent`. Any other key is kept as sent, `fidelity: "reconstructed"` from the terminal tracker included, `operator_only: true` on a question the agent asked with `lmer-signal ask --operator-only` (§6), and `poster` on a record a Slack or Matrix connector relayed: `human`, `bot`, or the `thread_posts` origin (`session` for another lmer run, `platform` for the daemon's post button). Only a connector can post on its channel, so `work decisions` reads a thread post as a human's only with `poster: human` (#674). |
+| `meta` | obj | Rendering and lifecycle status, never message routing. The supervisor sets `delivered` (`cli` or `pty`) on an accepted answer, `late: true` and `answered_by` on a late one, `option` on an answer that named its choice by index (§6), `session_origin` on a session's own record posted for it, `off_thread` on a question it keeps off the chat threads and on every answer or close to one (§6), and `authority` on an assistant record the daemon's grant stamped (its scopes, such as `steer` or `answer+confirm`, or `none`; §4). Every key in that list is reserved: a caller's own copy of one is dropped rather than stored. The platform daemon stamps `credential` (`operator` or `connector`) on a record it posts through its API with that credential and drops a caller's own copy; a session's post cannot carry it onto a human channel, because the supervisor refuses a session post on any channel but `agent`. Any other key is kept as sent, `fidelity: "reconstructed"` from the terminal tracker included, `operator_only: true` on a question the agent asked with `lmer-signal ask --operator-only` (§6), `question_scope` on a question the agent asked with `lmer-signal ask --kind` (one of the five scopes, refused otherwise, and dropped from any other sender's record or kind; §6), and `poster` on a record a Slack or Matrix connector relayed: `human`, `bot`, or the `thread_posts` origin (`session` for another lmer run, `platform` for the daemon's post button). Only a connector can post on its channel, so `work decisions` reads a thread post as a human's only with `poster: human` (#674). |
 
 ### Kinds
 
@@ -334,7 +334,7 @@ traffic. It reads no file a container wrote.
 | `POST /api/comms/ack {connector?, cursor}` | a platform-side client's position |
 | `GET /api/comms/connectors` | acked positions and the minted connector credentials (names and channels, never values) |
 | `GET /api/comms/questions?open=<bool>` | the question fold across every journaled session |
-| `POST /api/sessions/{id}/ask/{qid}/answer {answer?, option?}` | the older answer route; one of the two is required and they may not both be given (§6); on a session with a bus it posts an `answer` (a late one is a `409`) against the bus question that *is* this ask-directory entry, and answers by file when the bus holds none (§10). `qid` is the entry's number (`000003`): bus ids carry the container's `LMER_SESSION_ID`, not the platform's `s-…` session id, so a full bus id is answered through `POST …/comms` with `in_reply_to`, which is where `lmer-ctl answer` sends one (and exits non-zero on `accepted_as: late`, as it does on this route's `409`) |
+| `POST /api/sessions/{id}/ask/{qid}/answer {answer?, option?}` | the older answer route; one of the two is required and they may not both be given (§6); on a session with a bus it posts an `answer` (a late one is a `409`) against the bus question that *is* this ask-directory entry, and answers by file when the bus holds none (§10). The assistant is refused the file: a `409` while the question is not on the bus yet, or while a reachable session's health does not say whether it keeps a bus (retry, or answer on the bus by id). A session the host does not know is a `404`. One that has exited or has no control plane is a `422`: relay the question to the operator. On a session known to keep no bus, the daemon checks the grant itself, once the question is known to be open: `answer` and `confirm`, or a `400` (#603). `qid` is the entry's number (`000003`): bus ids carry the container's `LMER_SESSION_ID`, not the platform's `s-…` session id, so a full bus id is answered through `POST …/comms` with `in_reply_to`, which is where `lmer-ctl answer` sends one (and exits non-zero on `accepted_as: late`, as it does on this route's `409`) |
 | `POST /api/sessions/{id}/input` (submitted prose) | deprecated for one release: converted to a bus `message` (or `command`), answers `deprecated: true` |
 
 **Source is stamped from the caller's credential**, never from the body:
@@ -396,11 +396,19 @@ one submitted turn, through the same locked submit path `/input` uses:
 The tag is `[<channel>]` or `[<channel> · <author>]`; `uber-lmer` renders as
 the configured assistant name, `Ratchet` by default (`LMER_PLATFORM_ASSISTANT_NAME`).
 Sessions started before a rename still show `[uber lmer]`. An assistant record
-the daemon stamped carries its delegated level after the name, as in
-`[Ratchet · authority=approvals]` (issue #594, `docs/PROJECTS.md`). Only the
-stamp counts: the daemon sends it in a body field of `POST /messages` that only
-the control-token holder may set, and a caller's own `meta.authority` is dropped.
-An unstamped assistant tag, from an older daemon or image, carries no authority.
+the daemon stamped carries its scopes after the name. Examples are
+`[Ratchet · authority=steer]`, `[Ratchet · authority=answer+confirm]`, and
+`[Ratchet · authority=none]` for a message that declares no scope (#594 and
+#603, `docs/PROJECTS.md`). Only the stamp counts. The daemon sends `grant` (the
+session's scopes) and `scope` (what a message declares) as body fields of
+`POST /messages` that only the control-token holder may set. The bus stamps a
+message with its declared scopes and refuses one that is not granted. It
+stamps an answer with its question's kind and refuses it when the kind is not
+granted (§6). A caller's own `meta.authority` is dropped. The daemon also sends
+the #594 `authority` level for an image that predates scopes. A bus that knows
+scopes ignores that level when a grant is present, and stamps `none` when the
+level arrives alone from an older daemon. An unstamped assistant tag carries
+no authority.
 Because the tag always takes column one, a message starting with
 `!`, `#` or `/` can no longer reach the harness's first-column command
 escapes: **the tag is the defusal**. A `command` is relayed untagged so the
@@ -761,6 +769,25 @@ question, the connector says so once in the thread and logs it, and the
 question is answered on Slack or the platform. This is how a worker keeps a gate such as spec approval or a merge with the
 operator (issues #594 and #518). `lmer-signal list` marks such a question
 `(operator-only)`.
+
+**An assistant's answer needs the scope its question names.** `lmer-signal ask
+--kind <scope>` stores `meta.question_scope` on the question. Only the agent's
+own question keeps it. With the assistant's answer the daemon sends the
+session's grant, and the bus accepts the answer only when the question's kind
+is in it. The answer is then stamped `authority=<kind>`. A question asked with
+no kind needs both `answer` and `confirm`, and an answer to it is stamped
+`authority=answer+confirm`. Otherwise the bus refuses the answer with a 400
+naming the missing scope, and the question stays open for a human. The same
+check refuses an `uber-lmer` close of the question, and an `uber-lmer` message
+whose `in_reply_to` names it while it is open (an operator-only question
+refuses that reply whatever the grant). The daemon sends the grant with an
+`uber-lmer` close too, and an accepted close is stamped like an answer. An
+`uber-lmer` answer or close that carries no grant, such as one lifted from the
+ask directory or sent by an older daemon, is held to an empty grant. A refusal
+on a question already answered or closed says so instead. An answer cannot
+declare a scope of its own. Humans' answers are not checked and carry
+no stamp. `lmer-signal list` shows a question's kind as `(kind: steer)`
+(#603).
 
 The doors that accept an index: `POST /messages` on the bus,
 `POST /api/sessions/{id}/ask/{qid}/answer` and `POST /api/sessions/{id}/comms`

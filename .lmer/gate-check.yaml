@@ -65,7 +65,9 @@ tests:
     - tests/test_masterplan_provisioning.py
     # Render taskdef/orchestrate/instructions.txt, which the gate does not
     # call text (an edit to it runs the full suite anyway). Listed by hand so
-    # the time prose pins (#604, #668) also run on a text-only diff.
+    # the time prose pins (#604, #668) and the scope rules (#603) also run on
+    # a text-only diff.
+    - tests/test_orchestrate_authority_scopes.py
     - tests/test_orchestrate_time_setup.py
     - tests/test_orchestrate_time_tracking.py
     - tests/test_performance.py
@@ -87,6 +89,10 @@ tests:
     # Reads docs/COMMS.md's §1 `meta` row: the reserved-key set is asserted
     # against the keys that row names, so a text-only edit to it must run this.
     - tests/test_supervisor_comms.py
+    # Reads docs/LMER-CLI.md (both supervisor authority env vars) through
+    # `Path(__file__).resolve().parents[1]`, an idiom the scanner does not
+    # model (#603).
+    - tests/test_supervisor_authority_fragment.py
     - tests/test_platform_web_app.py
     - tests/test_platform_web_assistant.py
     - tests/test_platform_web_bundle.py

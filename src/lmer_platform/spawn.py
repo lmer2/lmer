@@ -185,6 +185,7 @@ from lmer_cli.supervisor import (
     SESSION_LOG_NAME,
     _pick_port,
 )
+from lmer_cli import supervisor_scopes
 from lmer_cli.service import ServiceError
 from lmer_cli.targets import partition_targets
 from lmer_cli.user_harnesses import CONTAINER_HARNESSES_DIR
@@ -821,9 +822,10 @@ class SpawnRequest:
     #: reach no launch argument — the run is told about them once its bus is up.
     references: Optional[list] = None
     workspace_id: Optional[str] = None
-    #: A per-spawn ``supervisor_authority`` override (issue #594). *capped* is
-    #: set when the caller is not the operator: then it may only narrow.
-    supervisor_authority: Optional[str] = None
+    #: A per-spawn ``supervisor_authority`` override (issue #594): a scope set
+    #: or a #594 level name (#603). *capped* is set when the caller is not the
+    #: operator: then it may only narrow.
+    supervisor_authority: object = None
     supervisor_authority_capped: bool = True
     #: Explicit opt-in allowing a push-delivering task to launch even when
     #: ``LMER_PUSH_ALLOW_LIST`` / taskdef ``push_allow`` do not authorize it (#196).
@@ -3958,10 +3960,10 @@ def _spawn_session(
                 projects.require_admission(workspace_id)
         except projects.ProjectError as exc:
             raise SpawnError(str(exc)) from exc
-    supervisor_level, supervisor_override = authority.AUTHORITY_NONE, None
+    supervisor_grant, supervisor_override = (), None
     if kind == registry.WORKER_KIND:
         try:
-            supervisor_level, supervisor_override = authority.spawn_level(
+            supervisor_grant, supervisor_override = authority.spawn_grant(
                 workspace_id, request.supervisor_authority, capped=request.supervisor_authority_capped,
             )
         except authority.AuthorityError as exc:
@@ -4103,7 +4105,8 @@ def _spawn_session(
                 terminal_settings()["confirm_seconds"].value
             ),
             "LMER_PLATFORM_ASSISTANT_NAME": config.assistant_name,
-            authority.ENV: supervisor_level,
+            authority.ENV: supervisor_scopes.legacy_level(supervisor_grant),
+            authority.SCOPES_ENV: supervisor_scopes.env_value(supervisor_grant),
             PUSH_ALLOW_WARNING_ENV: _push_allow_notice(push_check),
             # Blank when the seed was read, never absent, so the child's .env
             # seeding cannot supply one of its own.

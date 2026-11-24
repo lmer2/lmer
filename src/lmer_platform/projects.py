@@ -16,7 +16,7 @@ import time
 import unicodedata
 import uuid
 
-from lmer_cli.comms import SUPERVISOR_AUTHORITY_LEVELS
+from lmer_cli import supervisor_scopes
 from lmer_timesheet import is_project_key, is_slug
 
 from . import project_context as scope, registry, store
@@ -521,10 +521,13 @@ def update(workspace_id, values):
         if key in PROJECT_TIME_SETTING_KEYS:
             settings[key] = _time_setting(key, value)
         elif key == "supervisor_authority":
-            if value not in SUPERVISOR_AUTHORITY_LEVELS:
-                raise ProjectError(
-                    f"supervisor_authority must be one of {', '.join(SUPERVISOR_AUTHORITY_LEVELS)}."
-                )
+            # A list of scopes (#603); a #594 level name reads through the
+            # frozen map. Stored canonical, and an empty set as unset.
+            try:
+                grant = supervisor_scopes.parse(value, legacy=True)
+            except supervisor_scopes.ScopeError as exc:
+                raise ProjectError(f"supervisor_authority: {exc}.") from exc
+            settings[key] = list(grant) or None
         else:
             validate_assistant_override(key, value)
     repositories = values.get("repositories", current["repositories"])

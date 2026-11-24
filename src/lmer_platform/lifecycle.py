@@ -146,6 +146,10 @@ __all__ = [
 VERB_WIND_DOWN = "wind_down"
 VERB_EXIT = "exit"
 
+#: Who a wind-down names when nobody else asked, and what it says they asked.
+OPERATOR = "The operator"
+_ASKED = "has asked you to wind this session down."
+
 #: What a wind-down actually asks for. One paragraph, no newlines — see the module
 #: docstring for why that is a correctness property and not formatting.
 #:
@@ -164,7 +168,7 @@ VERB_EXIT = "exit"
 #: cannot act on is a button whose effect depends on guessing, so the command is
 #: named and the fallback clause stays for a taskdef that ends sessions its own way.
 WIND_DOWN_PROMPT = (
-    f"{PLATFORM_PREFIX} The operator has asked you to wind this session down. "
+    f"{PLATFORM_PREFIX} {OPERATOR} {_ASKED} "
     "This is not a new task: stop picking up work, and bring what you already have "
     "to a landed state — commit and push it the way your instructions require, "
     "record the run's state, and post the summary or report your task expects. "
@@ -324,24 +328,28 @@ def _validated_note(note: Optional[str]) -> Optional[str]:
     return collapsed
 
 
-def wind_down_prompt(note: Optional[str] = None, *, added_by: str = "The operator") -> str:
+def wind_down_prompt(note: Optional[str] = None, *, added_by: str = OPERATOR) -> str:
     """The exact text a wind-down sends, so a caller can show it before sending.
 
     Public because the route returns it and the UI shows it: an operator about to
     interrupt a working agent should be able to read what it will be told, and a
     prompt that only exists inside the call that sends it cannot be reviewed.
 
-    *added_by* names whoever wrote the note, so the assistant's words are never
-    read as the operator's (#594).
+    *added_by* names whoever asked, in the prompt's first sentence and before
+    the note, so a wind-down the assistant or a connector requested is never
+    read as the operator's (#594, #603).
     """
     validated = _validated_note(note)
+    prompt = WIND_DOWN_PROMPT
+    if added_by != OPERATOR:
+        prompt = prompt.replace(f"{OPERATOR} {_ASKED}", f"{added_by} {_ASKED}", 1)
     if not validated:
-        return WIND_DOWN_PROMPT
-    return f"{WIND_DOWN_PROMPT} {added_by} added: {validated}"
+        return prompt
+    return f"{prompt} {added_by} added: {validated}"
 
 
 def wind_down(
-    session_id: str, *, note: Optional[str] = None, added_by: str = "The operator",
+    session_id: str, *, note: Optional[str] = None, added_by: str = OPERATOR,
 ) -> WindDownReport:
     """Ask a session's agent to wrap up and end itself. Signals nothing.
 

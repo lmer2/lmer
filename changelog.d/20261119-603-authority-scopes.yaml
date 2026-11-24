@@ -1,0 +1,10 @@
+changed:
+- "Supervisor authority is now a set of scopes (answer, confirm, steer, scope, lifecycle) per project; existing levels convert automatically."
+- "The assistant declares a message's scope with `lmer-ctl send --scope`; undeclared messages approve nothing, and an ungranted scope is refused."
+- "An assistant's answer needs the scope its question names (`lmer-signal ask --kind`); questions without one need answer and confirm. Its close of such a question, or a reply to it while open, is refused the same way. While the platform cannot tell whether a session keeps a bus, it refuses the assistant's answer with a 409 instead of filing it; on a session with no bus, it checks the grant itself before filing."
+- "A worker on an image from before scopes is sent the #594 level `approvals` only when answer, confirm and steer are all granted. On a project or a per-spawn override stored as `approvals` (answer and confirm), such a worker stops taking the assistant's approvals after the daemon upgrade: its bus accepts the assistant's answer, but the answer approves nothing and the worker asks again, until it restarts on the new image. Upgrade the daemon before the images."
+- "A wind-down the assistant or a connector requests now names them, not the operator, in its first sentence."
+added:
+- "`lmer-ctl spawn --supervisor-scopes` and `LMER_SUPERVISOR_SCOPES`; Project settings offers the recommended scopes as one click."
+deprecated:
+- "`lmer-ctl spawn --supervisor-authority LEVEL` and level names in `supervisor_authority`; use scope lists."

@@ -1424,7 +1424,7 @@ class TestOldPathRecordsAreLifted:
         question = protocol.post_question(channel, "which branch?", ["prep-release"])
         (lifted, _), = projection.lift_foreign_records()
         log.append(**human(CHANNEL_UBER, None, "u1", KIND_ANSWER, "prep-release",
-                           in_reply_to=lifted.id))
+                           in_reply_to=lifted.id, grant=["answer", "confirm"]))
 
         entry = protocol.read_entry(channel, question.id)
         assert entry.answered and entry.answer.text == "prep-release"
@@ -1523,7 +1523,7 @@ class TestOldPathRecordsAreLifted:
         question = protocol.post_question(channel, "which branch?")
         ((lifted, _),) = projection.lift_foreign_records()
         log.append(**human(CHANNEL_UBER, None, "u2", KIND_ANSWER, "prep-release",
-                           in_reply_to=lifted.id))
+                           in_reply_to=lifted.id, grant=["answer", "confirm"]))
         assert protocol.read_entry(channel, question.id).answer.text == "prep-release"
 
         reloaded = MessageLog("sess-1", str(tmp_path / "messages.jsonl"))

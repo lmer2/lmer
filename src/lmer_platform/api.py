@@ -54,6 +54,7 @@ import base64
 import binascii
 import concurrent.futures
 import contextlib
+import functools
 import importlib.metadata
 import json
 import logging
@@ -106,6 +107,7 @@ from . import load
 from . import state_flight
 from lmer_cli import comms as bus_comms
 from lmer_cli import pi_providers
+from lmer_cli import supervisor_scopes
 from lmer_cli import routing_receipts
 from lmer_cli import thread_access
 from lmer_cli import thread_posts
@@ -179,7 +181,7 @@ from .runs import (
     key_parts_lenient, keys as tracked_keys_of, list_tracked, load_index, run_for_session,
     run_key_of_entry, run_of_session, run_key, track,
 )
-from .session_io import ControlPlaneError, SessionIOError
+from .session_io import ControlPlaneError, SessionIOError, SessionNotFound
 # ``_repo_urls`` and ``derive_run_identity`` are the pair that predicts a run's
 # host and project, and the work-repo project taskdef tier is filed under exactly
 # that pair (T73). Private and reused deliberately, the same trade this module
@@ -2356,12 +2358,27 @@ def _author_of(caller: "Caller", requested: object) -> Optional[str]:
     return "operator" if caller.kind == CALLER_OPERATOR else None
 
 
-def _authority_of(caller: "Caller", session_id: str, kind: str) -> Optional[str]:
-    """The delegated level stamped on the assistant's message or answer (#594):
-    from the credential and the platform's settings, never from the body."""
-    if not caller.is_assistant or kind not in (comms.KIND_MESSAGE, comms.KIND_ANSWER):
-        return None
-    return authority.for_session(session_id)
+def _stamp_fields(caller: "Caller", session_id: str, kind: str, declared: tuple = ()) -> dict:
+    """What the daemon sends the bus to stamp the assistant's message or answer
+    (#594, scopes since #603): from the credential, the settings and the scopes
+    the caller declared, never from the body's text or meta.
+
+    ``grant`` and ``scope`` are for an image that knows scopes; ``authority`` is
+    the #594 level the grant covers, for one that does not. A message that
+    declares nothing is ``none`` to both. A close carries the grant alone: the
+    bus lets it through only where the assistant could have answered.
+    """
+    if not caller.is_assistant or kind not in (comms.KIND_MESSAGE, comms.KIND_ANSWER, bus_comms.KIND_CLOSE):
+        return {}
+    grant = authority.for_session(session_id)
+    if kind == bus_comms.KIND_CLOSE:
+        return {"grant": grant}
+    informational = kind == comms.KIND_MESSAGE and not declared
+    return {
+        "grant": grant,
+        "scope": declared if kind == comms.KIND_MESSAGE else None,
+        "authority": bus_comms.AUTHORITY_NONE if informational else supervisor_scopes.legacy_level(grant),
+    }
 
 
 def _caller_meta(meta: object, kind: str) -> Optional[dict]:
@@ -2373,7 +2390,7 @@ def _caller_meta(meta: object, kind: str) -> Optional[dict]:
     if not isinstance(meta, dict):
         return None
     kept = {key: value for key, value in meta.items()
-            if key not in (bus_comms.META_AUTHORITY, META_CREDENTIAL)}
+            if key not in (bus_comms.META_AUTHORITY, META_CREDENTIAL, bus_comms.META_QUESTION_SCOPE)}
     if kind != bus_comms.KIND_QUESTION:
         kept.pop(bus_comms.META_OPERATOR_ONLY, None)
     return kept
@@ -3047,7 +3064,11 @@ def create_app(
             "                              and a 201 says so in warning if it\n"
             "                              could not be. A target thread another\n"
             "                              live run holds is 409 and starts\n"
-            "                              nothing\n"
+            "                              nothing. supervisor_scopes? (a list,\n"
+            "                              or the older supervisor_authority\n"
+            "                              level) narrows what the assistant may\n"
+            "                              approve; from the assistant, wider than\n"
+            "                              the project's grant is 400\n"
             "  GET  /api/spawn-options     taskdefs and preset names this host\n"
             "                              can see — suggestions, not a\n"
             "                              vocabulary: any taskdef may be named;\n"
@@ -3276,6 +3297,9 @@ def create_app(
             "  GET  /api/assistant/peers/{peer_id}/instructions  explicit purpose, offset, limit (max 4000)\n"
             "  GET  /api/assistant/peers/receipts/{ref}  this project's retained peer-send receipt\n"
             "  POST /api/sessions/{id}/comms  peer UL message: {kind:message,text,ref,generation?}; no controls\n"
+            "                              the assistant's message: {kind,text,scope?} — scope lists what it\n"
+            "                              asks the worker to accept; none declared stamps authority=none,\n"
+            "                              and a scope the session does not grant is 403\n"
             "  POST /api/projects          create {name}, queue its assistant\n"
             "  PATCH /api/projects/{workspace_id}  change name, color, repositories, settings\n"
             "  POST /api/projects/{workspace_id}/archive  archive eligible project\n"
@@ -4152,7 +4176,11 @@ def create_app(
                 # it afterwards go through one validation and one file.
                 title=body.get("title"),
                 description=body.get("description"),
-                supervisor_authority=body.get("supervisor_authority"),
+                # `supervisor_scopes` since #603; the #594 name stays an alias.
+                supervisor_authority=(
+                    body["supervisor_scopes"] if body.get("supervisor_scopes") is not None
+                    else body.get("supervisor_authority")
+                ),
                 supervisor_authority_capped=caller.kind != CALLER_OPERATOR,
             )
             result = spawn_session(config, request)
@@ -4276,8 +4304,8 @@ def create_app(
         entry = read_session(session_id) or {}
         if entry.get("kind") == ASSISTANT_KIND:
             return None
-        level = authority.for_session(session_id)
-        return None if level == bus_comms.AUTHORITY_NONE else level
+        grant = authority.for_session(session_id)
+        return supervisor_scopes.stamp(grant) if grant else None
 
     def _refuse_command_arguments(caller: Caller, session_id: str, kind: str, text: str) -> None:
         """A command is typed untagged, and its arguments are free words: above
@@ -4293,6 +4321,37 @@ def create_app(
                     f"command is a bare {' or '.join(sorted(_DELEGATED_COMMANDS))}: send the words as a message"
                 ),
             )
+
+    def _declared_scope(caller: Caller, session_id: str, kind: str, value: object) -> tuple:
+        """The scopes a comms post declares (``lmer-ctl send --scope``, #603).
+
+        Only the assistant's messages declare one, and every scope declared must
+        be granted: a refusal names it rather than stamping the message lower.
+        """
+        if value is None:
+            return ()
+        if not caller.is_assistant:
+            raise HTTPException(status_code=400, detail="only the assistant's messages declare a scope")
+        if kind != comms.KIND_MESSAGE:
+            raise HTTPException(
+                status_code=400, detail="only a message declares a scope; an answer takes its question's",
+            )
+        try:
+            declared = supervisor_scopes.parse(value)
+        except supervisor_scopes.ScopeError as exc:
+            raise HTTPException(status_code=400, detail=f"scope: {exc}") from exc
+        grant = authority.for_session(session_id)
+        missing = [name for name in declared if name not in grant]
+        if missing:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"session {session_id} does not grant the assistant {', '.join(missing)} "
+                    f"(it grants {supervisor_scopes.stamp(grant)}): only the operator can widen that, "
+                    "so take this decision to them"
+                ),
+            )
+        return declared
 
     @app.post("/api/sessions/{session_id}/input", dependencies=guard)
     def session_input(
@@ -4332,7 +4391,7 @@ def create_app(
                     channel=caller.source_channel,
                     author=_author_of(caller, body.get("author")),
                     meta=_credential_meta(caller),
-                    authority=_authority_of(caller, session_id, kind),
+                    **_stamp_fields(caller, session_id, kind),
                 )
             except SessionIOError as exc:
                 raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
@@ -4526,6 +4585,22 @@ def create_app(
             mirrored=ask.entry_is_the_bus_projection(session_id, question_id),
         )
 
+    def _refuse_kindless_answer_without_grant(session_id: str, question_id: str) -> None:
+        """Refuse the assistant's filed answer to a question asked without a kind
+        unless the session grants both scopes such an answer needs. Run by
+        :func:`ask.answer_question` once the question is known to be open."""
+        granted = authority.for_session(session_id)
+        missing = [name for name in supervisor_scopes.KINDLESS_ANSWER if name not in granted]
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"question {question_id} was asked without a kind, so it needs answer and "
+                    f"confirm, and this session does not grant the assistant {', '.join(missing)}, "
+                    "so it may not answer it: relay it to the operator"
+                ),
+            )
+
     @app.post(
         "/api/sessions/{session_id}/ask/{question_id}/answer", dependencies=guard
     )
@@ -4567,7 +4642,29 @@ def create_app(
         # arbitrates first-answer-wins and every channel sees who answered. The
         # reply keeps this route's shape; a late answer keeps its 409.
         hub = comms.ensure_hub()
-        on_bus = hub is not None and hub.supports(session_id)
+        bus_state = hub.bus_state(session_id) if hub is not None else None
+        on_bus = bus_state is True
+        if bus_state is None and caller.is_assistant:
+            # A filed answer from the assistant reaches the bus without a grant and
+            # is refused there, after this route had said yes: the file route is
+            # the assistant's only for a session known to keep no bus (#603).
+            # Only a reachable control plane that did not answer is worth a retry.
+            try:
+                session_io.control_endpoint(session_id)
+            except SessionNotFound as exc:
+                raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+            except SessionIOError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{exc}. The assistant cannot answer it here: relay it to the operator",
+                ) from exc
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"cannot tell yet whether session {session_id} keeps a bus; "
+                    "retry in a moment, or answer it on the bus by its id"
+                ),
+            )
         target = _answer_target(hub, session_id, question_id) if on_bus else None
         closed = target is _CLOSED_ON_FILE
         if closed:
@@ -4583,6 +4680,11 @@ def create_app(
                     "retry in a moment, or answer it on the bus by its id"
                 ),
             )
+        authorize = None
+        if bus_state is False and caller.is_assistant:
+            # No bus checks a filed answer here: its worker reads the file. Such a
+            # question has no kind, so it needs answer and confirm (#603 spec §5.4).
+            authorize = functools.partial(_refuse_kindless_answer_without_grant, session_id, question_id)
         if target is not None:
             try:
                 session_io.require_session(session_id)
@@ -4592,7 +4694,7 @@ def create_app(
                     channel=caller.source_channel,
                     author=_author_of(caller, body.get("author")),
                     meta=_credential_meta(caller),
-                    authority=_authority_of(caller, session_id, comms.KIND_ANSWER),
+                    **_stamp_fields(caller, session_id, comms.KIND_ANSWER),
                 )
             except SessionIOError as exc:
                 raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
@@ -4618,6 +4720,7 @@ def create_app(
                 # Kept through the lift onto the bus, so an operator-only
                 # question refuses it there as it would on the bus route (#594).
                 source=comms.CHANNEL_UBER if caller.is_assistant else "operator",
+                authorize=authorize,
             )
         except SessionIOError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
@@ -4709,6 +4812,7 @@ def create_app(
                 detail="only the operator and the assistant may run a harness command",
             )
         _refuse_command_arguments(caller, session_id, kind, text)
+        declared = _declared_scope(caller, session_id, kind, body.get("scope"))
         options = body.get("options") or []
         attachments = body.get("attachments") or []
         if not isinstance(options, list) or not isinstance(attachments, list):
@@ -4727,7 +4831,7 @@ def create_app(
                 options=[str(item) for item in options],
                 attachments=[item for item in attachments if isinstance(item, dict)],
                 meta=_credential_meta(caller, _caller_meta(body.get("meta"), kind)),
-                authority=_authority_of(caller, session_id, kind),
+                **_stamp_fields(caller, session_id, kind, declared),
             )
         except comms.NoBus:
             if option is not None and kind == comms.KIND_ANSWER:
@@ -5324,7 +5428,7 @@ def create_app(
         it was told should not be something only the source knows.
         """
         note = (body or {}).get("note")
-        added_by = "The operator"
+        added_by = lifecycle.OPERATOR
         if caller.is_assistant:
             # The note is typed untagged, like raw input; the fixed prompt is not.
             if note:
