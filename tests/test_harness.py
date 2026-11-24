@@ -49,7 +49,7 @@ class TestRegistryShape:
         assert DEFAULT_HARNESS in HARNESSES
 
     def test_expected_harnesses_present(self):
-        assert set(HARNESSES) >= {"claude", "codex", "pi"}
+        assert set(HARNESSES) >= {"claude", "codex", "pi", "agy"}
 
     @pytest.mark.parametrize("name", sorted(HARNESSES))
     def test_entry_is_consistent(self, name):
@@ -98,7 +98,7 @@ class TestRegistryShape:
         assert hosts == [".claude/.credentials.json", ".claude.json"]
 
     def test_non_claude_harnesses_use_generic_start_command(self):
-        for name in ("codex", "pi"):
+        for name in ("codex", "pi", "agy"):
             assert HARNESSES[name].supervisor.start_command == GENERIC_START_COMMAND
         assert "/Agents/global/hooks/start.sh" in GENERIC_START_COMMAND
 
@@ -651,7 +651,8 @@ class TestHandleBuildUpdateHarnessCli:
 
         monkeypatch.setenv("LMER_IMAGE", "img:test")
         with patch.object(cli, "detect_runtime", return_value="podman"), \
-             patch.object(cli, "build_image", return_value=True) as build:
+             patch.object(cli, "build_image", return_value=True) as build, \
+             patch.object(cli, "build_addons", return_value=True):
             rc = cli._handle_build(["--update-harness", "all"])
 
         assert rc == 0
@@ -662,7 +663,8 @@ class TestHandleBuildUpdateHarnessCli:
 
         monkeypatch.setenv("LMER_IMAGE", "img:test")
         with patch.object(cli, "detect_runtime", return_value="podman"), \
-             patch.object(cli, "build_image", return_value=True) as build:
+             patch.object(cli, "build_image", return_value=True) as build, \
+             patch.object(cli, "build_addons", return_value=True):
             rc = cli._handle_build(["--update-claude"])
 
         assert rc == 0
@@ -696,6 +698,9 @@ class TestExecProfile:
             "--dangerously-bypass-approvals-and-sandbox",
         )
         assert HARNESSES["pi"].exec_profile.permission_bypass_args == ("--no-approve",)
+        assert HARNESSES["agy"].exec_profile.permission_bypass_args == (
+            "--dangerously-skip-permissions",
+        )
 
     @pytest.mark.parametrize("name", sorted(HARNESSES))
     def test_no_bypass_flags_hide_in_base_args(self, name):
@@ -709,6 +714,7 @@ class TestExecProfile:
         assert "-p" in HARNESSES["claude"].exec_profile.base_args
         assert HARNESSES["codex"].exec_profile.base_args[0] == "exec"
         assert "-p" in HARNESSES["pi"].exec_profile.base_args
+        assert "-p" in HARNESSES["agy"].exec_profile.base_args
 
     def test_stateless_children_leave_no_sessions(self):
         assert "--no-session-persistence" in HARNESSES["claude"].exec_profile.base_args
@@ -732,9 +738,10 @@ class TestMapExecEffort:
         assert warning is None
 
     def test_max_maps_per_harness(self):
-        # claude accepts max natively; codex tops out at xhigh; pi mirrors
+        # claude and agy accept max natively; codex tops out at xhigh; pi mirrors
         # its interactive runner's conservative max→xhigh mapping.
         assert harness_mod.map_exec_effort(HARNESSES["claude"], "max") == ("max", None)
+        assert harness_mod.map_exec_effort(HARNESSES["agy"], "max") == ("max", None)
         assert harness_mod.map_exec_effort(HARNESSES["pi"], "max") == ("xhigh", None)
         assert harness_mod.map_exec_effort(HARNESSES["codex"], "max") == ("xhigh", None)
 
@@ -840,11 +847,29 @@ class TestBuildExecArgv:
         assert argv == [h.binary, *h.exec_profile.base_args, "--", "p"]
         assert len(warnings) == 1 and "turbo" in warnings[0]
 
-    @pytest.mark.parametrize("name", ["claude", "codex"])
+    @pytest.mark.parametrize("name", ["claude", "codex", "agy"])
     def test_dash_prompt_protected_by_sentinel(self, name):
         # A prompt starting with '-' must never be parsed as child flags.
         argv, _ = harness_mod.build_exec_argv(HARNESSES[name], "--version")
         assert argv[-2:] == ["--", "--version"]
+
+    def test_agy_full_invocation(self):
+        argv, warnings = harness_mod.build_exec_argv(
+            HARNESSES["agy"], "review this", model="gemini-3.1-pro", effort="max",
+            unattended=True,
+        )
+        assert argv == [
+            "agy",
+            "-p",
+            "--dangerously-skip-permissions",
+            "--model",
+            "gemini-3.1-pro",
+            "--effort",
+            "max",
+            "--",
+            "review this",
+        ]
+        assert warnings == []
 
     def test_dash_prompt_rejected_without_sentinel(self):
         # pi's parser has no documented '--' handling; fail instead of

@@ -7,7 +7,10 @@ from unittest.mock import patch, MagicMock
 
 from lmer_cli.build import (
     DEFAULT_IMAGE,
+    DEFAULT_VARIANT,
     DEV_IMAGE_BUILD_INPUTS,
+    IMAGE_VARIANTS,
+    UnknownVariantError,
     build_image,
     build_image_local,
     delete_image,
@@ -15,6 +18,7 @@ from lmer_cli.build import (
     image_exists,
     pull_image,
     resolve_image_tag,
+    resolve_variant,
 )
 
 
@@ -253,7 +257,12 @@ class TestDevImageInputCoverage:
             stripped = line.strip()
             if not stripped.startswith(("COPY ", "ADD ")):
                 continue
-            tokens = [t for t in shlex.split(stripped)[1:] if not t.startswith("--")]
+            raw_tokens = shlex.split(stripped)[1:]
+            # Multi-stage copies (`COPY --from=stage ...`) move artifacts between
+            # build stages, not from the host build context.
+            if any(t.startswith("--from=") for t in raw_tokens):
+                continue
+            tokens = [t for t in raw_tokens if not t.startswith("--")]
             sources += [t for t in tokens[:-1] if t != "."]
         assert sources, "no explicit COPY/ADD sources parsed — Containerfile moved?"
 
@@ -350,7 +359,9 @@ class TestEnsureImage:
         with patch("lmer_cli.build.image_exists", return_value=False), \
              patch("lmer_cli.build.build_image_local", return_value=0) as mock_build:
             assert ensure_image("podman", "myimage:fips", tmp_path).available is True
-            mock_build.assert_called_once_with("podman", "myimage:fips", tmp_path)
+            mock_build.assert_called_once_with(
+                "podman", "myimage:fips", tmp_path, variant="base"
+            )
 
     def test_pulls_from_registry_when_no_containerfile(self, tmp_path):
         """When repo_root exists but has no Containerfile, pull from registry."""
@@ -484,7 +495,7 @@ class TestBuildImage:
             build_image("podman", "img:v1", tmp_path)
             mock_build.assert_called_once_with(
                 "podman", "img:v1", tmp_path, pull=True,
-                update_claude=False, update_harnesses=None,
+                update_claude=False, update_harnesses=None, variant="base",
             )
 
     def test_passes_pull_false_through(self, tmp_path):
@@ -494,7 +505,7 @@ class TestBuildImage:
             build_image("podman", "img:v1", tmp_path, pull=False)
             mock_build.assert_called_once_with(
                 "podman", "img:v1", tmp_path, pull=False,
-                update_claude=False, update_harnesses=None,
+                update_claude=False, update_harnesses=None, variant="base",
             )
 
     def test_returns_false_when_no_containerfile(self, tmp_path):
@@ -538,3 +549,38 @@ class TestBuildProvenance:
         assert clean and "-dirty" not in clean
         (tmp_path / "f.txt").write_text("changed")
         assert checkout_commit(tmp_path) == f"{clean}-dirty"
+
+
+class TestImageVariants:
+    """Multi-stage Containerfile variants (base, dev, browser)."""
+
+    def test_resolve_variant_precedence_and_validation(self, monkeypatch):
+        import pytest
+
+        monkeypatch.delenv("LMER_IMAGE_VARIANT", raising=False)
+        assert DEFAULT_VARIANT == "base"
+        assert IMAGE_VARIANTS == ("base", "dev", "browser")
+        assert resolve_variant() == "base"
+        monkeypatch.setenv("LMER_IMAGE_VARIANT", "  DEV ")
+        assert resolve_variant() == "dev"
+        assert resolve_variant("browser") == "browser"
+        with pytest.raises(UnknownVariantError):
+            resolve_variant("slim")
+
+    def test_resolve_image_tag_suffixes_non_default_variants(self, tmp_path):
+        _make_dev_checkout(tmp_path)
+        base_tag = resolve_image_tag(tmp_path, variant="base")
+        dev_tag = resolve_image_tag(tmp_path, variant="dev")
+        browser_tag = resolve_image_tag(tmp_path, variant="browser")
+        assert base_tag is not None and base_tag.startswith("lmer:dev-")
+        assert not base_tag.endswith("-base")
+        assert dev_tag == f"{base_tag}-dev"
+        assert browser_tag == f"{base_tag}-browser"
+
+    def test_build_image_local_passes_target_variant(self, tmp_path):
+        with patch("lmer_cli.build.subprocess.call", return_value=0) as mock_call, \
+             patch("lmer_cli.build._build_provenance", return_value="test"):
+            build_image_local("podman", "lmer:test-dev", tmp_path, pull=False, variant="dev")
+            cmd = mock_call.call_args[0][0]
+        target_idx = cmd.index("--target")
+        assert cmd[target_idx + 1] == "dev"

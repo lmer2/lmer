@@ -1187,7 +1187,7 @@ _CODEX_FOLLOWUP_INSTRUCTION = (
 # Probed built-in TUIs that explicitly enable xterm bracketed-paste mode. Keep
 # user-defined harnesses conservative: their input protocol is not implied by a
 # cosmetic name or by their command shape.
-_BRACKETED_PASTE_HARNESSES = frozenset({"claude", "codex", "pi"})
+_BRACKETED_PASTE_HARNESSES = frozenset({"claude", "codex", "pi", "agy"})
 
 #: Harnesses whose recorded command escapes must be sent as keystrokes rather
 #: than as a paste. Kept separate from chat defusal: Codex executes leading

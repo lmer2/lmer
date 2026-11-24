@@ -26,18 +26,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 MCP_JSON = REPO_ROOT / ".mcp.json"
 SETTINGS_JSON = REPO_ROOT / "agent-files" / "claude" / "settings.json"
 CONTAINERFILE = REPO_ROOT / "Containerfile"
+ADDONS_CONTAINERFILE = REPO_ROOT / "Containerfile.addons"
 SKILL = REPO_ROOT / "agent-files" / "claude" / "skills" / "chrome-agent" / "SKILL.md"
 
 
-def _shim_script(containerfile: str) -> str:
-    """Lift the chromium-shim RUN body out of the Containerfile.
-
-    Testing the shell rather than the text is the point: this repo's CI does
-    not build the Containerfile on merge requests (only on tags and the
-    default branch), so the resolution logic is the one part of this change
-    a pipeline would never exercise.
-    """
-    lines = containerfile.splitlines()
+def _shim_script(addons_containerfile: str) -> str:
+    """Lift the chromium-shim RUN body out of Containerfile.addons."""
+    lines = addons_containerfile.splitlines()
     start = next(
         i
         for i, line in enumerate(lines)
@@ -53,18 +48,11 @@ def _shim_script(containerfile: str) -> str:
     return "\n".join(body)
 
 
-def _run_shim(containerfile: str, cache: Path, link: Path):
-    """Run the shim's own shell against a fixture cache, under `sh`.
-
-    `sh` rather than bash: that is the default shell a container build gives a
-    RUN instruction, so a bashism here would pass in the test and fail in the
-    build. The shim resolves an absolute cache path and writes an absolute
-    link; both are redirected at the fixture tree so the test never touches
-    /usr/bin.
-    """
-    script = _shim_script(containerfile)
-    script = script.replace("/home/developer/.cache/ms-playwright", str(cache))
-    script = script.replace("/usr/bin/chromium", str(link))
+def _run_shim(addons_containerfile: str, cache: Path, link: Path):
+    """Run the shim's own shell against a fixture cache, under `sh`."""
+    script = _shim_script(addons_containerfile)
+    script = script.replace("/opt/addons/chromium/ms-playwright", str(cache))
+    script = script.replace("/opt/addons/chromium/bin/chromium", str(link))
     return subprocess.run(
         ["sh", "-c", script], capture_output=True, text=True, timeout=60
     )
@@ -91,6 +79,11 @@ def settings() -> dict:
 @pytest.fixture(scope="module")
 def containerfile() -> str:
     return CONTAINERFILE.read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def addons_containerfile() -> str:
+    return ADDONS_CONTAINERFILE.read_text(encoding="utf-8")
 
 
 @pytest.fixture(scope="module")
@@ -212,30 +205,25 @@ class TestChromeAgentIsWired:
                 "chromium GUI stack in this image does not include"
             )
 
-    def test_containerfile_keeps_playwright_itself(self, containerfile):
-        """Only the MCP wrapper was dropped, not the browser capability.
+    def test_containerfile_keeps_playwright_itself(self, containerfile, addons_containerfile):
+        """Playwright and chromium live in the chromium runtime addon; Containerfile points /usr/bin/chromium to it."""
+        assert "playwright install chromium" in addons_containerfile
+        assert "ln -sfn /opt/addons/chromium/bin/chromium /usr/bin/chromium" in containerfile
 
-        The chromium the skill drives is Playwright-managed, so removing the
-        install would take the shim's target with it.
-        """
-        assert "playwright install chromium" in containerfile
-
-    def test_containerfile_bakes_no_playwright_mcp_server(self, containerfile):
+    def test_containerfile_bakes_no_playwright_mcp_server(self, containerfile, addons_containerfile):
         """The server package went with the wiring it served.
 
         Nothing references it once .mcp.json is empty, and an unused MCP
         package baked into the image is what makes the next reader ask
         whether it is wired.
-
-        Comments are excluded: the layer's own comment names the package it
-        no longer installs, which is the point of the comment.
         """
-        instructions = "\n".join(
-            line
-            for line in containerfile.splitlines()
-            if not line.lstrip().startswith("#")
-        )
-        assert "@playwright/mcp" not in instructions
+        for text in (containerfile, addons_containerfile):
+            instructions = "\n".join(
+                line
+                for line in text.splitlines()
+                if not line.lstrip().startswith("#")
+            )
+            assert "@playwright/mcp" not in instructions
 
 
 class TestTheChromiumShimShell:
@@ -245,34 +233,34 @@ class TestTheChromiumShimShell:
     that has to actually work, and nothing in CI ever runs it.
     """
 
-    def test_one_match_is_symlinked(self, containerfile, tmp_path):
+    def test_one_match_is_symlinked(self, addons_containerfile, tmp_path):
         cache = tmp_path / "ms-playwright"
         binary = _plant_chromium(cache, "chromium-1234")
         link = tmp_path / "chromium"
 
-        proc = _run_shim(containerfile, cache, link)
+        proc = _run_shim(addons_containerfile, cache, link)
 
         assert proc.returncode == 0, proc.stderr
         assert link.is_symlink()
         assert link.resolve() == binary.resolve()
 
-    def test_a_playwright_version_bump_is_followed(self, containerfile, tmp_path):
+    def test_a_playwright_version_bump_is_followed(self, addons_containerfile, tmp_path):
         """The build directory is resolved, so a bump needs no edit here."""
         cache = tmp_path / "ms-playwright"
         binary = _plant_chromium(cache, "chromium-9999")
         link = tmp_path / "chromium"
 
-        proc = _run_shim(containerfile, cache, link)
+        proc = _run_shim(addons_containerfile, cache, link)
 
         assert proc.returncode == 0, proc.stderr
         assert link.resolve() == binary.resolve()
 
-    def test_no_match_fails_the_build(self, containerfile, tmp_path):
+    def test_no_match_fails_the_build(self, addons_containerfile, tmp_path):
         cache = tmp_path / "ms-playwright"
         cache.mkdir()
         link = tmp_path / "chromium"
 
-        proc = _run_shim(containerfile, cache, link)
+        proc = _run_shim(addons_containerfile, cache, link)
 
         assert proc.returncode != 0, (
             "a missing chromium must fail the build, not dangle a symlink that "
@@ -281,21 +269,21 @@ class TestTheChromiumShimShell:
         assert "found 0" in proc.stderr
         assert not link.exists()
 
-    def test_several_matches_fail_the_build(self, containerfile, tmp_path):
+    def test_several_matches_fail_the_build(self, addons_containerfile, tmp_path):
         """Ambiguity is a human decision, not one to make silently."""
         cache = tmp_path / "ms-playwright"
         _plant_chromium(cache, "chromium-1234")
         _plant_chromium(cache, "chromium-5678")
         link = tmp_path / "chromium"
 
-        proc = _run_shim(containerfile, cache, link)
+        proc = _run_shim(addons_containerfile, cache, link)
 
         assert proc.returncode != 0
         assert "found 2" in proc.stderr
         assert not link.exists()
 
     def test_the_headless_shell_build_is_not_mistaken_for_chromium(
-        self, containerfile, tmp_path
+        self, addons_containerfile, tmp_path
     ):
         """`playwright install chromium` stages two directories, not one.
 
@@ -310,7 +298,7 @@ class TestTheChromiumShimShell:
         (shell / "chrome-headless-shell").write_text("", encoding="utf-8")
         link = tmp_path / "chromium"
 
-        proc = _run_shim(containerfile, cache, link)
+        proc = _run_shim(addons_containerfile, cache, link)
 
         assert proc.returncode == 0, proc.stderr
         assert link.resolve() == binary.resolve()

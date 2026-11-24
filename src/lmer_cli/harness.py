@@ -458,6 +458,44 @@ HARNESSES: dict[str, Harness] = {
         # pi 0.84.1: one subdirectory per project, one JSONL per session.
         session_dir="/home/developer/.pi/agent/sessions",
     ),
+    "agy": Harness(
+        name="agy",
+        binary="agy",
+        runner_command="agy-runner",
+        runner_script="agy-runner.sh",
+        credential_mounts=(
+            CredentialMount(
+                ".gemini/antigravity-cli/settings.json",
+                "/home/developer/.gemini/antigravity-cli/settings.json",
+                mode="ro",
+            ),
+            CredentialMount(
+                ".config/gcloud/application_default_credentials.json",
+                "/home/developer/.config/gcloud/application_default_credentials.json",
+                mode="ro",
+            ),
+        ),
+        # Probed on agy 1.5.14: `agy --help` documents `-p`, `--add-dir`,
+        # `--dangerously-skip-permissions`, `--model`, `--effort low|medium|high|xhigh|max`,
+        # and binary/PTY startup probing confirms `\x1b[?2004h` (bracketed paste) and `/quit`.
+        supervisor=SupervisorProfile(
+            ready_marker=b"",
+            start_command=GENERIC_START_COMMAND,
+            quit_sequence=(b"/quit\r",),
+        ),
+        cache_bust_arg="AGY_CACHE_BUST",
+        exec_profile=ExecProfile(
+            base_args=("-p",),
+            permission_bypass_args=("--dangerously-skip-permissions",),
+            model_args=("--model", "{model}"),
+            effort_args=("--effort", "{effort}"),
+            effort_max_value="max",
+            dashdash_before_prompt=True,
+        ),
+        description="Google Antigravity CLI (agy) — core feature tier",
+        credential_env=("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"),
+        session_dir="/home/developer/.gemini/antigravity-cli/conversations",
+    ),
 }
 
 

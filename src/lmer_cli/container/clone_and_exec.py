@@ -101,6 +101,7 @@ KNOWN_HARNESS_RUNNERS = {
     "claude-runner",
     "codex-runner",
     "pi-runner",
+    "agy-runner",
 }
 
 #: How long the session-end backstop may take (a work-repo push). The container's

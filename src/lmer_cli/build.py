@@ -22,6 +22,27 @@ from .runtime import ambient_container_user, is_root_container_user
 
 DEFAULT_IMAGE = "lmer"
 DEFAULT_REGISTRY = "ghcr.io/lmer2/lmer"
+IMAGE_VARIANTS = ("base", "dev", "browser")
+DEFAULT_VARIANT = "base"
+VARIANT_ENV = "LMER_IMAGE_VARIANT"
+
+
+class UnknownVariantError(ValueError):
+    """Raised when an image variant name is not in :data:`IMAGE_VARIANTS`."""
+
+    def __init__(self, name: str):
+        known = ", ".join(IMAGE_VARIANTS)
+        super().__init__(f"Unknown image variant {name!r} (expected one of: {known})")
+        self.name = name
+
+
+def resolve_variant(explicit: str | None = None) -> str:
+    """Resolve image variant: ``--variant`` flag > ``LMER_IMAGE_VARIANT`` > ``base``."""
+    raw = explicit if explicit is not None else os.environ.get(VARIANT_ENV, "")
+    variant = raw.strip().lower() or DEFAULT_VARIANT
+    if variant not in IMAGE_VARIANTS:
+        raise UnknownVariantError(raw.strip() or variant)
+    return variant
 
 # Files whose content is baked into the image AND consumed at runtime without
 # a developer-mode bind mount shadowing them (build_global_mount covers
@@ -151,6 +172,7 @@ def build_image_local(
     pull: bool = True,
     update_claude: bool = False,
     update_harnesses: list[str] | None = None,
+    variant: str = DEFAULT_VARIANT,
 ) -> int:
     """Build container image from local repo checkout (developer mode).
 
@@ -158,6 +180,7 @@ def build_image_local(
     should be busted (each maps to its registry ``cache_bust_arg``);
     ``update_claude`` is the legacy spelling for ``["claude"]``.
     """
+    target_variant = resolve_variant(variant)
     uid = os.getuid()
     gid = os.getgid()
     bust = set(update_harnesses or [])
@@ -169,6 +192,7 @@ def build_image_local(
     cmd = [
         runtime, "build",
         *(["--pull"] if pull else []),
+        "--target", target_variant,
         "--build-arg", f"BUILD_UID={uid}",
         "--build-arg", f"BUILD_GID={gid}",
         "--build-arg", f"LMER_BUILD_COMMIT={_build_provenance(repo_root)}",
@@ -177,12 +201,12 @@ def build_image_local(
         "-f", "Containerfile",
         ".",
     ]
-    success(f"Building image {image} from local repo...")
+    success(f"Building image {image} (target={target_variant}) from local repo...")
     return subprocess.call(cmd, cwd=str(repo_root))
 
 
-def resolve_image_tag(repo_root: Path | None) -> str | None:
-    """Derive a versioned image name based on install method.
+def resolve_image_tag(repo_root: Path | None, variant: str = DEFAULT_VARIANT) -> str | None:
+    """Derive a versioned image name based on install method and variant.
 
     Resolution order:
     1. Developer mode (git checkout with a Containerfile): hash of the
@@ -193,7 +217,13 @@ def resolve_image_tag(repo_root: Path | None) -> str | None:
     3. Git install (PEP 610 direct_url.json): use commit SHA
     4. PyPI/registry install: use package version
     5. Returns None if version cannot be determined
+
+    Non-default variants append ``-<variant>`` (e.g. ``lmer:dev-<hash>-browser``),
+    while ``base`` keeps the historical tag shape.
     """
+    target_variant = resolve_variant(variant)
+    suffix = "" if target_variant == DEFAULT_VARIANT else f"-{target_variant}"
+
     # 1. Developer mode with a buildable checkout: input-hash tag. Gated on
     # the Containerfile because that is also ensure_image's condition for
     # building locally — a .git dir alone doesn't make the hash meaningful.
@@ -202,7 +232,7 @@ def resolve_image_tag(repo_root: Path | None) -> str | None:
         and (repo_root / ".git").exists()
         and (repo_root / "Containerfile").exists()
     ):
-        return f"{DEFAULT_IMAGE}:dev-{dev_image_input_hash(repo_root)}"
+        return f"{DEFAULT_IMAGE}:dev-{dev_image_input_hash(repo_root)}{suffix}"
 
     # 2. Developer mode without a Containerfile: git short SHA
     if repo_root is not None and (repo_root / ".git").exists():
@@ -215,7 +245,7 @@ def resolve_image_tag(repo_root: Path | None) -> str | None:
                 timeout=10,
             )
             if result.returncode == 0:
-                return f"{DEFAULT_IMAGE}:{result.stdout.strip()}"
+                return f"{DEFAULT_IMAGE}:{result.stdout.strip()}{suffix}"
         except (subprocess.TimeoutExpired, FileNotFoundError):
             pass
 
@@ -227,14 +257,14 @@ def resolve_image_tag(repo_root: Path | None) -> str | None:
             data = json.loads(raw)
             commit = data.get("vcs_info", {}).get("commit_id", "")
             if commit:
-                return f"{DEFAULT_IMAGE}:{commit[:7]}"
+                return f"{DEFAULT_IMAGE}:{commit[:7]}{suffix}"
     except Exception:
         pass
 
     # 4. Version from package metadata (PyPI install)
     try:
         version = importlib.metadata.version("lmer")
-        return f"{DEFAULT_IMAGE}:{version}"
+        return f"{DEFAULT_IMAGE}:{version}{suffix}"
     except Exception:
         pass
 
@@ -288,6 +318,7 @@ def ensure_image(
     repo_root: Path | None,
     skip_build: bool = False,
     container_root: bool = False,
+    variant: str = DEFAULT_VARIANT,
 ) -> ImageReadiness:
     """
     Ensure the container image exists, building or pulling if necessary.
@@ -316,7 +347,7 @@ def ensure_image(
     can_build_locally = repo_root is not None and (repo_root / "Containerfile").exists()
 
     if can_build_locally:
-        rc = build_image_local(runtime, image, repo_root)
+        rc = build_image_local(runtime, image, repo_root, variant=variant)
         if rc != 0:
             error(f"Image build failed with exit code {rc}")
             return ImageReadiness(available=False)
@@ -352,6 +383,7 @@ def build_image(
     pull: bool = True,
     update_claude: bool = False,
     update_harnesses: list[str] | None = None,
+    variant: str = DEFAULT_VARIANT,
 ) -> bool:
     """
     Build the container image from a local Containerfile.
@@ -365,6 +397,7 @@ def build_image(
         update_claude: If True, bust cache for the Claude Code install layer
             (legacy spelling for ``update_harnesses=["claude"]``)
         update_harnesses: Harness names whose install-layer cache to bust
+        variant: Containerfile stage target (``base``, ``dev``, ``browser``)
 
     Returns True if build succeeded, False otherwise.
     """
@@ -381,6 +414,7 @@ def build_image(
         rc = build_image_local(
             runtime, image, repo_root, pull=pull,
             update_claude=update_claude, update_harnesses=update_harnesses,
+            variant=variant,
         )
         if rc != 0:
             error(f"Image build failed with exit code {rc}")

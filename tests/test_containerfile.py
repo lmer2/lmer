@@ -259,10 +259,14 @@ class TestContainerfileSizeHygiene:
             assert pattern in ignored, f".dockerignore missing {pattern!r}"
 
     def test_microdnf_installs_disable_docs_and_weak_deps(self, project_root):
-        """Every microdnf install must pass --nodocs and --setopt=install_weak_deps=0."""
-        content = (project_root / "Containerfile").read_text(encoding="utf-8")
+        """Every microdnf install across Containerfile and Containerfile.addons disables docs & weak deps."""
+        combined = (
+            (project_root / "Containerfile").read_text(encoding="utf-8")
+            + "\n"
+            + (project_root / "Containerfile.addons").read_text(encoding="utf-8")
+        )
         non_comment = "\n".join(
-            line for line in content.splitlines() if not line.lstrip().startswith("#")
+            line for line in combined.splitlines() if not line.lstrip().startswith("#")
         )
         collapsed = re.sub(r"\\\n\s*", " ", non_comment)
         install_cmds = [
@@ -271,31 +275,49 @@ class TestContainerfileSizeHygiene:
             for seg in re.split(r"\s*(?:&&|;)\s*", line)
             if re.search(r"\bmicrodnf\b.*\binstall\b", seg)
         ]
-        assert len(install_cmds) >= 4
+        assert len(install_cmds) >= 10
         for cmd in install_cmds:
             assert "--nodocs" in cmd, f"microdnf install missing --nodocs: {cmd}"
             assert "--setopt=install_weak_deps=0" in cmd, (
                 f"microdnf install missing --setopt=install_weak_deps=0: {cmd}"
             )
 
-    def test_mise_installed_after_developer_user_to_avoid_chown_cow(self, project_root):
-        """Installing mise as developer avoids duplicating the binary via chown -R /opt/tools."""
+    def test_multistage_targets_and_python_314(self, project_root):
+        """Containerfile defines base, dev, browser, default(base) stages on Python 3.14; base stays minimal."""
         content = (project_root / "Containerfile").read_text(encoding="utf-8")
-        assert "https://mise.run" in content
-        assert "USER developer" in content
-        assert content.index("USER developer") < content.index("https://mise.run"), (
-            "mise must be installed after switching to USER developer"
-        )
-        if "chown -R developer:developer /opt/tools" in content:
-            assert content.index("chown -R developer:developer /opt/tools") < content.index(
-                "https://mise.run"
-            ), "/opt/tools chown must happen before installing mise"
+        assert "FROM oraclelinux:9-slim-fips AS base" in content
+        assert "FROM base AS dev" in content
+        assert "FROM dev AS browser" in content
+        assert content.rstrip().splitlines()[-1] == "FROM base AS default"
+        assert "python3.14" in content
+        base_section = content.split("FROM base AS dev")[0]
+        for bloated in ("gcc-c++", "xorg-x11-server-Xvfb", "podman-remote", "playwright"):
+            assert bloated not in base_section, f"base stage must stay minimal (found {bloated})"
+
+        gitlab_ci = (project_root / ".gitlab-ci.yml").read_text(encoding="utf-8")
+        github_ci = (project_root / ".github" / "workflows" / "container.yml").read_text(encoding="utf-8")
+        assert "--target base" in gitlab_ci
+        assert "target: base" in github_ci
+
+    def test_addons_containerfile_defines_scratch_targets(self, project_root):
+        """Containerfile.addons defines FROM scratch targets for every registered addon."""
+        from lmer_cli.addons import ADDONS
+
+        addons_text = (project_root / "Containerfile.addons").read_text(encoding="utf-8")
+        for name in ADDONS:
+            assert f"FROM scratch AS {name}" in addons_text, (
+                f"Containerfile.addons missing FROM scratch AS {name}"
+            )
 
     def test_package_managers_clean_build_caches(self, project_root):
-        """npm, mise, and uv steps must not bake package caches into the image."""
-        content = (project_root / "Containerfile").read_text(encoding="utf-8")
+        """npm, mise, and uv steps must not bake package caches into images."""
+        combined = (
+            (project_root / "Containerfile").read_text(encoding="utf-8")
+            + "\n"
+            + (project_root / "Containerfile.addons").read_text(encoding="utf-8")
+        )
         non_comment = "\n".join(
-            line for line in content.splitlines() if not line.lstrip().startswith("#")
+            line for line in combined.splitlines() if not line.lstrip().startswith("#")
         )
         collapsed = re.sub(r"\\\n\s*", " ", non_comment)
         runs = [line for line in collapsed.splitlines() if line.startswith("RUN ")]
@@ -303,15 +325,15 @@ class TestContainerfileSizeHygiene:
         npm_runs = [r for r in runs if "npm install -g" in r]
         assert npm_runs
         for run in npm_runs:
-            assert "rm -rf" in run and "/home/developer/.npm" in run, (
-                f"npm install RUN must clean /home/developer/.npm: {run}"
+            assert "rm -rf" in run and ".npm" in run, (
+                f"npm install RUN must clean npm cache: {run}"
             )
 
         mise_runs = [r for r in runs if "mise install" in r]
         assert mise_runs
         for run in mise_runs:
-            assert "rm -rf" in run and "/home/developer/.cache/mise" in run, (
-                f"mise install RUN must clean /home/developer/.cache/mise: {run}"
+            assert "rm -rf" in run and "cache/mise" in run, (
+                f"mise install RUN must clean mise cache: {run}"
             )
 
         uv_cmds = [
@@ -324,9 +346,13 @@ class TestContainerfileSizeHygiene:
         for cmd in uv_cmds:
             assert "--no-cache" in cmd, f"uv command missing --no-cache: {cmd}"
 
-    def test_containerfile_installs_podman_remote_and_excludes_docker(self, project_root):
-        """Session container ships podman-remote (not docker-ce-cli) and sets CONTAINER_HOST."""
-        content = (project_root / "Containerfile").read_text(encoding="utf-8")
-        assert "podman-remote" in content
-        assert "ENV CONTAINER_HOST=unix:///run/podman/podman.sock" in content
-        assert "docker-ce" not in content
+    def test_containerfile_sets_container_host_and_service_addon_ships_podman_remote(self, project_root):
+        """Session container sets CONTAINER_HOST; service addon ships podman-remote without global LD_LIBRARY_PATH."""
+        base_cf = (project_root / "Containerfile").read_text(encoding="utf-8")
+        addons_cf = (project_root / "Containerfile.addons").read_text(encoding="utf-8")
+        assert "ENV CONTAINER_HOST=unix:///run/podman/podman.sock" in base_cf
+        assert "podman-remote" in addons_cf
+        assert "/opt/addons/service/env.sh" not in addons_cf
+        assert "/opt/addons/service/libexec/podman-remote" in addons_cf
+        assert "docker-ce" not in base_cf
+        assert "docker-ce" not in addons_cf

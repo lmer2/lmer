@@ -2566,7 +2566,7 @@ def test_every_built_in_harness_gets_its_own_transcript_mount(config):
     """
     result = spawn.spawn_session(config, request_for())
     root = spawn.transcript_dir_for(result.session_id)
-    assert set(HARNESS_SESSION_DIRS) == {"claude", "codex", "pi"}
+    assert set(HARNESS_SESSION_DIRS) == {"claude", "codex", "pi", "agy"}
     for name, container_dir in HARNESS_SESSION_DIRS.items():
         assert mount_spec_for(result.command, container_dir) == (
             f"{root / name}:{container_dir}:rw"

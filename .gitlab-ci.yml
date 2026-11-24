@@ -158,7 +158,7 @@ build-container:
     # in publish-container to push (#189) — so the released image was not the one
     # anything had exercised. The commit-tagged image this job pushes is now the
     # artifact publish-container promotes to :${CI_COMMIT_TAG} and :latest.
-    - docker build -t ${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA} -f Containerfile .
+    - docker build --target base -t ${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA} -f Containerfile .
     - docker push ${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}
     - scripts/ci-image.sh digest "${CI_REGISTRY_IMAGE}" "${CI_COMMIT_SHORT_SHA}" SESSION_IMAGE_DIGEST > build.env
     - cat build.env
