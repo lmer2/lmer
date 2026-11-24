@@ -9,8 +9,8 @@ silent failure when it is wrong — a renamed mount makes the platform write
 sessions' state where nothing reads it — so they are pinned here rather than left
 to a walk of the runbook.
 
-Everything runs through ``--print``, which stops before the runtime is invoked.
-The stubbed ``docker`` is therefore never executed; it exists because the helper
+Everything runs through ``--print``, which stops before podman is invoked.
+The stubbed ``podman`` is therefore never executed; it exists because the helper
 refuses to build a command for a runtime that is not on ``PATH``. The environment
 handed to each run is built from scratch rather than inherited, so an ambient
 ``LMER_*`` on the developer's machine cannot decide what these assertions see.
@@ -101,7 +101,7 @@ class _Host:
         self.socket = runtime_socket
         self.bin_dir = tmp_path / "bin"
         self.bin_dir.mkdir()
-        self.stub("docker")
+        self.stub("podman")
 
     def stub(self, name):
         stub = self.bin_dir / name
@@ -170,10 +170,10 @@ def test_the_container_shares_the_hosts_network_namespace(host):
     assert "--network=host" in host.run().argv
 
 
-def test_the_runtime_socket_is_mounted_where_the_docker_client_looks(host):
-    """The image ships the docker client only; podman's socket answers it too."""
+def test_the_runtime_socket_is_mounted_at_podman_sock(host):
+    """The helper mounts the Podman socket path-identically for rootless/rootful service sessions."""
     run = host.run()
-    assert f"{host.socket}:/var/run/docker.sock:rw" in run.volumes, run.argv
+    assert f"{host.socket}:{host.socket}:rw" in run.volumes, run.argv
 
 
 # --- environment forwarding --------------------------------------------------
@@ -279,7 +279,7 @@ def test_config_json_host_paths_outside_the_mounts_are_named_with_their_failure(
     assert "re-cloned" in run.notes
     # A note, not a refusal: the operator may have mounted the paths some other
     # way, and a helper that will not print a command cannot be argued with.
-    assert run.argv[:2] == ["docker", "run"]
+    assert run.argv[:2] == ["podman", "run"]
 
 
 def test_config_json_paths_under_the_state_dir_are_not_flagged(host):
@@ -298,7 +298,7 @@ def test_a_config_json_that_is_not_json_does_not_stop_the_run(host):
     """The check is a courtesy; refusing to start the platform over it is not."""
     host.write_config("{ this is not json\n")
     run = host.run()
-    assert run.argv[:2] == ["docker", "run"]
+    assert run.argv[:2] == ["podman", "run"]
     assert "config.json sets" not in run.notes
 
 
@@ -400,22 +400,21 @@ def test_an_unrelated_lmer_variable_is_still_not_forwarded(host):
 # --- runtime selection (LMER_CONTAINER_RUNTIME) --------------------------------
 
 def test_the_env_override_picks_podman_and_keeps_the_host_uid(host):
-    host.stub("podman")
     run = host.run(env={"LMER_CONTAINER_RUNTIME": " PodMan "})
     assert run.argv[0] == "podman"
     assert "--userns=keep-id" in run.argv
 
 
-def test_the_runtime_flag_beats_the_env_override(host):
-    host.stub("podman")
-    run = host.run("--runtime", "docker", env={"LMER_CONTAINER_RUNTIME": "podman"})
-    assert run.argv[0] == "docker"
-    assert "--userns=keep-id" not in run.argv
+def test_the_runtime_flag_rejects_docker(host):
+    run = host.run("--runtime", "docker", check=False)
+    assert run.completed.returncode != 0
+    assert "is not supported; use podman" in run.notes
 
 
 def test_an_override_naming_a_missing_runtime_dies(host):
     # Stub-only PATH, so a host podman in /usr/bin cannot answer; `id` is the
     # one tool the helper runs before the runtime check.
+    (host.bin_dir / "podman").unlink()
     (host.bin_dir / "id").symlink_to(shutil.which("id"))
     run = host.run(
         env={"LMER_CONTAINER_RUNTIME": "podman", "PATH": str(host.bin_dir)},
@@ -425,19 +424,15 @@ def test_an_override_naming_a_missing_runtime_dies(host):
     assert "podman is not on PATH" in run.notes
 
 
-@pytest.mark.parametrize("value", ["nerdctl", "/usr/bin/podman", "docker podman"])
+@pytest.mark.parametrize("value", ["docker", "nerdctl", "/usr/bin/podman", "docker podman"])
 def test_an_unsupported_override_or_a_path_is_rejected(host, value):
-    host.stub("podman")
     run = host.run(env={"LMER_CONTAINER_RUNTIME": value}, check=False)
     assert run.completed.returncode != 0
-    assert "is not supported; use docker or podman" in run.notes
+    assert "is not supported; use podman" in run.notes
 
 
-def test_the_container_runtime_is_pinned_to_docker_inside(host):
-    """The value names the host's runtime; inside, the docker client drives the
-    mounted socket. Set by value so the mounted ~/.lmer/.env cannot win, and an
-    explicit --env cannot forward the host's value over it."""
-    host.stub("podman")
+def test_the_container_runtime_is_pinned_to_podman_inside(host):
+    """The helper pins podman-remote to the path-identical host socket."""
     run = host.run(
         "--env", "LMER_CONTAINER_RUNTIME",
         env={"LMER_CONTAINER_RUNTIME": "podman"},
@@ -445,6 +440,28 @@ def test_the_container_runtime_is_pinned_to_docker_inside(host):
     pins = [
         run.argv[index + 1]
         for index, arg in enumerate(run.argv)
-        if arg == "--env" and run.argv[index + 1].startswith("LMER_CONTAINER_RUNTIME")
+        if arg == "--env" and (
+            run.argv[index + 1].startswith("LMER_CONTAINER_RUNTIME")
+            or run.argv[index + 1].startswith("CONTAINER_HOST=")
+        )
     ]
-    assert pins == ["LMER_CONTAINER_RUNTIME=docker"]
+    assert pins == [
+        "LMER_CONTAINER_RUNTIME=podman",
+        f"CONTAINER_HOST=unix://{host.socket}",
+    ]
+
+
+def test_rootless_socket_keeps_host_path_for_service_sessions(host, tmp_path):
+    """A rootless-style socket mounts path-identically with matching CONTAINER_HOST."""
+    import socket as _socket
+
+    sock = tmp_path / "u1000" / "podman.sock"
+    sock.parent.mkdir(parents=True)
+    srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    try:
+        srv.bind(str(sock))
+        run = host.run("--socket", str(sock))
+    finally:
+        srv.close()
+    assert f"{sock}:{sock}:rw" in run.volumes, run.argv
+    assert f"CONTAINER_HOST=unix://{sock}" in run.argv, run.argv

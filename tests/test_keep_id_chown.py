@@ -140,17 +140,6 @@ class TestRemapNotice:
         assert rc == 0
         assert NOTICE not in out.out + out.err
 
-    def test_docker_start_is_silent_even_when_freshly_built(self, state_dir, capsys):
-        """keep-id is a rootless-podman mechanism; docker never remaps."""
-        rc = _run_main(
-            [],
-            ImageReadiness(available=True, materialized=True, image_id=IMAGE_ID),
-            runtime="docker",
-        )
-        out = capsys.readouterr()
-        assert rc == 0
-        assert NOTICE not in out.out + out.err
-
     def test_a_completed_keep_id_launch_records_the_remap(self, state_dir, capsys):
         """Otherwise the launch that paid the chown itself would warn again on
         every subsequent start of the same image."""
@@ -158,14 +147,6 @@ class TestRemapNotice:
             [], ImageReadiness(available=True, materialized=False, image_id=IMAGE_ID)
         )
         assert keep_id.remap_recorded(IMAGE_ID) is True
-
-    def test_docker_launch_records_nothing(self, state_dir, capsys):
-        _run_main(
-            [],
-            ImageReadiness(available=True, materialized=False, image_id=IMAGE_ID),
-            runtime="docker",
-        )
-        assert keep_id.remap_recorded(IMAGE_ID) is False
 
 
 class TestRemapMarker:
@@ -265,10 +246,6 @@ class TestPrewarm:
         keep_id.record_remap(IMAGE_ID)
         _, calls = self._call(monkeypatch)
         assert len(calls) == 1
-
-    def test_prewarm_skipped_for_docker(self, state_dir, monkeypatch):
-        warmed, calls = self._call(monkeypatch, runtime="docker")
-        assert (warmed, calls) == (False, [])
 
     def test_prewarm_skipped_for_container_root(self, state_dir, monkeypatch):
         warmed, calls = self._call(monkeypatch, container_root=True)
@@ -392,8 +369,7 @@ class TestKeepIdCondition:
                 runtime_mod.ambient_container_user()
 
     def test_flag_and_notice_share_one_predicate(self):
-        for rt, user in (("podman", "developer"), ("podman", "0:0"),
-                         ("docker", "developer"), ("podman", "root")):
+        for rt, user in (("podman", "developer"), ("podman", "0:0"), ("podman", "root")):
             expected = "--userns=keep-id" in runtime_mod.base_run_args(rt, True, user)
             assert runtime_mod.keep_id_applies(rt, user) is expected
 
@@ -795,14 +771,6 @@ class TestAdversarialReviewFindings:
         assert "--userns=keep-id" in args
         assert "--userns=host" not in args
 
-    @pytest.mark.parametrize("user", ["developer", "0:0"])
-    def test_docker_gets_no_namespace_flag(self, user):
-        """F2. keep-id and this whole question are podman mechanisms."""
-
-
-        args = runtime_mod.base_run_args("docker", False, user, [])
-        assert not [a for a in args if a.startswith("--userns")]
-
     # -- F3: an unreadable marker cache must not abort a launch --------------
 
     def test_an_unsearchable_marker_dir_is_unknown_not_fatal(self, state_dir):
@@ -994,10 +962,9 @@ exit 0
 ''')
         return bin_dir, calls, build_log, marker
 
-    def test_a_docker_build_is_refused_before_the_rebuild(self, tmp_path):
-        """Both runtimes installed means lmer picks docker while this script
-        times podman — separate image stores, so the number would be about an
-        image the build never touched."""
+    def test_a_non_podman_build_is_refused_before_the_rebuild(self, tmp_path):
+        """A runtime mismatch (mocked non-podman detect_runtime) is refused before
+        rebuilding because this script measures podman."""
         bin_dir, _, build_log, _ = self._bin(tmp_path)
         venv_python = _lmer_venv_python(tmp_path)
         result = _run_script(
@@ -1150,17 +1117,3 @@ class TestLaunchBindsToTheResolvedId:
         assert seen["rc"] == 0
         assert not [a for a in seen["argv"] if a.startswith("sha256:")]
         assert keep_id.remap_recorded(IMAGE_ID) is True
-
-    def test_docker_neither_re_resolves_nor_rewrites_the_argv(self, monkeypatch, state_dir):
-        """keep-id is a podman mechanism: docker pays no extra inspect and its
-        argv is untouched."""
-        calls = []
-
-        def resolved(*a):
-            calls.append(a)
-            return "sha256:" + "c" * 64
-
-        seen = self._launch(monkeypatch, state_dir, resolved=resolved, runtime="docker")
-        assert seen["rc"] == 0
-        assert calls == [], "docker paid an image inspect it has no use for"
-        assert not [a for a in seen["argv"] if a.startswith("sha256:")]

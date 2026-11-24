@@ -52,4 +52,4 @@ if [ $# -eq 0 ]; then
     exit 1
 fi
 
-exec docker exec -w "${SERVICE_WORKDIR:-/}" "$SERVICE_CONTAINER" "$@"
+exec podman exec -w "${SERVICE_WORKDIR:-/}" "$SERVICE_CONTAINER" "$@"

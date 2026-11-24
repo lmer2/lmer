@@ -18,12 +18,10 @@ from pathlib import Path
 
 from ..service import ServiceError, ServiceMember, member_of, resolve_group
 
-#: Inside the session container the host's runtime socket is always mounted at
-#: the docker path and the image ships ``docker-ce-cli``, whichever runtime runs
-#: on the host (docs/SERVICE-MODE.md, "Runtime Compatibility"). ``target-exec``
-#: calls the same CLI for the same reason; this is the container's one runtime,
-#: not a preference between two.
-CONTAINER_RUNTIME_CLI = "docker"
+#: Inside the session container the host's Podman socket is always mounted at
+#: ``/run/podman/podman.sock`` and the image ships ``podman-remote`` (symlinked
+#: to ``podman``) with ``CONTAINER_HOST=unix:///run/podman/podman.sock``.
+CONTAINER_RUNTIME_CLI = "podman"
 
 #: Where the current target is recorded. Overridable with
 #: ``LMER_SERVICE_TARGET_FILE``, which the host CLI sets for a group session.

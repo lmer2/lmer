@@ -4,24 +4,24 @@
 IMAGE_NAME := lmer
 FULL_IMAGE := $(IMAGE_NAME)
 
-# Detect container runtime (Docker or Podman). LMER_CONTAINER_RUNTIME overrides,
+# Detect container runtime (Podman). LMER_CONTAINER_RUNTIME overrides,
 # with lmer_cli.runtime.detect_runtime()'s rule: trimmed, case-insensitive,
-# docker or podman only. Only the letters of those two names are lowercased;
-# any other letter fails the filter either way.
-lower_runtime = $(subst D,d,$(subst O,o,$(subst C,c,$(subst K,k,$(subst E,e,$(subst R,r,$(subst P,p,$(subst M,m,$(subst A,a,$(subst N,n,$(1)))))))))))
+# podman only. Only the letters of "podman" are lowercased; any other letter
+# fails the filter either way.
+lower_runtime = $(subst P,p,$(subst O,o,$(subst D,d,$(subst M,m,$(subst A,a,$(subst N,n,$(1)))))))
 RUNTIME_OVERRIDE := $(strip $(LMER_CONTAINER_RUNTIME))
 ifneq ($(RUNTIME_OVERRIDE),)
-RUNTIME_NAME := $(if $(filter 1,$(words $(RUNTIME_OVERRIDE))),$(filter docker podman,$(call lower_runtime,$(RUNTIME_OVERRIDE))))
+RUNTIME_NAME := $(if $(filter 1,$(words $(RUNTIME_OVERRIDE))),$(filter podman,$(call lower_runtime,$(RUNTIME_OVERRIDE))))
 ifeq ($(RUNTIME_NAME),)
 CONTAINER_CMD :=
-CONTAINER_ERROR := LMER_CONTAINER_RUNTIME=$(RUNTIME_OVERRIDE) is not supported; use docker or podman
+CONTAINER_ERROR := LMER_CONTAINER_RUNTIME=$(RUNTIME_OVERRIDE) is not supported; use podman
 else
 CONTAINER_CMD := $(shell command -v $(RUNTIME_NAME) 2>/dev/null)
 CONTAINER_ERROR := LMER_CONTAINER_RUNTIME=$(RUNTIME_NAME) but $(RUNTIME_NAME) is not on PATH
 endif
 else
-CONTAINER_CMD := $(shell command -v docker 2>/dev/null || command -v podman 2>/dev/null)
-CONTAINER_ERROR := Neither docker nor podman found. Please install Docker or Podman to continue
+CONTAINER_CMD := $(shell command -v podman 2>/dev/null)
+CONTAINER_ERROR := Podman not found. Please install Podman to continue
 endif
 # Expanded when a recipe runs, so only targets that use the runtime fail.
 REQUIRE_RUNTIME = $(if $(CONTAINER_CMD),,$(error $(CONTAINER_ERROR)))
@@ -85,12 +85,7 @@ build: ## Build the container image
 		BUILD_ARGS="--build-arg BUILD_UID=$$BUILD_UID --build-arg BUILD_GID=$$BUILD_GID"; \
 		echo "🔧 Building with user ID: UID=$$BUILD_UID GID=$$BUILD_GID"; \
 	fi; \
-	CACHE_FROM=""; \
-	if echo "$(CONTAINER_CMD)" | grep -q docker; then \
-		CACHE_FROM="--cache-from $(FULL_IMAGE)"; \
-	fi; \
 	$(CONTAINER_CMD) build $(PLATFORM) \
-		$$CACHE_FROM \
 		$$BUILD_ARGS \
 		-t $(FULL_IMAGE) \
 		-f Containerfile .
@@ -156,8 +151,10 @@ security-scan: ## Run security scan on image
 		echo "$(YELLOW)⚠️  Trivy not installed. Install with: brew install trivy$(NC)"; \
 		echo "Attempting to use container-based scanner..."; \
 		[ -n "$(CONTAINER_CMD)" ] || { echo "$(RED)❌ $$CONTAINER_ERROR$(NC)" >&2; exit 1; }; \
+		SOCK="/run/user/$$(id -u)/podman/podman.sock"; \
+		[ -S "$$SOCK" ] || SOCK="/run/podman/podman.sock"; \
 		$(CONTAINER_CMD) run --rm \
-			-v /var/run/docker.sock:/var/run/docker.sock \
+			-v "$$SOCK:/run/podman/podman.sock" \
 			aquasec/trivy image --severity HIGH,CRITICAL $(FULL_IMAGE); \
 	fi
 

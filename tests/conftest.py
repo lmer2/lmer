@@ -1318,3 +1318,38 @@ def _reset_thread_connectors():
     thread_connectors.register_connectors(None)
     if component is not None:
         component.stop()
+
+
+_FORGE_TOKEN_NAMES = ("GITLAB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+
+
+def _is_hermetic_git_env(key):
+    return (
+        key.startswith("GIT_CONFIG_")
+        or key.startswith("GITLAB_TOKEN_")
+        or key in _FORGE_TOKEN_NAMES
+    )
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_git_credential_env():
+    """Keep the session's forge tokens and ``GIT_CONFIG_*`` out of each test.
+
+    ``clone_and_exec.main()`` runs ``_configure_host_git_credentials()``, which
+    turns ambient ``GITLAB_TOKEN*``/``GH_TOKEN``/``GITHUB_TOKEN`` into host
+    helpers appended to ``GIT_CONFIG_COUNT``/``KEY_n``/``VALUE_n`` straight in
+    ``os.environ`` (#568). Inside an lmer session those tokens are set, so a
+    test that runs ``main()`` both writes real tokens to session files and
+    shifts the ``GIT_CONFIG_*`` numbering every later test sees (CI has no
+    tokens, so it never showed there). Each test starts without them; a test
+    that needs one sets it with ``monkeypatch``. Everything is put back
+    afterwards. Patched by hand for the same ordering reason as
+    ``_contain_container_removals``.
+    """
+    before = {k: v for k, v in os.environ.items() if _is_hermetic_git_env(k)}
+    for key in before:
+        del os.environ[key]
+    yield
+    for key in [k for k in os.environ if _is_hermetic_git_env(k)]:
+        del os.environ[key]
+    os.environ.update(before)

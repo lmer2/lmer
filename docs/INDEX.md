@@ -49,10 +49,10 @@ Platform web guides:
 ### [CONTAINER.md](./CONTAINER.md)
 **Container Runtime Support**
 
-Complete guide to using Docker and Podman with LMER. Covers:
-- Container runtime detection (Docker vs Podman)
+Complete guide to using Podman with LMER. Covers:
+- Container runtime selection (Podman)
 - FIPS 140-2 compliance and verification
-- Runtime-specific differences (build commands, compose files, user namespaces, SELinux)
+- Podman configuration (build commands, compose integration, user namespaces, SELinux)
 - Container usage, volume mounts, and user ID handling
 - Security settings and resource limits
 - Makefile commands and troubleshooting
@@ -374,7 +374,7 @@ What changes when the manifest declares `schema: 2`, on top of the schema-1 layo
 ### [SERVICE-MODE.md](./SERVICE-MODE.md)
 **Service Mode**
 
-How `--service` and `--checkout` let lmer run against an already-running containerized project (Docker Compose stack, Podman pod, etc.) by `docker exec`-ing into the project's container instead of cloning a fresh copy. Plus **service slots**: named single-occupancy bindings from a runner to one of this host's dev services, declared in the platform's `config.json`, so several agents can share a host without two of them landing on one database.
+How `--service` and `--checkout` let lmer run against an already-running containerized project (Podman Compose stack, Podman pod, etc.) by `podman exec`-ing into the project's container instead of cloning a fresh copy. Plus **service slots**: named single-occupancy bindings from a runner to one of this host's dev services, declared in the platform's `config.json`, so several agents can share a host without two of them landing on one database.
 
 **Best for**: Working with projects whose tests require their own runtime environment (database fixtures, Django settings, etc.), and handing out one dev stack across a fleet.
 
@@ -515,7 +515,7 @@ One-time, operator-performed production configuration receipts for the lmer rele
 ## Quick Navigation
 
 - **New to LMER?** Read [HOW-LMER-WORKS.md](./HOW-LMER-WORKS.md) for the picture, then [LMER-CLI.md](./LMER-CLI.md) to learn how to use the tool
-- **Setting up containers?** See [CONTAINER.md](./CONTAINER.md) for Docker/Podman configuration
+- **Setting up containers?** See [CONTAINER.md](./CONTAINER.md) for Podman configuration
 - **Having auth issues?** Check [AUTHENTICATION.md](./AUTHENTICATION.md) for SSH and API setup
 - **Cutting a release?** Start with [RELEASE-FLOW.md](./RELEASE-FLOW.md) for the release flow, then [RELEASE-ADOPTION.md](./RELEASE-ADOPTION.md) and [RELEASE-PROD-SETUP.md](./RELEASE-PROD-SETUP.md) for adoption and operator setup
 - **Talking to a session from Slack, matrix or the chat pane?** See [COMMS.md](./COMMS.md)

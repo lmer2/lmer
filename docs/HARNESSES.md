@@ -367,7 +367,7 @@ manually inside a session to see the discovered list.
 
 **`baseUrl` is dialed from inside the container** — it must be an address
 the container can reach: a LAN/bridge IP as above, or
-`host.docker.internal` when the server runs on the container host.
+`host.containers.internal` when the server runs on the container host.
 `localhost`/`127.0.0.1` would point at the container itself and fail.
 
 ## Sandbox and approval posture

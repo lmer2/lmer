@@ -485,7 +485,7 @@ def test_a_refused_start_does_not_rewrite_the_live_ones_environment(
 
     A start writes the assistant's 0600 env file, and the live session read that
     file at launch — so the refusal has to come *first*. The reachability answer
-    is changed under the running assistant here (an operator installing docker, or
+    is changed under the running assistant here (podman disappearing or
     rebinding the platform), which is what makes the bytes differ if anything
     re-derives them: a route that prepared the environment itself, or called
     ``stop`` before ``start``, fails here rather than in production.
@@ -495,7 +495,11 @@ def test_a_refused_start_does_not_rewrite_the_live_ones_environment(
 
     with running(client):
         before = assistant.env_file_path().read_bytes()
-        monkeypatch.setattr(cfg, "detect_runtime", lambda: "docker")
+
+        def missing_runtime():
+            raise cfg.RuntimeErrorDetect("podman is required")
+
+        monkeypatch.setattr(cfg, "detect_runtime", missing_runtime)
 
         assert client.post(
             "/api/assistant/start", headers=bearer_header()

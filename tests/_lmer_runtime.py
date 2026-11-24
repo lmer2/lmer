@@ -17,13 +17,13 @@ import pytest
 
 
 def has_container_runtime() -> bool:
-    """Check if a working Docker or Podman daemon is reachable.
+    """Check if a working Podman runtime is reachable.
 
-    Verifies both that the binary exists and that its daemon responds,
-    so tests that exec real container commands skip cleanly when the
-    socket isn't mounted (e.g. nested containers without docker-in-docker).
+    Verifies both that the binary exists and that it responds, so tests that
+    exec real container commands skip cleanly when the runtime isn't usable
+    (e.g. nested containers).
     """
-    for runtime in ("docker", "podman"):
+    for runtime in ("podman",):
         if shutil.which(runtime) is None:
             continue
         try:
@@ -55,7 +55,7 @@ def has_lmer_venv() -> bool:
 
 requires_container = pytest.mark.skipif(
     not has_container_runtime(),
-    reason="Requires a running Docker or Podman daemon",
+    reason="Requires a working Podman runtime",
 )
 
 requires_lmer_venv = pytest.mark.skipif(

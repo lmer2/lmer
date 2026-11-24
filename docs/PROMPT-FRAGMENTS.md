@@ -152,7 +152,7 @@ The `tr -d '[:space:]'` test rejects whitespace-only values. The host-side
 resolver (`resolve_human_identity()` in `src/lmer_cli/util.py`) already
 strips whitespace, but the shell-side check is defence-in-depth for
 container environments populated from other sources (e.g. manual
-`docker run -e`, a `.env` file).
+`podman run -e`, a `.env` file).
 
 ## Adding a new fragment
 

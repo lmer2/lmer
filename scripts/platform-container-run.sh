@@ -114,14 +114,14 @@ Usage: platform-container-run.sh [options] [-- platform-args...]
 Options:
   --image TAG        platform image to run (default: lmer-platform:dev)
   --name NAME        container name (default: lmer-platform)
-  --runtime NAME     docker|podman (default: whichever is on PATH, docker first)
-  --socket PATH      runtime socket to mount (default: the usual candidates for
-                     the chosen runtime, as lmer's own probe tries them)
+  --runtime NAME     podman only (default: auto-detect podman on PATH)
+  --socket PATH      podman socket to mount (default: standard rootless/rootful
+                     podman.sock candidates)
   --foreground       run in the foreground with --rm instead of detached
   --mount-ro PATH    extra host path, bind-mounted read-only at the same path
   --mount-rw PATH    extra host path, bind-mounted read-write at the same path
   --env NAME         forward one more environment variable by name
-  --runtime-arg ARG  extra flag for docker/podman itself, before the image
+  --runtime-arg ARG  extra flag for podman itself, before the image
                      (repeatable): --runtime-arg --memory=2g
   -n, --print        print the command that would run, and exit
   -h, --help         this text
@@ -198,8 +198,7 @@ STATE_DIR="$HOST_HOME/.lmer"
     "owned by uid $HOST_UID"
 
 # --runtime, else LMER_CONTAINER_RUNTIME, under lmer_cli.runtime.detect_runtime()'s
-# rule: trimmed, case-insensitive, docker or podman only. A path would run, but
-# the podman checks below compare names, so it would lose --userns=keep-id.
+# rule: trimmed, case-insensitive, podman only.
 RUNTIME_FROM="--runtime"
 if [ -z "$RUNTIME" ]; then
     RUNTIME="${LMER_CONTAINER_RUNTIME:-}"
@@ -210,30 +209,27 @@ RUNTIME="${RUNTIME#"${RUNTIME%%[![:space:]]*}"}"
 RUNTIME="${RUNTIME%"${RUNTIME##*[![:space:]]}"}"
 RUNTIME="${RUNTIME,,}"
 case "$RUNTIME" in
-    docker|podman) ;;
+    podman) ;;
     "")
-        # Same order as lmer_cli.runtime.detect_runtime(), so the helper and the
-        # in-container CLI cannot disagree about which engine this host has.
-        if command -v docker >/dev/null 2>&1; then
-            RUNTIME="docker"
-        elif command -v podman >/dev/null 2>&1; then
+        if command -v podman >/dev/null 2>&1; then
             RUNTIME="podman"
         else
-            die "neither docker nor podman on PATH"
+            die "podman is not on PATH"
         fi
         ;;
-    *) die "$RUNTIME_FROM '$RUNTIME_GIVEN' is not supported; use docker or podman" ;;
+    *) die "$RUNTIME_FROM '$RUNTIME_GIVEN' is not supported; use podman" ;;
 esac
 command -v "$RUNTIME" >/dev/null 2>&1 || die "$RUNTIME is not on PATH"
 
-# Socket candidates, mirroring mounts._find_container_socket. Always mounted at
-# /var/run/docker.sock inside: the image ships the docker client only, and
-# podman's socket speaks a docker-compatible API (see docs/SERVICE-MODE.md).
+# Socket candidates, mirroring mounts._find_container_socket. Mounted at the
+# same absolute path as on the host (with CONTAINER_HOST=unix://$SOCKET) so
+# in-container `lmer` passes the real host socket path to `--service` sessions
+# on rootless Podman as well as rootful setups.
 # --socket names one the candidate list does not know (a relocated rootless
 # socket, and it is also how this script's tests exercise --print).
 if [ -n "$SOCKET" ]; then
     [ -S "$SOCKET" ] || die "--socket $SOCKET is not a socket"
-elif [ "$RUNTIME" = "podman" ]; then
+else
     for candidate in \
         "/run/user/$HOST_UID/podman/podman.sock" \
         "/var/run/podman/podman.sock" \
@@ -241,8 +237,6 @@ elif [ "$RUNTIME" = "podman" ]; then
     do
         if [ -S "$candidate" ]; then SOCKET="$candidate"; break; fi
     done
-elif [ -S "/var/run/docker.sock" ]; then
-    SOCKET="/var/run/docker.sock"
 fi
 [ -n "$SOCKET" ] || die \
     "no $RUNTIME socket found on this host" \
@@ -257,8 +251,8 @@ cmd=()
 # repeats a credential path), so the second request is dropped with a note
 # rather than turned into a container that will not start.
 mounted=()
-# Host paths that are mounted at their own absolute path — every mount here
-# except the socket, which is the one deliberate rename. Used by path_is_mounted
+# Host paths that are mounted at their own absolute path — every mount here,
+# the runtime socket included. Used by path_is_mounted
 # to answer "would a host path this container is told about actually be there?".
 identical=()
 
@@ -293,7 +287,7 @@ path_is_mounted() {
 
 cmd+=("$RUNTIME" "run")
 if [ "$DETACH" -eq 1 ]; then
-    # Not --rm: `docker restart <name>` is how an upgrade and the spike's
+    # Not --rm: `podman restart <name>` is how an upgrade and the spike's
     # restart step are performed, and a removed container cannot be restarted.
     cmd+=("--detach")
 else
@@ -319,11 +313,9 @@ cmd+=("--network=host")
 # so a mismatched image fails on permissions rather than writing root-owned
 # state into the operator's home.
 cmd+=("--user" "$HOST_UID:$HOST_GID")
-if [ "$RUNTIME" = "podman" ]; then
-    # Same reason base_run_args passes it for sessions: keep the host uid
-    # mapped so files written into the mounted state dir stay owned by it.
-    cmd+=("--userns=keep-id")
-fi
+# Same reason base_run_args passes it for sessions: keep the host uid
+# mapped so files written into the mounted state dir stay owned by it.
+cmd+=("--userns=keep-id")
 
 # THE invariant: identical absolute path on both sides, read-write.
 add_mount "$STATE_DIR" "$STATE_DIR" "rw"
@@ -331,7 +323,7 @@ add_mount "$STATE_DIR" "$STATE_DIR" "rw"
 # from it — including the -v arguments the host's daemon will resolve.
 cmd+=("--env" "HOME=$HOST_HOME")
 
-add_mount "$SOCKET" "/var/run/docker.sock" "rw"
+add_mount "$SOCKET" "$SOCKET" "rw"
 if socket_gid="$(stat -c '%g' "$SOCKET" 2>/dev/null)" && [ -n "$socket_gid" ]; then
     cmd+=("--group-add" "$socket_gid")
 else
@@ -535,11 +527,10 @@ add_env() {
     cmd+=("--env" "$name")
 }
 
-# In here the runtime is always the docker client on the mounted socket. Set by
-# value so a host-only LMER_CONTAINER_RUNTIME=podman in the mounted ~/.lmer/.env
-# loses to it (first-wins), and marked forwarded so --env cannot override it.
-cmd+=("--env" "LMER_CONTAINER_RUNTIME=docker")
-forwarded+=("LMER_CONTAINER_RUNTIME")
+# In here the runtime is always podman-remote on the path-identical socket.
+cmd+=("--env" "LMER_CONTAINER_RUNTIME=podman")
+cmd+=("--env" "CONTAINER_HOST=unix://$SOCKET")
+forwarded+=("LMER_CONTAINER_RUNTIME" "CONTAINER_HOST")
 
 for name in $(compgen -e | sort || true); do
     case "$name" in
@@ -618,8 +609,8 @@ for name in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     fi
 done
 
-# Runtime flags last but still before the image, which is where docker and podman
-# stop reading their own arguments.
+# Runtime flags last but still before the image, which is where podman stops
+# reading its own arguments.
 cmd+=(${RUNTIME_ARGS[@]+"${RUNTIME_ARGS[@]}"})
 cmd+=("$IMAGE")
 # After the image: arguments for the ENTRYPOINT, i.e. `lmer platform <these>`.

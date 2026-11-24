@@ -19,13 +19,13 @@ BUILD_TAG = "lmer:test-build"
 
 @pytest.fixture(scope="module")
 def container_runtime():
-    """Detect available container runtime (docker or podman)."""
-    for cmd in ("docker", "podman"):
+    """Detect Podman container runtime."""
+    for cmd in ("podman",):
         if subprocess.run(
             ["which", cmd], capture_output=True
         ).returncode == 0:
             return cmd
-    pytest.skip("No container runtime (docker/podman) available")
+    pytest.skip("No container runtime (podman) available")
 
 
 @pytest.fixture(scope="module")

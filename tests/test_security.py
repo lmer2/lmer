@@ -53,8 +53,8 @@ class TestSecurity:
 
         assert not found_issues, f"Potential secrets found:\n" + "\n".join(found_issues)
 
-    def test_docker_security_settings(self, project_root):
-        """Test Docker security configurations."""
+    def test_container_security_settings(self, project_root):
+        """Test container security configurations."""
         containerfile = project_root / "Containerfile"
         content = containerfile.read_text()
 

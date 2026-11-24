@@ -323,3 +323,10 @@ class TestContainerfileSizeHygiene:
         assert uv_cmds
         for cmd in uv_cmds:
             assert "--no-cache" in cmd, f"uv command missing --no-cache: {cmd}"
+
+    def test_containerfile_installs_podman_remote_and_excludes_docker(self, project_root):
+        """Session container ships podman-remote (not docker-ce-cli) and sets CONTAINER_HOST."""
+        content = (project_root / "Containerfile").read_text(encoding="utf-8")
+        assert "podman-remote" in content
+        assert "ENV CONTAINER_HOST=unix:///run/podman/podman.sock" in content
+        assert "docker-ce" not in content

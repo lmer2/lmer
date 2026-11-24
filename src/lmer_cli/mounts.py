@@ -1,10 +1,9 @@
 """
 Container volume mount configuration.
 
-This module handles building Docker/Podman volume mount arguments for various
+This module handles building Podman volume mount arguments for various
 components including workspaces, global configurations, repositories, and user
-home directory files. It handles differences between Docker and Podman, including
-SELinux labeling requirements for Podman.
+home directory files, including SELinux labeling requirements.
 """
 
 import os
@@ -162,10 +161,7 @@ def build_workspace_mount(
     elif workspace_volume:
         args += ["-v", f"{workspace_volume}:/workspace:rw{se}"]
     else:
-        if runtime == "docker":
-            args += ["--mount", "type=tmpfs,destination=/workspace"]
-        else:
-            args += ["--tmpfs", "/workspace"]
+        args += ["--tmpfs", "/workspace"]
     return args
 
 
@@ -679,18 +675,13 @@ def build_dir_mounts(runtime: str, specs: Iterable[DirMountSpec]) -> List[str]:
 
 
 def _find_container_socket(runtime: str) -> Optional[Path]:
-    """Find the container runtime socket path."""
-    candidates: List[str] = []
-    if runtime == "podman":
-        # Podman: rootless first, then rootful
-        uid = os.getuid()
-        candidates = [
-            f"/run/user/{uid}/podman/podman.sock",
-            "/var/run/podman/podman.sock",
-            "/run/podman/podman.sock",
-        ]
-    else:
-        candidates = ["/var/run/docker.sock"]
+    """Find the Podman socket path (rootless first, then rootful)."""
+    uid = os.getuid()
+    candidates = [
+        f"/run/user/{uid}/podman/podman.sock",
+        "/var/run/podman/podman.sock",
+        "/run/podman/podman.sock",
+    ]
 
     for path_str in candidates:
         p = Path(path_str)
@@ -1232,13 +1223,13 @@ def build_service_mode_mounts(runtime: str, checkout_path: Path) -> List[str]:
     """
     args = build_checkout_mount(runtime, checkout_path)
 
-    # Mount container runtime socket for exec access
+    # Mount Podman socket for exec access
     sock = _find_container_socket(runtime)
     if sock is not None:
-        # Always mount to /var/run/docker.sock inside the container so that
-        # docker-cli (installed in the image) can find it regardless of which
-        # runtime is on the host.
-        container_sock = "/var/run/docker.sock"
+        # Always mount to /run/podman/podman.sock inside the container so that
+        # podman-remote (with CONTAINER_HOST=unix:///run/podman/podman.sock)
+        # finds it regardless of host socket location.
+        container_sock = "/run/podman/podman.sock"
         args += ["-v", f"{sock}:{container_sock}:rw"]
         # Add the socket's group so the container user can access it
         try:

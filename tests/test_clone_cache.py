@@ -391,7 +391,7 @@ class TestPerMirrorMounts:
         (mirror / "HEAD").write_text("ref: refs/heads/main\n")
         return mirror
 
-    def _build(self, cache_root: Path, urls, runtime: str = "docker"):
+    def _build(self, cache_root: Path, urls, runtime: str = "podman"):
         with patch("lmer_cli.mounts._is_selinux_enforcing", return_value=False):
             _is_selinux_enforcing.cache_clear()
             return build_clone_cache_mounts(runtime, cache_root, urls)

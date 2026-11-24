@@ -70,8 +70,8 @@ class TestCliEnvDictDeclaresNapkinTaskdef:
 
     def test_container_runtime_seeded_none(self):
         """LMER_CONTAINER_RUNTIME names the host's runtime; the session image
-        ships only the docker client, so .env and preset seeding must not
-        carry the host's value in."""
+        ships podman-remote, so .env and preset seeding must not carry the
+        host's value in."""
         source = CLI_PY.read_text()
         assert re.search(r"""["']LMER_CONTAINER_RUNTIME["']\s*:\s*None""", source)
 
@@ -108,7 +108,7 @@ class TestReleaseCredentialEnv:
 
     def test_release_session_forwards_pat(self, monkeypatch):
         monkeypatch.setenv(RELEASE_GITHUB_TOKEN_ENV, "github_pat_fixture")
-        entries, mounts, fatal = _release_credential_env("docker", RELEASE_TASK_ID)
+        entries, mounts, fatal = _release_credential_env("podman", RELEASE_TASK_ID)
         assert fatal is None
         assert entries[RELEASE_GITHUB_TOKEN_ENV] == "github_pat_fixture"
         assert mounts == []
@@ -122,7 +122,7 @@ class TestReleaseCredentialEnv:
             with patch("lmer_cli.mounts._is_selinux_enforcing", return_value=False):
                 _is_selinux_enforcing.cache_clear()
                 entries, mounts, fatal = _release_credential_env(
-                    "docker", RELEASE_TASK_ID
+                    "podman", RELEASE_TASK_ID
                 )
         assert fatal is None
         assert mounts == ["-v", f"{key}:{CONTAINER_RELEASE_SIGNING_KEY_PATH}:ro"]
@@ -132,7 +132,7 @@ class TestReleaseCredentialEnv:
     def test_release_session_rejected_key_is_fatal(self, monkeypatch, fake_home):
         monkeypatch.setenv(RELEASE_SIGNING_KEY_ENV, str(fake_home / "missing_key"))
         with patch("pathlib.Path.home", return_value=fake_home):
-            entries, mounts, fatal = _release_credential_env("docker", RELEASE_TASK_ID)
+            entries, mounts, fatal = _release_credential_env("podman", RELEASE_TASK_ID)
         assert fatal is not None and "does not exist" in fatal
         assert mounts == []
         assert entries[RELEASE_SIGNING_KEY_ENV] is None
@@ -140,7 +140,7 @@ class TestReleaseCredentialEnv:
     def test_release_session_unconfigured_credentials_not_fatal(self):
         """Leg-1 release work (bump, MR) needs neither credential — absence
         is announced elsewhere, never fatal."""
-        entries, mounts, fatal = _release_credential_env("docker", RELEASE_TASK_ID)
+        entries, mounts, fatal = _release_credential_env("podman", RELEASE_TASK_ID)
         assert fatal is None
         assert mounts == []
         assert entries[RELEASE_GITHUB_TOKEN_ENV] is None
@@ -159,7 +159,7 @@ class TestReleaseCredentialEnv:
         monkeypatch.setenv(RELEASE_GITHUB_TOKEN_ENV, "github_pat_fixture")
         monkeypatch.setenv(RELEASE_SIGNING_KEY_ENV, str(key))
         with patch("pathlib.Path.home", return_value=fake_home):
-            entries, mounts, fatal = _release_credential_env("docker", task_id)
+            entries, mounts, fatal = _release_credential_env("podman", task_id)
         assert fatal is None
         assert mounts == []
         assert entries[RELEASE_GITHUB_TOKEN_ENV] is None
@@ -171,7 +171,7 @@ class TestReleaseCredentialEnv:
         this is the leak blocker: the .env merge and the preset seeding
         loop in main() both skip keys already in the env dict
         (`key not in env` is False even for a None value)."""
-        entries, _, _ = _release_credential_env("docker", task_id)
+        entries, _, _ = _release_credential_env("podman", task_id)
         assert RELEASE_GITHUB_TOKEN_ENV in entries
         assert RELEASE_SIGNING_KEY_ENV in entries
 

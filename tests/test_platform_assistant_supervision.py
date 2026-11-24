@@ -361,12 +361,7 @@ def test_status_does_not_wait_for_the_container_spawn(
 
 
 def pin_runtime(monkeypatch, name):
-    """Fix which container runtime ``container_base_url`` believes is here.
-
-    Pinned in every test that cares, as in ``tests/test_platform_assistant.py``:
-    this host has docker and no podman, so an unpinned test asserting the
-    reachable branch would quietly assert the unreachable one.
-    """
+    """Fix which container runtime ``container_base_url`` believes is here."""
     monkeypatch.setattr(cfg, "detect_runtime", lambda: name)
 
 
@@ -800,7 +795,10 @@ def test_supervision_does_not_rewrite_a_live_assistants_environment(
         before, stamp = env_file.read_bytes(), env_file.stat().st_mtime_ns
         assert "CANNOT reach" not in first.notice, "podman has a host alias"
 
-        pin_runtime(monkeypatch, "docker")  # the derivation now answers differently
+        def missing_runtime():
+            raise cfg.RuntimeErrorDetect("podman is required")
+
+        monkeypatch.setattr(cfg, "detect_runtime", missing_runtime)
         again = supervisor.first_start()
         assert supervisor.supervise_once() is True
 
@@ -823,13 +821,16 @@ def test_supervision_does_not_rewrite_a_live_assistants_environment(
 def test_an_unreachable_platform_still_gets_an_assistant(
     config, long_lived, monkeypatch
 ):
-    """On docker there is no name for the host, and the session is told so (T30).
+    """Without a detected runtime there is no host-alias URL, and the session is told so (T30).
 
     It can still be chatted with and can still answer questions asked through the
     ask channel; what it cannot do is drive the API. Refusing to start it would
     trade a limitation for an absence.
     """
-    pin_runtime(monkeypatch, "docker")
+    def missing_runtime():
+        raise cfg.RuntimeErrorDetect("podman is required")
+
+    monkeypatch.setattr(cfg, "detect_runtime", missing_runtime)
     cfg.ensure_secret(config)
 
     report = assistant.Supervisor(config).first_start()
@@ -837,7 +838,7 @@ def test_an_unreachable_platform_still_gets_an_assistant(
         assert report.running is True
         assert report.reachable is False
         assert "CANNOT reach the platform API" in report.notice
-        assert "--add-host" in report.notice, "name the cause, not just the fault"
+        assert cfg.ENV_BIND_ADDRESS in report.notice, "name the cause, not just the fault"
         values = dict(dotenv_values(str(assistant.env_file_path())))
         assert assistant.ENV_PLATFORM_UNREACHABLE in values
         assert assistant.ENV_PLATFORM_URL not in values
@@ -854,7 +855,10 @@ def test_the_daemon_says_when_the_assistant_cannot_drive_the_platform(
     reads it — not only into the session's own environment, where the only reader
     is an agent.
     """
-    pin_runtime(monkeypatch, "docker")
+    def missing_runtime():
+        raise cfg.RuntimeErrorDetect("podman is required")
+
+    monkeypatch.setattr(cfg, "detect_runtime", missing_runtime)
     save_config(lmer_bin=str(fake_lmer))
     projects.migrate()
     projects.request_start("general")
