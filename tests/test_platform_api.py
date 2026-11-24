@@ -329,26 +329,38 @@ def test_a_bundle_renamed_away_and_never_replaced_has_no_fingerprint(tmp_path, m
 
 
 def _cut_walk(monkeypatch, bundle, away, back):
-    """The first listing of ``assets`` runs between install_ui's two renames."""
-    listing = os.scandir
+    """The walk into ``assets`` goes on between install_ui's two renames.
+
+    Cut through the public ``Path.rglob``, as the test above does: once the walk
+    of ``bundle`` has handed out ``assets``, the rest of it runs with the tree
+    renamed away, and the second rename lands before the caller sees the next
+    path. Hooking a lower-level listing instead depends on which name the
+    stdlib's private glob machinery looks up, and that differs between 3.12
+    (``Path._scandir``), 3.13 (``os.scandir`` bound at import) and 3.14
+    (``os.scandir`` looked up per call).
+    """
+    walk = Path.rglob
     target = bundle / "assets"
     cuts = []
 
-    def scandir(path="."):
-        if (
-            isinstance(path, (str, bytes, os.PathLike))
-            and Path(os.fsdecode(path)) == target
-            and not cuts
-        ):
-            cuts.append(target)
-            away()
-            try:
-                return listing(path)
-            finally:
-                back()
-        return listing(path)
+    def rglob(self, pattern, *args, **kwargs):
+        found = walk(self, pattern, *args, **kwargs)
+        if self != bundle or cuts:
+            yield from found
+            return
+        for path in found:
+            yield path
+            if path == target and not cuts:
+                cuts.append(target)
+                away()
+                try:
+                    rest = list(found)
+                finally:
+                    back()
+                yield from rest
+                return
 
-    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(Path, "rglob", rglob)
     return cuts
 
 

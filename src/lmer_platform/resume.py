@@ -471,6 +471,9 @@ class ResumeRequest:
     home_revision: Optional[int] = None
     confirm_project: bool = False
     slot: Optional[str] = None
+    #: Carried to the respawn's :attr:`SpawnRequest.allow_unlisted_push` (#196),
+    #: so a run launched past the push allow list can be continued too.
+    allow_unlisted_push: bool = False
 
     def validate(self) -> "ResumeRequest":
         """Return a normalised copy, or raise :class:`ResumeError`.
@@ -516,6 +519,9 @@ class ResumeRequest:
             workspace_id=_clean_text("workspace_id", self.workspace_id),
             home_revision=_clean_optional_int("home_revision", self.home_revision),
             confirm_project=_clean_flag("confirm_project", self.confirm_project),
+            allow_unlisted_push=_clean_flag(
+                "allow_unlisted_push", self.allow_unlisted_push
+            ),
             slot=_clean_text("slot", self.slot),
             **fields,
         )
@@ -1646,6 +1652,7 @@ def resume_run(config: PlatformConfig, request: ResumeRequest) -> ResumeResult:
             ),
             source_session_id=source_session_id,
             allow_unsigned_source=unsigned_source_ack,
+            allow_unlisted_push=request.allow_unlisted_push,
             extra_args=_direction_args(request.direction),
             # A continue founds a new uid-keyed run, or for a renamed legacy run
             # files its session under the recorded slug; the spawn mutes that

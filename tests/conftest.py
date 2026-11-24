@@ -938,6 +938,29 @@ def _isolate_dm_registry(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _restore_git_config_env():
+    """Undo process-scoped ``GIT_CONFIG_*`` entries a test leaves behind.
+
+    ``clone_and_exec.main()`` exports session-wide fallback credential helpers
+    as ``GIT_CONFIG_COUNT/KEY_n/VALUE_n`` for every forge token in the
+    environment (issue #568). Several suites run ``main()`` to completion, so in
+    a container with ``GITLAB_TOKEN_*`` set those entries would otherwise reach
+    later tests that assert on the exact ``GIT_CONFIG_*`` a subprocess sees.
+
+    Restored by hand, not through ``monkeypatch``, for the same teardown-order
+    reason as ``_contain_container_removals`` below.
+    """
+    before = {k: v for k, v in os.environ.items() if k.startswith("GIT_CONFIG")}
+    try:
+        yield
+    finally:
+        for key in [k for k in os.environ if k.startswith("GIT_CONFIG")]:
+            if key not in before:
+                os.environ.pop(key, None)
+        os.environ.update(before)
+
+
+@pytest.fixture(autouse=True)
 def _contain_container_removals():
     """Keep the platform's container sweep and removal queue inside one test.
 

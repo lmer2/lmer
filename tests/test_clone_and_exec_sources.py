@@ -1238,6 +1238,11 @@ class TestMainSeamWiring:
             "LMER_REPO_PROJECT", "LMER_TASK", "LMER_TASK_TARGET",
         ):
             monkeypatch.delenv(var, raising=False)
+        # Ambient forge tokens make main() export host-level GIT_CONFIG_*
+        # fallback helpers (#568), which would show up in the delta below.
+        for var in list(os.environ):
+            if var.startswith("GITLAB_TOKEN") or var in ("GH_TOKEN", "GITHUB_TOKEN"):
+                monkeypatch.delenv(var, raising=False)
         monkeypatch.setenv("LMER_NO_REPO", "1")
         monkeypatch.setenv("LMER_WORK_REPO", WORK_URL)
         monkeypatch.setenv("LMER_WORK_REPO_PATH", str(work))

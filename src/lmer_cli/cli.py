@@ -251,6 +251,13 @@ RELEASE_SIGNING_KEY_ENV = "LMER_RELEASE_SIGNING_KEY"
 #: list a rotated token stayed frozen for the daemon's whole life.
 RELEASE_CREDENTIAL_ENV_VARS = (RELEASE_GITHUB_TOKEN_ENV, RELEASE_SIGNING_KEY_ENV)
 
+#: Variables re-read from ``.env`` at every spawn rather than inherited from the
+#: platform daemon's startup snapshot (#467). The push allow list is one (#196):
+#: it is a guardrail, so adding a repository to ``~/.lmer/.env`` — or removing
+#: one — must reach the next platform launch without a daemon restart, both for
+#: the spawn-time check and for the copy forwarded to gate-push in the container.
+SPAWN_REREAD_ENV_VARS = (*RELEASE_CREDENTIAL_ENV_VARS, "LMER_PUSH_ALLOW_LIST")
+
 
 # --- gpg-agent forwarding (issue #355) -------------------------------------
 #
@@ -2596,6 +2603,48 @@ def _spawn_clone_cache_updater(urls: "list[str | None]") -> None:
         info(f"⚠️  clone-cache updater not started: {e}")
 
 
+def _apply_spawn_push_check(
+    repo_url: str,
+    *,
+    task_id: str | None,
+    env: dict,
+    taskdef_paths: list[Path],
+    allow_unlisted_push: bool,
+) -> int | None:
+    """Run the spawn-time push allow-list check (#196) for this launch.
+
+    Returns ``2`` when the launch must be refused (a push-delivering task, a
+    configured allow list that does not cover the target, no
+    ``--allow-unlisted-push``); otherwise ``None``, after printing any notice
+    and putting it in *env* as :data:`PUSH_ALLOW_WARNING_ENV` for the
+    container's task-context header.
+    """
+    push_check = check_spawn_push_allow(
+        repo_url,
+        taskdef=task_id,
+        allow_list=env.get("LMER_PUSH_ALLOW_LIST") or "",
+        taskdef_paths=taskdef_paths,
+    )
+    if not push_check.allowed:
+        if (
+            push_check.push_delivering
+            and push_check.configured
+            and not allow_unlisted_push
+        ):
+            error(
+                f"❌ {push_check.warning}\n"
+                "   Pass --allow-unlisted-push to start anyway (e.g. for local/patch delivery)."
+            )
+            return 2
+        if not (push_check.push_delivering or push_check.configured):
+            return None
+    elif not (push_check.warning and push_check.push_delivering):
+        return None
+    warning(f"⚠️  {push_check.warning}")
+    env[PUSH_ALLOW_WARNING_ENV] = push_check.warning
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     """
     Main entry point for the lmerpy CLI.
@@ -2637,11 +2686,12 @@ def main(argv: list[str] | None = None) -> int:
     if ns.verbose or ns.debug:
         os.environ["LMER_VERBOSE"] = "1"
         inherited_env_sources.pop("LMER_VERBOSE", None)
-    # Release credentials the daemon supplied from a .env file at startup are
-    # re-read from the file at every spawn (#467): the daemon's snapshot would
-    # otherwise pin a rotated token until restart. Genuine exports were never
-    # recorded as file defaults, so they keep their precedence.
-    drop_env_file_defaults(inherited_env_sources, RELEASE_CREDENTIAL_ENV_VARS)
+    # Release credentials and the push allow list the daemon supplied from a
+    # .env file at startup are re-read from the file at every spawn (#467,
+    # #196): the daemon's snapshot would otherwise pin a rotated token, or a
+    # stale allow list, until restart. Genuine exports were never recorded as
+    # file defaults, so they keep their precedence.
+    drop_env_file_defaults(inherited_env_sources, SPAWN_REREAD_ENV_VARS)
 
     # Resolve isolation once, before anything reads the environment: the same
     # value must drive the early load, the host-side seeding and the container
@@ -4059,26 +4109,15 @@ def main(argv: list[str] | None = None) -> int:
         and not exec_mode
         and not ns.no_task
     ):
-        push_check = check_spawn_push_allow(
+        push_rc = _apply_spawn_push_check(
             repo_url,
-            taskdef=task_id,
-            allow_list=env.get("LMER_PUSH_ALLOW_LIST") or "",
+            task_id=task_id,
+            env=env,
             taskdef_paths=external_taskdef_host_paths,
+            allow_unlisted_push=ns.allow_unlisted_push,
         )
-        if not push_check.allowed:
-            if (
-                push_check.push_delivering
-                and push_check.configured
-                and not ns.allow_unlisted_push
-            ):
-                error(
-                    f"❌ {push_check.warning}\n"
-                    "   Pass --allow-unlisted-push to start anyway (e.g. for local/patch delivery)."
-                )
-                return 2
-            if push_check.push_delivering or push_check.configured:
-                warning(f"⚠️  {push_check.warning}")
-                env[PUSH_ALLOW_WARNING_ENV] = push_check.warning
+        if push_rc is not None:
+            return push_rc
 
     # Publish the FastAPI port so the endpoint is reachable from the host.
     # Only that one port is published (rather than the whole range) so multiple

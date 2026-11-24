@@ -17,6 +17,11 @@
 # plugin.
 masterplan: false
 
+# A release delivers by pushing (branch, then tags), so the spawn-time push
+# allow-list check refuses a launch whose repository no entry names (#196).
+# Not a grant: grants are the top-level `push_allow` key only.
+push_delivery: true
+
 # The `needs:` block below is DOCUMENTATION-ONLY: nothing in src/ parses
 # it. Credential scoping deliberately keys on the resolved task id (the
 # `release` taskdef id the operator selected at launch), not on this
