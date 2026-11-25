@@ -19,7 +19,7 @@ import uuid
 from lmer_cli.comms import SUPERVISOR_AUTHORITY_LEVELS
 from lmer_timesheet import is_project_key, is_slug
 
-from . import project_context as scope, registry, store
+from . import project_context as scope, registry, sqlite_wal, store
 from . import assistant_history, load, runs
 
 logger = logging.getLogger(__name__)
@@ -68,11 +68,22 @@ _MIGRATED: dict = {}
 
 
 def _signature(file):
+    """The stat fingerprint :func:`enabled` remembers its answer against.
+
+    Includes the ``-wal`` file: in WAL mode (:mod:`lmer_platform.sqlite_wal`) a
+    commit lands there and leaves the main file untouched until a checkpoint, so
+    the main file alone would hide a change made by another connection.
+    """
     try:
         status = os.stat(file)
     except FileNotFoundError:
         return None
-    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns)
+    try:
+        wal = os.stat(f"{file}-wal")
+        wal_part = (wal.st_ino, wal.st_size, wal.st_mtime_ns)
+    except FileNotFoundError:
+        wal_part = None
+    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, wal_part)
 
 
 def enabled():
@@ -293,9 +304,7 @@ def _prepare(file):
     if directory not in _PREPARED:
         store.ensure_state_dir(file.parent)
         _PREPARED.add(directory)
-    if not file.exists():
-        store.ensure_state_dir(file.parent)
-        os.close(os.open(file, os.O_CREAT | os.O_WRONLY, 0o600))
+    sqlite_wal.create_private(file)
 
 
 def _ensure_schema(db):
@@ -335,6 +344,7 @@ def _connect():
     _prepare(file)
     db = sqlite3.connect(file, timeout=30)
     try:
+        sqlite_wal.prepare(db)
         db.row_factory = sqlite3.Row
         _ensure_schema(db)
         db.execute("PRAGMA foreign_keys = ON")

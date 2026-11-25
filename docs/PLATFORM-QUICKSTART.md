@@ -1369,6 +1369,81 @@ and `Retry-After: 5`. Nothing was changed, so it is safe to retry.
 `load.state_build.flight` in `/api/health` reports how many builds are
 `running` and `pending`, and how many requests are `joiners` waiting on one.
 
+## Platform SQLite files
+
+The platform keeps four kinds of SQLite file under `~/.lmer/platform/`:
+`projects.sqlite3`, `ingress.sqlite3`, `timesheet.sqlite3`, and one
+`assistant-history.sqlite3` per project. All run in WAL (write-ahead log) mode.
+
+**Why WAL.** In SQLite's default rollback-journal mode a reader and a
+committing writer exclude each other. A writer waiting for old readers holds a
+lock that turns away every new reader, and every connection here waits up to
+30 s for its lock. A run starting or stopping, with the disk busy, was enough to
+queue the daemon behind one commit until plain reads failed with
+`database is locked`. In WAL mode readers never block a writer and a writer
+never blocks a reader; only writers still take turns.
+
+**The switch.** WAL mode is stored in the file, so each file switches once and
+stays switched. A connection that finds the file still in its old mode tries the
+switch with a 1 s lock wait. If another connection is mid-transaction, the file
+keeps its old mode, works as before, and the next connection tries again.
+
+**Sibling files.** Each file in WAL mode has a `-wal` and a `-shm` file beside
+it while any connection is open. A committed transaction may live only in the
+`-wal` file until a checkpoint copies it into the main file. Never delete
+those files, and never open, copy over or truncate a database file outside
+SQLite while the platform runs. The platform itself never does: closing any
+descriptor for the file would release the SQLite locks its own connections
+hold, and another process could then delete a `-wal` still in use
+(`disk I/O error`).
+
+**Sync level.** `ingress` and `timesheet` run `synchronous=FULL`: every commit
+reaches the disk before it returns. `ingress` holds mentions whose receipt was
+already acknowledged to Slack, which does not redeliver them, and `timesheet`
+holds stopped entries the UI has already shown as saved. `projects` and
+`assistant-history` run `synchronous=NORMAL`, which skips the per-commit fsync:
+a process crash loses nothing, and a power loss or OS crash can lose the last
+commits. That saving applies only while other connections keep the file open.
+Each store opens a connection per call and closes it, and the last connection
+to close a file checkpoints the `-wal` file into the main file and fsyncs both,
+at either level.
+
+**Backup.** Copying the main file alone while the platform runs can miss
+committed data that is still in `-wal`. Take a consistent copy through SQLite
+(`VACUUM INTO`, or the `sqlite3` CLI's `.backup`). `VACUUM INTO` creates the
+copy with the process umask, not the source's 0600, so run it under
+`umask 077`:
+
+```bash
+(umask 077 && python3 -c "import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute('VACUUM INTO ?', (sys.argv[2],))" \
+  ~/.lmer/platform/timesheet.sqlite3 /path/to/timesheet.sqlite3)
+```
+
+The copy must stay 0600 wherever it goes: these files hold timesheet entries
+and received Slack mentions.
+
+Once every platform process has stopped cleanly, the last connection has
+copied the `-wal` file into the main file and removed it, and a plain copy of
+the main file is complete. If a `-wal` file is still there, a process died
+without closing: copy it with the main file, or use the command above.
+
+**Deploy.** Stop the daemon and every listener and connector
+(`lmer-slack-listener`, `lmer-matrix-listener`), then start them all on the new
+release. Do not leave a process from a release before WAL mode running against
+the platform directory: it opens the database files outside SQLite, which can
+make another process delete a live `-wal` file (`disk I/O error`, with a risk
+of corruption).
+
+**Rollback.** Stop every platform process, switch each file back out of WAL,
+then install the older release:
+
+```bash
+find ~/.lmer/platform -name '*.sqlite3' -exec \
+  python3 -c "import sqlite3, sys; print(sys.argv[1], sqlite3.connect(sys.argv[1]).execute('PRAGMA journal_mode=DELETE').fetchone()[0])" {} \;
+```
+
+Each line should end in `delete`.
+
 ## Where things live
 
 | what | where |

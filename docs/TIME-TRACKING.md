@@ -632,11 +632,14 @@ is not written. It is **kept locally** and shown on the entries page with the
 reason, until `time_title_max_age_days` has passed. `0` writes every entry.
 
 Start changes only the daemon's own state. Only a finished entry is written to
-the work repo. The tracker's state is one SQLite file,
+the work repo. The tracker's state is one SQLite database,
 `~/.lmer/platform/timesheet.sqlite3` (mode 0600): timers, pause windows, each
 person's automatic on/off, recent values per project and per work item, kept
 entries (with their runs and issues), prompts per work item and the writer's
-outbox.
+outbox. It runs in WAL mode with `synchronous=FULL`, so while the platform runs
+its committed data can sit in the `timesheet.sqlite3-wal` file beside it: back
+it up through SQLite, not by copying the main file alone (see
+[Platform SQLite files](PLATFORM-QUICKSTART.md#platform-sqlite-files)).
 
 ## The timesheet writer
 

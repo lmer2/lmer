@@ -2,18 +2,17 @@
 from contextlib import closing, contextmanager
 import hashlib
 import json
-import os
 import sqlite3
 
-from . import store
+from . import sqlite_wal, store
 
 
 @contextmanager
 def database():
     path = store.platform_dir() / "ingress.sqlite3"
-    store.ensure_state_dir(path.parent)
-    os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+    sqlite_wal.create_private(path)
     with closing(sqlite3.connect(path, timeout=30)) as db, db:
+        sqlite_wal.prepare(db, durable=True)
         db.row_factory = sqlite3.Row
         db.executescript("""
             CREATE TABLE IF NOT EXISTS inbox (

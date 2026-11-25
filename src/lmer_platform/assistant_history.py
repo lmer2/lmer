@@ -4,11 +4,10 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 import hashlib
 import json
-import os
 import sqlite3
 import uuid
 
-from . import registry, store, project_context, projects
+from . import registry, sqlite_wal, store, project_context, projects
 from .store import StoreError
 
 
@@ -95,10 +94,9 @@ def _database(session_id=None, *, read_only=False, directory=None):
         if str(directory) not in _PREPARED:
             store.ensure_state_dir(directory)
             _PREPARED.add(str(directory))
-        if not path.exists():
-            store.ensure_state_dir(directory)
-            os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+        sqlite_wal.create_private(path)
         with closing(sqlite3.connect(path, timeout=10)) as db, db:
+            sqlite_wal.prepare(db)
             db.row_factory = sqlite3.Row
             _ensure_schema(db)
             if read_only:
