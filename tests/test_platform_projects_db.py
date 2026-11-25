@@ -8,6 +8,7 @@ These tests pin the replacement: setup decided by the file's own
 ``enabled()`` that does not open a connection per call.
 """
 
+from contextlib import closing
 import hashlib
 import inspect
 import shutil
@@ -118,7 +119,13 @@ def test_a_database_overwritten_in_place_heals(platform, tmp_path, monkeypatch):
     assert builds == [1]
 
 
-def test_reads_recover_a_hot_journal_left_by_a_writer_that_died(platform):
+def test_reads_ignore_a_writer_that_died_mid_transaction(platform):
+    """A writer killed mid-transaction leaves nothing a later read can see.
+
+    The file runs in WAL mode (:mod:`lmer_platform.sqlite_wal`), where a dead
+    writer's uncommitted frames are simply ignored; no hot journal is left for
+    a read to roll back, and reads never wait on it.
+    """
     script = (
         "import os, sqlite3, sys\n"
         "db = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
@@ -131,18 +138,15 @@ def test_reads_recover_a_hot_journal_left_by_a_writer_that_died(platform):
         "os._exit(9)\n"
     )
     subprocess.run([sys.executable, "-c", script, str(projects.path())], check=False)
+    with closing(sqlite3.connect(projects.path())) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     journal = projects.path().with_name(projects.path().name + "-journal")
-    assert journal.exists() and journal.stat().st_size > 0
-
-    # The guard this design keeps: a mode=ro open cannot roll the journal back.
-    uri = projects.path().absolute().as_uri() + "?mode=ro"
-    with pytest.raises(sqlite3.OperationalError):
-        with sqlite3.connect(uri, uri=True) as db:
-            db.execute("SELECT name FROM projects").fetchall()
+    assert not journal.exists() or journal.stat().st_size == 0
 
     assert projects.enabled() is True
     assert projects.get(projects.GENERAL)["name"] == "General"
-    assert not journal.exists() or journal.stat().st_size == 0
+    with projects.database() as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='padding'").fetchone()
 
 
 def test_enabled_opens_no_connection_until_the_file_changes(platform, monkeypatch):

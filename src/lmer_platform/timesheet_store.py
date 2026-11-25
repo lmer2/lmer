@@ -9,7 +9,6 @@ timer and queue its entry in one transaction. See docs/TIME-TRACKING.md.
 """
 from __future__ import annotations
 
-import os
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -20,7 +19,7 @@ from lmer_timesheet import Entry, entry_path
 
 # timesheet_writer imports this module back: import modules, not names, so
 # either one can be imported first.
-from . import store, timesheet_writer
+from . import sqlite_wal, store, timesheet_writer
 
 __all__ = [
     "DB_FILE", "STATE_QUEUED", "STATE_FAILED", "OutboxRow", "database",
@@ -153,7 +152,13 @@ def _migrate_prompts(db) -> None:
     ``key_prompts`` as that project's run-less prompt.
 
     ``prompts`` itself stays, so an older daemon can still open the file.
+
+    Checked first because this runs on every :func:`database` call, reads
+    included, and ``DELETE FROM prompts`` dirties pages even on an empty table:
+    unconditionally, every status read was a real write and commit.
     """
+    if not db.execute("SELECT 1 FROM prompts LIMIT 1").fetchone():
+        return
     db.execute(
         "INSERT OR IGNORE INTO key_prompts (person, workspace_id, project_key, missing, at)"
         " SELECT person, workspace_id, project_key, missing, at FROM prompts"
@@ -179,9 +184,9 @@ class OutboxRow:
 @contextmanager
 def database():
     path = store.platform_dir() / DB_FILE
-    store.ensure_state_dir(path.parent)
-    os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+    sqlite_wal.create_private(path)
     with closing(sqlite3.connect(path, timeout=30)) as db, db:
+        sqlite_wal.prepare(db, durable=True)
         db.row_factory = sqlite3.Row
         db.executescript(";\n".join(_SCHEMA) + ";")
         db.execute("BEGIN IMMEDIATE")
