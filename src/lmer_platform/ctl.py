@@ -207,9 +207,18 @@ UID_RE = re.compile(r"^[0-9a-f]{32}\Z")
 SPAWN_WAIT_SECONDS = 30.0
 SPAWN_ATTEMPTS = 4
 SPAWN_MIN_PAUSE_SECONDS = 1.0
-#: The ``detail.code`` of the only 503 ``spawn`` resends, spelled here for the
+#: The ``detail.code`` of the 503 ``spawn`` resends, spelled here for the
 #: same reason and pinned against :data:`lmer_platform.api.THREAD_CHECK_RATE_LIMITED`.
 THREAD_CHECK_RATE_LIMITED = "thread_check_rate_limited"
+#: The ``detail.code`` of the 503 any change is resent on: the project
+#: operation was busy, so nothing was applied (#744). Pinned against
+#: :class:`lmer_platform.projects.OperationBusy`.
+PROJECT_OPERATION_BUSY = "project_operation_busy"
+#: Calls made for one change while the daemon answers it busy. Counted in
+#: calls, not seconds: each busy answer comes only after the daemon's own
+#: bounded wait (``projects.ROUTE_OPERATION_WAIT_SECONDS``), so a budget in
+#: seconds the size of :data:`SPAWN_WAIT_SECONDS` would never fit a resend.
+BUSY_ATTEMPTS = 4
 #: The kinds ``task add|update --kind`` accepts, spelled here for the same
 #: reason and pinned against :data:`lmer_platform.operator_tasks.KINDS`.
 TASK_KINDS = ("merge", "retest", "credential", "switch", "decision", "other")
@@ -331,11 +340,11 @@ _clock = time.monotonic
 _sleep = time.sleep
 
 
-def _retry_after(response: Any) -> Optional[float]:
-    """The seconds a rate-limited launch asks to wait, or ``None`` to report it as is.
+def _retry_after(response: Any, codes: tuple) -> Optional[tuple]:
+    """``(code, seconds)`` a refused call asks to wait before it is resent, or ``None`` to report it as is.
 
-    Only a 503 whose ``detail`` is :data:`THREAD_CHECK_RATE_LIMITED` and
-    ``retryable``: the same route also answers the daemon's ``state_busy`` 503,
+    Only a 503 whose ``detail`` code is one of *codes*, and ``retryable``: a
+    route also answers the daemon's ``state_busy`` 503,
     with ``Retry-After`` too, after a launch may already have happened, and
     sending that again could start a second session. Only the delta-seconds
     form: the daemon sends nothing else, and a reply without a number in it is a
@@ -345,28 +354,30 @@ def _retry_after(response: Any) -> Optional[float]:
         return None
     detail = _payload(response.text)
     detail = detail.get("detail") if isinstance(detail, dict) else None
-    if not isinstance(detail, dict) or detail.get("code") != THREAD_CHECK_RATE_LIMITED \
+    if not isinstance(detail, dict) \
+            or detail.get("code") not in codes \
             or detail.get("retryable") is not True:
         return None
     try:
         seconds = float(response.headers.get("retry-after", ""))
     except ValueError:
         return None
-    return seconds if seconds >= 0 else None
+    return (detail["code"], seconds) if seconds >= 0 else None
 
 
-def _resending_rate_limited(send) -> tuple:
-    """``send()``, made again while the daemon answers a rate-limited launch.
+def _resending_rate_limited(send, codes: tuple) -> tuple:
+    """``send()``, made again while the daemon answers a 503 whose code is in *codes* (:func:`_retry_after`).
 
     The daemon answers a launch that way when the chat transport rate limited
-    the check on who holds a thread target, and it waits nowhere itself: the
-    route runs inside the project operation, which every other change waits on.
-    So the wait is here, in the caller, and each resend is a fresh request whose
-    checks all run again.
+    the check on who holds a thread target, and any change when the project
+    operation stayed busy past its bound. It waits nowhere itself: the wait is
+    here, in the caller, and each resend is a fresh request whose checks all
+    run again.
 
-    Waits at least :data:`SPAWN_MIN_PAUSE_SECONDS`, makes at most
-    :data:`SPAWN_ATTEMPTS` calls, and starts none once
-    :data:`SPAWN_WAIT_SECONDS` have passed or would pass during the wait.
+    Waits at least :data:`SPAWN_MIN_PAUSE_SECONDS`. A rate-limited launch
+    makes at most :data:`SPAWN_ATTEMPTS` calls and starts none once
+    :data:`SPAWN_WAIT_SECONDS` have passed or would pass during the wait; a
+    busy change makes at most :data:`BUSY_ATTEMPTS` calls.
     Returns the last reply, the number of calls and the seconds they took.
     """
     started = _clock()
@@ -374,11 +385,15 @@ def _resending_rate_limited(send) -> tuple:
     while True:
         response = send()
         attempts += 1
-        pause = _retry_after(response)
-        if pause is None or attempts >= SPAWN_ATTEMPTS:
+        refusal = _retry_after(response, codes)
+        if refusal is None:
             break
+        code, pause = refusal
         pause = max(SPAWN_MIN_PAUSE_SECONDS, pause)
-        if _clock() - started + pause >= SPAWN_WAIT_SECONDS:
+        if code == PROJECT_OPERATION_BUSY:
+            if attempts >= BUSY_ATTEMPTS:
+                break
+        elif attempts >= SPAWN_ATTEMPTS or _clock() - started + pause >= SPAWN_WAIT_SECONDS:
             break
         _sleep(pause)
     return response, attempts, _clock() - started
@@ -1988,8 +2003,11 @@ def main(argv: Optional[Sequence[str]] = None, *, transport=None) -> int:
                     **({"headers": headers} if headers else {}),
                 )
             extra = None
-            if call.method == "POST" and call.path == "/api/sessions":
-                response, attempts, elapsed = _resending_rate_limited(send)
+            if call.method != "GET":
+                codes = (PROJECT_OPERATION_BUSY,)
+                if call.method == "POST" and call.path == "/api/sessions":
+                    codes += (THREAD_CHECK_RATE_LIMITED,)
+                response, attempts, elapsed = _resending_rate_limited(send, codes)
                 if attempts > 1:
                     extra = {"attempts": attempts, "elapsed_seconds": round(elapsed, 1)}
             else:

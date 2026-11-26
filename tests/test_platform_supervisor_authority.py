@@ -7,6 +7,7 @@ level, and an operator-only question stays with a human.
 """
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -287,6 +288,39 @@ def test_a_terminal_frame_is_checked_and_written_in_one_operation(project_client
             time.sleep(0.01)
     typed = [fn for fn in calls if getattr(fn, "__name__", "") != "apply_resize"]
     assert len(typed) == 1, typed
+
+
+def test_an_open_terminal_waits_out_a_hold_longer_than_the_route_bound(project_client, bus_plane, monkeypatch):
+    """#744: the bounded wait is for HTTP doors. A terminal socket waits out a
+    long hold as before, so every key arrives, in order; with the bound it
+    refused the keys typed during the hold and the PTY got the rest."""
+    _, session, assistant_headers = _worker(project_client, bus_plane, None)
+    minted = project_client.post(f"/api/sessions/{session}/tty-ticket", headers=assistant_headers)
+    assert minted.status_code == 200, minted.text
+    # A hold five times the bound, as a 45 s hold is against the shipped 30 s.
+    monkeypatch.setattr(projects, "ROUTE_OPERATION_WAIT_SECONDS", 0.2)
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        with projects.operation():
+            entered.set()
+            release.wait(30)
+
+    with project_client.websocket_connect(f"/api/sessions/{session}/tty?ticket={minted.json()['ticket']}") as socket:
+        assert next_frame(socket)["type"] == "open"
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        assert entered.wait(10)
+        for key in "git status":
+            socket.send_json({"type": "input", "data": key})
+        time.sleep(1.0)
+        release.set()
+        holder.join(10)
+        socket.send_json({"type": "input", "data": "!"})
+        deadline = time.monotonic() + 10
+        while b"git status!" not in _sink(bus_plane) and time.monotonic() < deadline:
+            time.sleep(0.01)
+    assert b"git status!" in _sink(bus_plane), _sink(bus_plane)
 
 
 def test_a_worker_whose_registry_entry_is_unreadable_still_refuses(project_client, bus_plane, monkeypatch):

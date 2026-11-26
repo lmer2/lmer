@@ -2810,7 +2810,15 @@ def create_app(
     app.router.route_class = project_api.WorkspaceRoute
 
     @app.exception_handler(projects.ProjectError)
-    async def project_error(_request, exc):
+    async def project_error(request, exc):
+        if isinstance(exc, projects.OperationBusy):
+            logger.warning("platform_operation_busy method=%s path=%s retryable=%s",
+                           request.method, request.url.path, exc.retryable)
+            return JSONResponse(
+                status_code=exc.status,
+                content={"detail": {"code": exc.code, "message": str(exc), "retryable": exc.retryable}},
+                headers={"Retry-After": str(projects.BUSY_RETRY_AFTER_SECONDS)} if exc.retryable else None,
+            )
         return JSONResponse(status_code=exc.status, content={"detail": {"code": exc.code, "message": str(exc)}})
 
     @app.exception_handler(sqlite3.OperationalError)

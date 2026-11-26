@@ -1,5 +1,5 @@
 """Request binding shared by HTTP actions and their threadpool execution."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import wraps
 import inspect
@@ -26,7 +26,12 @@ class WorkspaceRoute(APIRoute):
                 if binding and binding["method"] in ("GET", "HEAD"):
                     recheck()
                     return original(*args, **named)
-                with projects.operation():
+                with ExitStack() as held:
+                    try:
+                        held.enter_context(projects.operation(wait=projects.ROUTE_OPERATION_WAIT_SECONDS))
+                    except projects.OperationBusy:
+                        # Refused before recheck() or the handler: nothing ran, so a resend is safe.
+                        raise projects.OperationBusy(retryable=True) from None
                     recheck()
                     if binding and binding["request_id"] and receipted(binding["path"]):
                         return project_requests.action({**binding, "success_status": success_status}, lambda: original(*args, **named))
