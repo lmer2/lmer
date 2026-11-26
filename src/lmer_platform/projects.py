@@ -44,6 +44,13 @@ COLORS = (
 #: launching an assistant, before the daemon exits without it.
 SUPERVISOR_STOP_SECONDS = 120.0
 _HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+#: How long an HTTP request waits for :func:`operation` before it is refused
+#: with :class:`OperationBusy` (#744). Background callers wait without a bound.
+ROUTE_OPERATION_WAIT_SECONDS = 30.0
+#: The ``Retry-After`` an :class:`OperationBusy` reply carries.
+BUSY_RETRY_AFTER_SECONDS = 2
+#: How often a bounded wait tries the cross-process lock again.
+_FLOCK_POLL_SECONDS = 0.05
 #: Lock order (issue #566): this lock, through :func:`operation`, is always
 #: taken before ``assistant._LOCK``, never while holding it. Every assistant
 #: entry point that can reach :func:`operation` is ``@serialized`` so it takes
@@ -57,6 +64,22 @@ class ProjectError(ValueError):
     def __init__(self, message: str, *, code="project_invalid", status=400):
         self.code, self.status = code, status
         super().__init__(message)
+
+
+class OperationBusy(ProjectError):
+    """:func:`operation` was not free within its bound.
+
+    *retryable* only where the caller knows nothing ran before the refusal:
+    :class:`lmer_platform.project_api.WorkspaceRoute` sets it at its own acquire.
+    """
+
+    def __init__(self, *, retryable=False):
+        self.retryable = retryable
+        super().__init__("The platform is busy with another change, such as an assistant starting or "
+                         "stopping. Nothing was applied; try again in a moment." if retryable else
+                         "The platform is busy with another change, such as an assistant starting or "
+                         "stopping. Try again in a moment.",
+                         code="project_operation_busy", status=503)
 
 
 def path():
@@ -193,20 +216,47 @@ def session_operation(function):
     return wrapped
 
 
+def _flock(fd, deadline):
+    if deadline is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OperationBusy() from None
+            time.sleep(min(_FLOCK_POLL_SECONDS, remaining))
+
+
 @contextmanager
-def operation(*, force=False):
-    """Serialize admission, moves and control across daemon and host CLI writers."""
+def operation(*, force=False, wait=None):
+    """Serialize admission, moves and control across the daemon's writers.
+
+    *wait* bounds how long the outermost hold waits, raising
+    :class:`OperationBusy` before anything ran; a hold this thread already has
+    is re-entered at once, whatever *wait* says.
+    """
     if not force and not enabled():
         yield
         return
-    with _LOCK:
+    deadline = None if wait is None else time.monotonic() + wait
+    if not _LOCK.acquire(timeout=-1 if wait is None else wait):
+        raise OperationBusy()
+    try:
         depth = getattr(_LOCAL, "depth", 0)
         fd = None
         if not depth:
             directory = store.platform_dir()
             store.ensure_state_dir(directory)
             fd = os.open(directory / "project-operations.lock", os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                _flock(fd, deadline)
+            except BaseException:
+                os.close(fd)
+                raise
         _LOCAL.depth = depth + 1
         try:
             yield
@@ -215,6 +265,8 @@ def operation(*, force=False):
             if fd is not None:
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
+    finally:
+        _LOCK.release()
 
 
 def operation_held() -> bool:

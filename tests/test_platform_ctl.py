@@ -1141,7 +1141,7 @@ def test_spawn_resends_a_rate_limited_launch_within_its_budget(configured, monke
 
 
 def test_only_spawn_resends_a_503(configured, monkeypatch, capsys):
-    """Every other verb reports the daemon's 503 as it came."""
+    """Every other verb reports a rate-limited thread check's 503 as it came."""
     monkeypatch.setattr(ctl, "_sleep", lambda seconds: pytest.fail(f"slept {seconds}s"))
     transport = Script(Limited("1"), Reply())
 

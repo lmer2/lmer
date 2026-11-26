@@ -1773,8 +1773,10 @@ makes at most 4 attempts within 30 s, and a wait that would not end inside the
   `Retry-After`** and a `detail` of `{code: "thread_check_rate_limited",
   message, retryable: true}`, the shape of the daemon's `state_busy` 503.
   `lmer-ctl spawn` waits that long and sends the launch again, for that code
-  only: a `state_busy` 503 on the same route can follow a launch that already
-  happened, so it is reported, not resent. Each resend is a new request whose
+  and for `project_operation_busy` (the operation stayed busy, so nothing
+  ran; that code has its own budget of 4 calls, see PLATFORM-QUICKSTART.md)
+  only: a `state_busy` 503 on the same route can follow a launch that
+  already happened, so it is reported, not resent. Each resend is a new request whose
   checks all run again. When it gives
   up, `lmer-ctl` prints the last refusal with `attempts` and `elapsed_seconds`
   beside its `status`. The web UI and other HTTP callers get the 503 and decide

@@ -764,6 +764,29 @@ bound to its project, before anything ran. Otherwise it is `false`: the
 request may have partly applied, so retry it only if it is idempotent (a spawn
 or a project create is not), and check its effect first.
 
+Every change (a non-GET route) runs inside the daemon's project operation,
+one at a time, and some changes hold it for a while: an assistant starting or
+stopping, or a launch. A change that waits more than 30 s for its turn is
+answered `503` with `Retry-After: 2` and a `detail` of
+`{code: "project_operation_busy", message, retryable: true}`. It is refused
+before anything ran, so any request can be retried as it is. Before #744 such a
+request waited as long as the change in front of it took. Who resends it:
+
+- `lmer-ctl` sends the change up to 4 times in all, pausing 2 s between, and
+  then prints the last refusal with `attempts` and `elapsed_seconds`. Every
+  busy answer comes after the daemon's own 30 s wait, so a change can take about
+  two minutes before `lmer-ctl` gives up.
+- The host listeners' mention forwarding (`POST /api/assistant/requests`)
+  sends a mention twice at most, pausing 2 s between, so it gives up after about
+  62 s, close to the 60 s one request could wait before. The Matrix listener
+  does not sync while it forwards (#752), so a longer resend would stall it.
+- The web UI shows the message; try again.
+
+A `project_operation_busy` answer without `retryable: true` (and without
+`Retry-After`) was refused after its request had started, so it is not resent.
+The web terminal's socket is not bounded: typing, resizing and the log stream
+wait out a long hold as before.
+
 While a run is muted:
 
 - Routine records are not spooled to the assistant: messages, replies and notes
