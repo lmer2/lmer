@@ -1074,6 +1074,8 @@ def test_an_older_kept_table_gains_the_sessions_column(platform, docs, clock):
             (PERSON, docs, T0.isoformat(timespec="microseconds"),
              (T0 + timedelta(seconds=30)).isoformat(timespec="microseconds"),
              T0.isoformat(timespec="microseconds")))
+        # A file from before the schema was versioned (#744) records none.
+        db.execute("PRAGMA user_version = 0")
     tracker = Tracker(platform, now=clock)
     [old] = tracker.kept_entries(PERSON)
     assert old["sessions"] == []

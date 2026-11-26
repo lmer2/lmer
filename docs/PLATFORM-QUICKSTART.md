@@ -1408,6 +1408,25 @@ Each store opens a connection per call and closes it, and the last connection
 to close a file checkpoints the `-wal` file into the main file and fsyncs both,
 at either level.
 
+**Reads and writes.** Even in WAL mode, writers take turns: every
+`BEGIN IMMEDIATE` waits for the writer before it and blocks the one after it.
+So a call that only reads opens a read-only connection (`query_only`) and takes
+no write lock. Thread-ownership bookkeeping writes only when an owner actually
+changed. Code that adds a lookup should use the store's reader, not its write
+transaction.
+
+**Schema versions.** `projects`, `ingress` and `timesheet` record the schema
+they built in `PRAGMA user_version` and build it only when that number differs,
+so an ordinary call runs no `CREATE TABLE` or column check. Older releases ignore
+the number and run their own `CREATE TABLE IF NOT EXISTS` setup on every
+connection, so a file moves between releases in either direction with no extra
+step. A file truncated to empty, or restored from a copy made before
+versioning, has `user_version` 0 and is rebuilt on its next connection. A file
+whose tables were dropped while its header survived still records its number
+and is not rebuilt: every call then fails with `no such table`. Set
+`PRAGMA user_version = 0` on it through the `sqlite3` CLI, and the next
+connection rebuilds what is missing.
+
 **Backup.** Copying the main file alone while the platform runs can miss
 committed data that is still in `-wal`. Take a consistent copy through SQLite
 (`VACUUM INTO`, or the `sqlite3` CLI's `.backup`). `VACUUM INTO` creates the

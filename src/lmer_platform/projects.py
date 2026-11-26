@@ -629,7 +629,7 @@ def time_keys():
     """``{workspace id: key}`` for every project, archived ones included, as
     :func:`update` weighs a new key against them. Reads only: a key not yet
     stored is the one its name would derive, and stays unstored."""
-    with database() as db:
+    with reader() as db:
         return _time_keys(db)
 
 
