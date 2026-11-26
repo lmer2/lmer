@@ -202,7 +202,8 @@ if [ "$SKIP_TIMING" = 1 ]; then
 fi
 
 # The command lmer's own pre-warm runs (lmer_cli.keep_id.prewarm): overriding
-# the entrypoint keeps the number about the remap rather than about mise.
+# the entrypoint keeps the number about the remap rather than about the
+# entrypoint's container-home setup.
 keep_id_start() {
     podman run --rm --userns=keep-id --network=none \
         --entrypoint /usr/bin/true "$1"

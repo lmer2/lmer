@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -38,15 +39,13 @@ class TestAddonRegistry:
         assert set(HARNESSES).issubset(set(ADDONS))
 
     def test_expected_addons_present(self):
-        assert set(ADDONS) >= {
+        assert set(ADDONS) == {
             "node",
             "claude",
             "codex",
             "pi",
             "agy",
             "chromium",
-            "forges",
-            "mise",
             "service",
         }
 
@@ -92,10 +91,10 @@ class TestResolveAddons:
     def test_explicit_and_disabled_addons(self):
         addons = resolve_addons(
             session_harness="claude",
-            explicit_addons=["forges", "pi"],
+            explicit_addons=["service", "pi"],
             disabled_addons=["claude"],
         )
-        assert addons == ("forges", "node", "pi")
+        assert addons == ("node", "pi", "service")
 
     def test_disabling_dependency_warns_and_keeps_dependent(self, capsys):
         addons = resolve_addons(
@@ -112,7 +111,7 @@ class TestResolveAddons:
             resolve_addons(disabled_addons=["nope"])
 
     def test_parse_addon_list_handles_commas_whitespace_and_case(self):
-        assert parse_addon_list(" forges, MISE , pi ") == ["forges", "mise", "pi"]
+        assert parse_addon_list(" service, AGY , pi ") == ["service", "agy", "pi"]
         assert parse_addon_list("") == []
         assert parse_addon_list(None) == []
 
@@ -345,13 +344,13 @@ class TestCliVariantAndAddonFlags:
         ns, _ = parse_args([
             "chat", "https://example.com/x/y",
             "--variant", "browser",
-            "--addon", "forges",
+            "--addon", "service",
             "--addon", "agy",
             "--no-addon", "claude",
             "--addon-pull", "always",
         ])
         assert ns.variant == "browser"
-        assert ns.addons == ["forges", "agy"]
+        assert ns.addons == ["service", "agy"]
         assert ns.no_addons == ["claude"]
         assert ns.addon_pull == "always"
 
@@ -440,7 +439,7 @@ class TestCliVariantAndAddonFlags:
         assert rc == 0
         assert build_add.call_args.args[1] == ["claude"]
 
-    def test_host_gemini_keys_not_forwarded_without_agy_and_mise_env_forwarded(
+    def test_host_gemini_keys_not_forwarded_without_agy(
         self, tmp_path, monkeypatch
     ):
         import os
@@ -477,24 +476,9 @@ class TestCliVariantAndAddonFlags:
         assert "GEMINI_API_KEY" not in captured_env
         assert "GOOGLE_API_KEY" not in captured_env
         assert "AGY_ADC_AUTH" not in captured_env
-        assert captured_env["LMER_MISE_AUTO_INSTALL"] == "true"
+        assert "LMER_MISE_AUTO_INSTALL" not in captured_env
 
-    def test_entrypoint_accepts_truthy_mise_auto_install_and_avoids_duplicate_path(self):
-        import subprocess
-
+    def test_entrypoint_has_no_mise_and_avoids_duplicate_path(self):
         text = ENTRYPOINT.read_text(encoding="utf-8")
-        assert 'case "${LMER_MISE_AUTO_INSTALL,,}"' in text
+        assert not re.search(r"\bmise\b", text, re.I)
         assert ".npm-global" not in text
-        for val, expect in [("1", "run"), ("true", "run"), ("YES", "run"), ("0", "skip"), ("false", "skip")]:
-            proc = subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    'case "${LMER_MISE_AUTO_INSTALL,,}" in 1|true|yes) echo run ;; *) echo skip ;; esac',
-                ],
-                env={"PATH": "/bin:/usr/bin", "LMER_MISE_AUTO_INSTALL": val},
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            assert proc.stdout.strip() == expect

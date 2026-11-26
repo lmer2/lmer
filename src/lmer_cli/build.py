@@ -56,7 +56,6 @@ DEV_IMAGE_BUILD_INPUTS = (
     "Containerfile",
     "pyproject.toml",
     "uv.lock",
-    ".mise.toml",
     ".mcp.json",
     "Ctl/container/entrypoint.sh",
     "Ctl/container/container-limits.sh",

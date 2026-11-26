@@ -137,9 +137,9 @@ def prewarm(runtime: str, image: str, *, container_root: bool = False) -> bool:
         "first session start)..."
     )
     # Deliberately minimal, and each omission is load-bearing:
-    #   --entrypoint  the image's entrypoint installs mise tools over the
-    #                 network and rewrites the container home; the remap needs
-    #                 none of it. It also clears the image CMD.
+    #   --entrypoint  the image's entrypoint rewrites the container home and
+    #                 wires runtime addons; the remap needs none of it. It also
+    #                 clears the image CMD.
     #   --network     nothing runs, so nothing needs a network namespace set up.
     #   no --cpus/--memory/--pids-limit: those are what makes crun abort when
     #                 the cgroup controllers are not delegated to the user

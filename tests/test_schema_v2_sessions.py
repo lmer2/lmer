@@ -816,7 +816,6 @@ def _run_container_session_start(launch_env, answer_markers):
     with (
         patch.dict(os.environ, launch_env, clear=True),
         patch.object(clone_and_exec, "_fetch_and_checkout_mr", record_mr_checkout),
-        patch.object(clone_and_exec, "_trust_mise_config"),
         patch.object(clone_and_exec, "ensure_clone", preserve_planted_repositories),
         patch.object(clone_and_exec, "provision_documentation"),
         patch.object(clone_and_exec, "clone_aux_repos"),

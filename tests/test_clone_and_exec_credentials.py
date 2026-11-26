@@ -298,7 +298,6 @@ def test_service_mode_scrubs_env_without_touching_checkout_config(
     monkeypatch.setattr(clone_and_exec, "provision_documentation", lambda *args: None)
     monkeypatch.setattr(clone_and_exec, "clone_aux_repos", lambda *args: None)
     monkeypatch.setattr(clone_and_exec, "setup_napkin_and_links", lambda *args, **kwargs: None)
-    monkeypatch.setattr(clone_and_exec, "_trust_mise_config", lambda *args: None)
     monkeypatch.setattr(clone_and_exec, "find_runner", lambda *args: "/bin/true")
     monkeypatch.setattr(clone_and_exec, "dispatch_runner", lambda *args: 0)
 

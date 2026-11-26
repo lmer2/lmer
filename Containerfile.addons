@@ -213,65 +213,6 @@ FROM scratch AS chromium
 COPY --from=chromium-builder /opt/addons/chromium /
 
 # ------------------------------------------------------------------------------
-# Addon: forges (gh, glab, actionlint CLI tools)
-# ------------------------------------------------------------------------------
-FROM oraclelinux:9-slim-fips AS forges-builder
-
-ARG FORGES_CACHE_BUST=0
-
-RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
-        curl \
-        tar \
-        gzip \
-        xz \
-        ca-certificates && \
-    microdnf clean all && \
-    rm -rf /var/cache/dnf /var/cache/yum
-
-RUN set -eu; \
-    echo "FORGES_CACHE_BUST=${FORGES_CACHE_BUST}" >/dev/null; \
-    export MISE_INSTALL_PATH=/tmp/mise; \
-    export MISE_DATA_DIR=/tmp/mise-data; \
-    export MISE_CONFIG_DIR=/tmp/mise-cfg; \
-    curl -fsSL https://mise.run | sh; \
-    /tmp/mise install gh@latest glab@latest actionlint@1.7.7; \
-    mkdir -p /opt/addons/forges/bin; \
-    for tool in gh glab actionlint; do \
-        resolved="$(/tmp/mise which "${tool}")"; \
-        cp -L "${resolved}" "/opt/addons/forges/bin/${tool}"; \
-        test -x "/opt/addons/forges/bin/${tool}"; \
-    done; \
-    rm -rf /tmp/mise /tmp/mise-data /tmp/mise-cfg /root/.cache/mise; \
-    chmod -R a+rX /opt/addons/forges
-
-FROM scratch AS forges
-COPY --from=forges-builder /opt/addons/forges /
-
-# ------------------------------------------------------------------------------
-# Addon: mise (mise tool manager CLI for interactive developer workflows)
-# ------------------------------------------------------------------------------
-FROM oraclelinux:9-slim-fips AS mise-builder
-
-ARG MISE_CACHE_BUST=0
-
-RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
-        curl \
-        ca-certificates && \
-    microdnf clean all && \
-    rm -rf /var/cache/dnf /var/cache/yum
-
-RUN set -eu; \
-    echo "MISE_CACHE_BUST=${MISE_CACHE_BUST}" >/dev/null; \
-    mkdir -p /opt/addons/mise/bin; \
-    curl -fsSL https://mise.run | MISE_INSTALL_PATH=/opt/addons/mise/bin/mise sh; \
-    printf 'export PATH="/home/developer/.local/share/mise/shims:$PATH"\n' > /opt/addons/mise/env.sh; \
-    chmod -R a+rX /opt/addons/mise; \
-    test -x /opt/addons/mise/bin/mise
-
-FROM scratch AS mise
-COPY --from=mise-builder /opt/addons/mise /
-
-# ------------------------------------------------------------------------------
 # Addon: service (podman-remote client for service mode: target-exec/logs/switch)
 # ------------------------------------------------------------------------------
 FROM oraclelinux:9-slim-fips AS service-builder

@@ -193,7 +193,7 @@ class TestMainOrdering:
             "LMER_SERVICE_MODE", "LMER_REPO_URL", "LMER_CHECKOUT_BRANCH",
             "LMER_CHECKOUT_REF", "GITLAB_MR_ID", "LMER_SECONDARY_TARGETS",
             "LMER_NAPKIN_REPO", "LMER_TASKDEF_REPO", "LMER_TASKDEF_REF",
-            "LMER_TRUST_MISE", "LMER_REPO_HOST", "LMER_REPO_PROJECT",
+            "LMER_REPO_HOST", "LMER_REPO_PROJECT",
             "LMER_TASK", "LMER_TASK_TARGET", "LMER_LAUNCH_UID",
             "LMER_SESSION_ID",
         ):
@@ -210,7 +210,6 @@ class TestMainOrdering:
         monkeypatch.setattr(clone_and_exec, "setup_napkin_and_links", MagicMock())
         monkeypatch.setattr(clone_and_exec, "ensure_work_repo_directory", MagicMock())
         monkeypatch.setattr(clone_and_exec, "provision_documentation", MagicMock())
-        monkeypatch.setattr(clone_and_exec, "_trust_mise_config", MagicMock())
         monkeypatch.setattr(
             "work_repo.run_state._source_context", lambda *a, **k: None
         )

@@ -5,10 +5,10 @@
 # #106), which reads the Claude Code JSON payload from stdin and prints
 # repo @ branch | task | ctx N% plus the container/danger-zone indicators.
 # The renderer is stdlib-only python — no network, no external tools — so
-# every lmer session gets a working status line without claude-powerline.
+# every lmer session gets a working status line.
 #
-# Fallback: when the renderer is missing (e.g. a trimmed install), keep the
-# previous claude-powerline behavior.
+# Fallback: when the renderer is missing (e.g. a trimmed install), print the
+# 📦 (container) / ⚡ (danger zone) indicators only.
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 STATUSLINE="$SCRIPT_DIR/../hooks/statusline.py"
@@ -17,19 +17,11 @@ if [ -f "$STATUSLINE" ]; then
     exec python3 "$STATUSLINE"
 fi
 
-# Ensure mise shims are on PATH for claude-powerline
-export PATH="${HOME}/.local/share/mise/shims:${PATH}"
+# Drain the JSON payload Claude Code pipes on stdin; the fallback does not use it.
+cat >/dev/null
 
-# Claude Code pipes JSON status data via stdin — capture it so we can
-# forward it to claude-powerline inside a command substitution.
-input=$(cat)
-output=$(echo "$input" | claude-powerline 2>/dev/null)
-
-# Right-side indicators
 indicators=""
 [ "$CLAUDE_CONTAINER" = "true" ] && indicators="📦"
 [ "$LMER_DANGER_ZONE" = "1" ] && indicators="${indicators}⚡"
 
-[ -n "$indicators" ] && output="$output $indicators"
-
-echo "$output"
+echo "$indicators"

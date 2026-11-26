@@ -3787,7 +3787,6 @@ def main(argv: list[str] | None = None) -> int:
             for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH")
             if (harness.name == "agy" or "agy" in active_addons) and os.environ.get(k)
         },
-        "LMER_MISE_AUTO_INSTALL": os.environ.get("LMER_MISE_AUTO_INSTALL"),
         # Harness-specific fixed environment (registry defaults; a host-
         # exported value wins, matching the other passthrough vars here).
         **{k: os.environ.get(k, v) for k, v in harness.extra_env},

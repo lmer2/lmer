@@ -1,7 +1,7 @@
 """The web-deps bootstrap: fresh containers stop failing node tests (T125).
 
 Two live sessions on one day each burned a gate run discovering that Node
-exists (mise) while ``web/node_modules`` does not (gitignored) — the skip
+exists (``--addon node``) while ``web/node_modules`` does not (gitignored) — the skip
 logic only covered Node's absence. These tests pin the bootstrap that closed
 that: staleness detection, the one-shot memo, failure containment, and the
 meta-guard that every ``_node_binary`` resolver actually calls it.
