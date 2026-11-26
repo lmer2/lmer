@@ -8,6 +8,7 @@ This project provides a FIPS 140-2 compliant development environment using Oracl
 - [Container Runtime Selection](#container-runtime-selection)
   - [Implementation](#implementation)
 - [FIPS Compliance](#fips-compliance)
+  - [Why Oracle Linux 9 / FIPS?](#why-oracle-linux-9--fips)
   - [What is FIPS 140-2?](#what-is-fips-140-2)
   - [Container Features](#container-features)
   - [Verification](#verification)
@@ -78,6 +79,12 @@ All entrypoints require `podman` and honor `LMER_CONTAINER_RUNTIME` under the sa
 - **Shell scripts** (`bin/lmer-reset`, `scripts/platform-container-run.sh`): Require `podman` on `PATH` and reject non-`podman` overrides
 
 ## FIPS Compliance
+
+### Why Oracle Linux 9 / FIPS?
+
+The container is built on `oraclelinux:9-slim-fips`. This base satisfies a FIPS 140-2 compliance requirement: cryptographic operations (TLS, hashing for signed commits, etc.) inside the container must run against a validated module. Oracle Linux 9 ships a validated OpenSSL and exposes `/proc/sys/crypto/fips_enabled`, which `make fips-check` verifies.
+
+If you do not need FIPS, the image still works fine — it just trades a smaller base layer for a validated one. Slimmer Debian/Alpine-based images are not currently supported out of the box; the Containerfile is the single source of truth and contributions for an opt-in alternative base are welcome.
 
 ### What is FIPS 140-2?
 
@@ -296,9 +303,9 @@ Set via the host environment, `~/.lmer/.env`, or a project-local `.env` file:
 - `LMER_WORK_REPO_TOKEN` - Provider-agnostic dedicated work-repo token (highest priority for work-repo lookups)
 - `GITLAB_TOKEN_*`, `GITLAB_TOKEN` - GitLab tokens (host-specific via sanitized hostname suffix, plus generic fallback)
 - `GH_TOKEN`, `GITHUB_TOKEN` - GitHub tokens (consulted for `github.com`, `*.github.com`, `*.ghe.com` hosts)
-- `CLAUDE_API_KEY` - Claude API key (if needed)
-- `LMER_HARNESS` - Agent harness the session runs (`claude` default; `codex`, `pi` — all baked into the image; see [HARNESSES.md](./HARNESSES.md))
-- `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, ... - Provider API keys for non-claude harnesses (forwarded from `.env` like any other variable)
+- `ANTHROPIC_API_KEY` - Anthropic API key: Claude without a subscription login, and pi's Anthropic provider (set it in a `.env` file; a host-shell export is not forwarded into the container)
+- `LMER_HARNESS` - Agent harness the session runs (`claude` default; `codex`, `pi`, `agy`). Each built-in harness CLI is a runtime addon mounted at session start, not baked into the image; see [HARNESSES.md](./HARNESSES.md)
+- `OPENAI_API_KEY`, `GEMINI_API_KEY`, ... - Provider API keys for non-claude harnesses (forwarded from `.env` like any other variable)
 
 Git repository credentials cross the container boundary only long enough for
 the clone entrypoint to write mode-`0600` session files named

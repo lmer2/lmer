@@ -198,7 +198,7 @@ variable:
 
 | Harness    | Mounted credential file(s)                              | Env alternative                       |
 |------------|---------------------------------------------------------|---------------------------------------|
-| `claude`   | `~/.claude/.credentials.json`, `~/.claude.json`         | `CLAUDE_API_KEY`                       |
+| `claude`   | `~/.claude/.credentials.json`, `~/.claude.json`         | `ANTHROPIC_API_KEY`                   |
 | `codex`    | `~/.codex/auth.json` (`codex login` on the host)        | `CODEX_API_KEY` (non-interactive only) |
 | `pi`       | `~/.pi/agent/auth.json` (pi's in-TUI `/login`), `~/.pi/agent/models.json` (custom provider/model registry) | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, … |
 | `agy`      | `~/.gemini/antigravity-cli/settings.json` (ro), `~/.config/gcloud/application_default_credentials.json` (ro) | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AGY_ADC_AUTH` |

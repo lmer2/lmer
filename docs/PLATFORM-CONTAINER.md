@@ -26,8 +26,9 @@ session image's toolchain, and a slim Python is its whole runtime.
 Against a bare-host install, the difference is only in how the platform
 itself is deployed:
 
-- **Bare host** — `uv tool install lmer`, then `lmer platform setup-ui`
-  (fetches a pinned Node into `~/.lmer/platform/node`, builds `web/`,
+- **Bare host** — from a checkout, `uv tool install --force --from . lmer`,
+  then `lmer platform setup-ui` (it needs the checkout's `web/` sources, which
+  the PyPI package does not ship; it fetches a pinned Node into `~/.lmer/platform/node`, builds `web/`,
   installs the bundle to `~/.lmer/platform/ui`), then `lmer platform run`.
 - **This image** — `podman run …`, and the bundle is already there
   (`LMER_PLATFORM_UI_DIST=/opt/lmer/ui`, preferred over the state-dir copy

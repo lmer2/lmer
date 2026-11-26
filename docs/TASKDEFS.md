@@ -1,7 +1,8 @@
 # Task Definitions
 
 A *taskdef* is the prompt and supporting context that defines a task type
-(`chat`, plus any custom tasks you supply). It is rendered into the Claude Code
+(the built-in `chat`, `orchestrate` and `release`, plus any custom tasks you
+supply). It is rendered into the Claude Code
 session when the user runs `/start` (and `/followup`, if the taskdef provides
 one).
 
@@ -161,7 +162,8 @@ Each tier has one clear owner:
   shared partials: `base-task.jinja2` (the shared document skeleton), the
   cross-cutting partials (`run-state.jinja2`, `service-mode.jinja2`,
   `changelog.jinja2`, `provider-tooling.jinja2`, `phasic.jinja2`,
-  `self-dev.jinja2`), and the `chat` taskdef as the zero-config fallback.
+  `self-dev.jinja2`), the `chat` taskdef as the zero-config fallback,
+  `orchestrate` (the platform's Ratchet), and `release`.
   Everything here is generic. Changing a template here means a release of
   this repo.
 - **The dedicated taskdef content repo (`LMER_TASKDEF_REPO`)** — the real

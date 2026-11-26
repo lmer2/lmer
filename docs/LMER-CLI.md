@@ -5,7 +5,7 @@ Python-first CLI for running LMER with a repository target, cloning inside the c
 ## Table of Contents
 
 - [Prerequisites](#prerequisites)
-- [Install Globally](#install-globally)
+- [Installation](#installation)
 - [Environment Variables](#environment-variables)
 - [Canonical Source Declarations (`sources.yaml`)](#canonical-source-declarations-sourcesyaml)
 - [Work-Repo Claude Assets](#work-repo-claude-assets)
@@ -30,18 +30,19 @@ make build
 
 #### uv tool install (recommended)
 
-Two branches are published:
-
-- **`prep-release`** — development branch with the latest features (may be unstable)
-- **`main`** — stable branch; lags behind `prep-release`
+Releases are published to [PyPI](https://pypi.org/project/lmer/). The GitHub
+mirror's `main` branch carries the same released code:
 
 ```bash
-# Latest features (may be unstable)
-uv tool install lmer --from git+https://github.com/lmer2/lmer@prep-release
+# Latest release (recommended)
+uv tool install lmer
 
-# Stable
+# The same, from the mirror's main branch
 uv tool install lmer --from git+https://github.com/lmer2/lmer@main
 ```
+
+The platform's web UI is built from source, so the platform needs a checkout;
+see [PLATFORM-QUICKSTART.md](PLATFORM-QUICKSTART.md).
 
 This installs the `lmer` command globally via uv's tool management. The container image has all rules, task definitions, and hooks baked in — no local checkout needed.
 
@@ -58,7 +59,7 @@ If you authenticate via API key instead, place it in `~/.lmer/.env`:
 ```bash
 mkdir -p ~/.lmer
 cat > ~/.lmer/.env <<'EOF'
-CLAUDE_API_KEY=your-claude-key
+ANTHROPIC_API_KEY=your-anthropic-api-key
 GITLAB_TOKEN=your-token-here
 EOF
 ```
@@ -91,7 +92,7 @@ Example `.env` file:
 ```bash
 GITLAB_TOKEN=your-token-here
 GITLAB_HOST=gitlab.com
-CLAUDE_API_KEY=your-claude-key
+ANTHROPIC_API_KEY=your-anthropic-api-key
 GH_TOKEN=your-github-token
 ```
 
@@ -921,7 +922,7 @@ Prerequisite: a host where plain `lmer chat <repo>` already works (lmer CLI on `
 1. **Install the command on the host** (it runs on the host, so the package must be installed there, not just in the image):
 
    ```bash
-   uv tool install lmer --from git+https://github.com/lmer2/lmer@prep-release
+   uv tool install lmer
    # or, from a local checkout: uv tool install -e lmer --from .
    lmer-slack-listener --help   # confirm it's on PATH
    ```

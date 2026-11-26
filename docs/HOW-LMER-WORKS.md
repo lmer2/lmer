@@ -64,7 +64,8 @@ What the agent gets at start-up, in order:
    them out of your git status).
 2. **A task** — a *taskdef* such as `chat`, `develop`, `review` or
    `release`: step-by-step instructions the agent reads when it types
-   `/start`. Only `chat` ships with lmer; the rest come from your work repo.
+   `/start`. `chat`, `orchestrate` (Ratchet) and `release` ship with lmer;
+   the rest come from your work repo, a taskdef repo or `LMER_TASKDEF_PATHS`.
 3. **Tools** — slash commands (`/gate-commit`, `/gitlab-review`, …),
    helper agents, and the `work` CLI.
 4. **Context about you** — who the human is, how to reach you, what to do
