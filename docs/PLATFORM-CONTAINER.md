@@ -135,6 +135,17 @@ those notes rather than skimming past them: the state dir most likely to carry
 these fields is one that has already served a bare-host platform, which is the
 state dir [the runbook](#prerequisites) asks you to reuse.
 
+A fourth value has the same shape when it names a [local work
+repo](LOCAL-WORK-REPO.md): `work_repo_url` in `config.json`, or
+`LMER_WORK_REPO`, set to a host path instead of a URL. The platform owns that
+repo: its git server, mirror and timesheet writer open it, and each launch
+from in here checks it. Sessions get only the git socket, which is under
+`~/.lmer`. The default, `~/.lmer/work.git`, rides the state mount. When
+`LMER_WORK_REPO` in the helper's environment names a local repo elsewhere,
+the helper mounts it read-write at the same path. When `config.json`'s
+`work_repo_url` names one, the helper prints the same note as for the three
+fields above.
+
 ### Why there is no state-dir environment variable
 
 Adding `LMER_STATE_DIR` would not fix this; it would hide it. The path has
@@ -152,6 +163,7 @@ path, and `HOME` telling the truth, is the whole configuration.
 | `$HOME/.codex`, `$HOME/.pi` | same paths | ro | Same, for the other built-in harnesses. |
 | `$HOME/.ssh`, `$HOME/.gitconfig` | same paths | ro | The platform's own `git` (work-repo mirror over SSH) and the first-run seeding of `~/.lmer/container-home`. |
 | `$SSH_AUTH_SOCK` | same path | rw | Only if you use agent forwarding — see the caveat below. |
+| a [local work repo](LOCAL-WORK-REPO.md) outside `$HOME/.lmer` | same path | rw | Only when `LMER_WORK_REPO` names one; the default `~/.lmer/work.git` is already under the state mount. |
 
 `HOME` is passed as the host's home (`-e HOME=…`), the container runs
 `--user <uid>:<gid>` matching the `BUILD_UID`/`BUILD_GID` the image was

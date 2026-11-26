@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""git ``ext::`` bridge from a session to the platform's local work repo (#726).
+
+Git runs this as the /work remote (``ext::python3 <this> %S``) with the
+service it wants as the last argument. The bridge names that service on the
+platform's git socket and relays stdin and stdout; the platform runs the
+service on the repo. See docs/LOCAL-WORK-REPO.md.
+
+Usage: lmer-work-git [--socket PATH] git-upload-pack|git-receive-pack
+"""
+
+import os
+import socket
+import sys
+import threading
+
+DEFAULT_SOCKET = "/lmer-work-git/git.sock"
+SERVICES = ("git-upload-pack", "git-receive-pack")
+# The platform closing first, as after a refusal it sends before reading the
+# service line: what it sent is still relayed, and git prints its ERR itself.
+_PEER_CLOSED = (BrokenPipeError, ConnectionResetError)
+
+
+def _pump_stdin(conn: socket.socket) -> None:
+    try:
+        while True:
+            chunk = os.read(0, 65536)
+            if not chunk:
+                break
+            conn.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def main(argv: list) -> int:
+    path = DEFAULT_SOCKET
+    if len(argv) >= 2 and argv[0] == "--socket":
+        path, argv = argv[1], argv[2:]
+    if len(argv) != 1 or argv[0] not in SERVICES:
+        print(f"usage: lmer-work-git [--socket PATH] {'|'.join(SERVICES)}", file=sys.stderr)
+        return 2
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        conn.connect(path)
+    except OSError as exc:
+        print(
+            f"lmer-work-git: cannot reach the platform's git socket {path} ({exc}); "
+            "is `lmer platform run` running on the host?",
+            file=sys.stderr,
+        )
+        return 128
+    try:
+        conn.sendall(f"{argv[0]}\n".encode())
+    except _PEER_CLOSED:
+        pass
+    else:
+        threading.Thread(target=_pump_stdin, args=(conn,), daemon=True).start()
+    try:
+        while True:
+            try:
+                chunk = conn.recv(65536)
+            except _PEER_CLOSED:
+                break
+            if not chunk:
+                break
+            os.write(1, chunk)
+    except OSError as exc:
+        print(f"lmer-work-git: connection to {path} failed ({exc})", file=sys.stderr)
+        return 128
+    finally:
+        conn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -20,6 +20,10 @@ from urllib.parse import urlparse
 #: below Maintainer, and the run account should not need that role.
 EVIDENCE_TOKEN_PREFIX = "LMER_CI_BASELINE_TOKEN_"
 
+# clone_and_exec.is_remote_helper_url's pattern, kept in step with that copy
+# like the other host helpers here (tests/test_local_work_repo_sources.py pins it).
+_REMOTE_HELPER_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*::")
+
 #: Refusal notices already printed by :func:`_get_gitlab_token`. One session
 #: credentials many URLs against the same host, so without this the same
 #: diagnostic would repeat once per lookup.
@@ -44,6 +48,9 @@ def _host_from_git_url(url: str) -> str | None:
     """
     url = (url or "").strip()
     if not url:
+        return None
+    # A local work repo (#726): the session's ext:: bridge, or file://.
+    if _REMOTE_HELPER_URL.match(url) or url.lower().startswith("file:"):
         return None
     if "://" in url:
         authority = url.split("://", 1)[1].split("/", 1)[0]

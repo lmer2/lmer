@@ -1,0 +1,2 @@
+added:
+- "Optional local work repo: `lmer work-repo init` creates one, and the platform serves it to sessions, so no hosted remote is needed (docs/LOCAL-WORK-REPO.md)."

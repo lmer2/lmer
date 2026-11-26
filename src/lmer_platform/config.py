@@ -82,6 +82,7 @@ from urllib.parse import urlsplit
 # One definition of the credential scrub, imported rather than reimplemented —
 # the same trade :mod:`lmer_platform.workrepo` makes, and it says why there.
 from lmer_cli.container.clone_and_exec import _scrub_credentials
+from lmer_cli import local_work_repo
 from lmer_cli.runtime import (
     CPUS_HINT,
     MEMORY_HINT,
@@ -1658,9 +1659,27 @@ def load(overrides: Optional[dict] = None) -> PlatformConfig:
             )
         values.update({k: v for k, v in overrides.items() if v is not None})
 
+    values["work_repo_url"] = _host_git_work_repo_url(values.get("work_repo_url"))
     config = _validate(PlatformConfig(**values))
     _seed_gitlab_token_host(config.work_repo_url)
     return config
+
+
+def _host_git_work_repo_url(url: Optional[str]) -> Optional[str]:
+    """A ``~/...`` local work repo (#726) as the ``file://`` URL git can use.
+
+    Only ``~`` spellings, which git cannot expand: an absolute path or
+    ``file://`` URL is kept as written, so the mirror's recorded URL, which it
+    compares on every pass, stays what it was before this change. A malformed
+    value is kept too, and the mirror reports git's own refusal.
+    """
+    if not (url or "").strip().startswith("~"):
+        return url
+    try:
+        path = local_work_repo.local_path(url)
+    except local_work_repo.LocalWorkRepoError:
+        return url
+    return local_work_repo.host_url(path) if path is not None else url
 
 
 def export_assistant_name(config: "PlatformConfig") -> None:

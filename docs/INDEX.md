@@ -131,6 +131,19 @@ Detailed documentation on authentication mechanisms in containerized environment
 
 ---
 
+### [LOCAL-WORK-REPO.md](./LOCAL-WORK-REPO.md)
+**Local work repo**
+
+Optional: a work repo kept as a bare git repository on the platform's host, with no forge:
+- `lmer work-repo init` and pointing `LMER_WORK_REPO` at it
+- How the platform serves it to sessions over a unix socket, and why sessions never see its files
+- What changes with no forge: run-dir citations, declared sources, tokens
+- Limits, and moving to a hosted remote with a plain `git push --mirror`
+
+**Best for**: Getting started without a GitHub or GitLab account, or understanding the trust boundary of a host-local work repo.
+
+---
+
 ### [GATE-FASTPATH.md](./GATE-FASTPATH.md)
 **Gate fast paths**
 

@@ -12,6 +12,7 @@ Python-first CLI for running LMER with a repository target, cloning inside the c
 - [Tasks](#tasks)
 - [Basic Usage](#basic-usage)
   - [Starting Your Task](#starting-your-task)
+- [Local work repo (`lmer work-repo init`)](#local-work-repo-lmer-work-repo-init)
 - [Building the Container Image](#building-the-container-image)
 - [Command-Line Options](#command-line-options)
   - [Startup presets (`--preset` / `LMER_<TASK>_PRESET` / `LMER_PRESET`)](#startup-presets---preset--lmer_preset)
@@ -103,7 +104,7 @@ GH_TOKEN=your-github-token
 
 The following environment variables control LMER behavior:
 
-- **`LMER_WORK_REPO`** - **Required.** Git URL of the work repo where lmer persists worklogs, gate-check results, and per-project notes across sessions. Must be a remote URL (SSH or HTTPS) the container can clone, pull from, and push to — a local-filesystem path won't work because the in-container `work` CLI actively syncs via `git fetch`/`pull`/`push`. Typically a small private repo on whatever git host you're already using.
+- **`LMER_WORK_REPO`** - **Required.** The work repo where lmer persists worklogs, gate-check results, and per-project notes across sessions. Usually a remote URL (SSH or HTTPS) the container can clone, pull from, and push to. Optionally, for setups without a hosted remote, a **local work repo**: a bare repository on this host, given as an absolute path, `~/...` or `file:///...` and created with [`lmer work-repo init`](#local-work-repo-lmer-work-repo-init). The platform owns a local work repo and serves it to sessions over a unix socket. A session gets only that socket, mounted read-only at `/lmer-work-git`, and receives `LMER_WORK_REPO=ext::python3 /Agents/global/libexec/lmer-work-git %S`. A launch with a local work repo is refused (exit 2) when the path does not exist or is not a bare repository, when `lmer platform run` is not serving it, or when the platform serves a different repo; nothing is created. A relative path is refused. A hosted URL is unaffected by all of this. See [LOCAL-WORK-REPO.md](./LOCAL-WORK-REPO.md).
 
 - **`LMER_WORK_REPO_TOKEN`** - Provider-agnostic token used to authenticate against the work repo. Highest-priority lookup for work-repo clones, so it isolates the work-repo credential from per-host target-repo tokens. Works for GitLab, GitHub, and self-hosted hosts. When set, lmer resolves an `LMER_WORK_REPO=git@host:…` URL to HTTPS authentication; immediately before the container clone, the token moves into a mode-`0600` session credential file and Git receives only the clean HTTPS URL. The legacy `GITLAB_TOKEN_worklog` is still honored as a fallback for existing setups.
 
@@ -143,7 +144,7 @@ The following environment variables control LMER behavior:
 
 - **`GITLAB_TOKEN`** / **`GITLAB_TOKEN_<sanitized_host>`** - Per-host or generic API token used to authenticate against GitLab hosts (also used by the legacy URL-token-injection path for target repos). Hostname suffix is lowercased, with each dot replaced by `_` and each hyphen by `__` — e.g. `git.example.com` → `GITLAB_TOKEN_git_example_com`, `git-example.com` → `GITLAB_TOKEN_git__example_com`. A hyphenated host's old single-underscore name is refused with a one-time notice naming the new one (see [AUTHENTICATION.md](./AUTHENTICATION.md)). The per-host form applies to exactly the host it names. The **generic** `GITLAB_TOKEN` is the last resort and applies only to the host that issued it: `LMER_GITLAB_TOKEN_HOST` when set, otherwise the host in `LMER_WORK_REPO`. For any other host — and for every host when neither is available — the generic token is **not** used and lmer prints a one-time notice to stderr naming the refused host; clone that repo anonymously or give it its own `GITLAB_TOKEN_<sanitized_host>`. Per-host lookups and the GitHub-family `GH_TOKEN`/`GITHUB_TOKEN` fallbacks are unaffected by this scoping.
 
-- **`LMER_GITLAB_TOKEN_HOST`** - Bare hostname (e.g. `git.example.com`, matched case-insensitively) naming the host the generic `GITLAB_TOKEN` was issued for. Only that host gets the generic token; every other host falls through to "no token" with a one-time stderr notice, which is what keeps a GitLab PAT out of `github.com` (and any other third-party) clone URLs. When unset, the issuing host defaults to the host in `LMER_WORK_REPO`, so a single-host setup needs no configuration. Set it explicitly when the generic token belongs to a host other than the work-repo host. Forwarded into the container, where the same rule governs in-container clones.
+- **`LMER_GITLAB_TOKEN_HOST`** - Bare hostname (e.g. `git.example.com`, matched case-insensitively) naming the host the generic `GITLAB_TOKEN` was issued for. Only that host gets the generic token; every other host falls through to "no token" with a one-time stderr notice, which is what keeps a GitLab PAT out of `github.com` (and any other third-party) clone URLs. When unset, the issuing host defaults to the host in `LMER_WORK_REPO`, so a single-host setup needs no configuration. A local work repo has no host, so with one the generic token is used only once this variable names its host. Set it explicitly when the generic token belongs to a host other than the work-repo host. Forwarded into the container, where the same rule governs in-container clones.
 
 - **`GH_TOKEN`** / **`GITHUB_TOKEN`** - Tokens used for GitHub hosts (`github.com`, `*.github.com`, `*.ghe.com`). `GH_TOKEN` takes priority over `GITHUB_TOKEN`. Either is consulted only after a more-specific per-host `GITLAB_TOKEN_<host>` is checked.
 
@@ -1038,6 +1039,16 @@ container's name, `lmer-<run slug>-<suffix>`, which the launch and the detach
 notice print. A stopped CLI container is never
 removed automatically: follow it, or run `<runtime> rm <container>`. See
 [CONTAINER-LIFECYCLE.md](./CONTAINER-LIFECYCLE.md).
+
+### Local work repo (`lmer work-repo init`)
+
+Optional, for setups without a hosted remote. `lmer work-repo init [PATH]` creates a bare work repo on this host (default `~/.lmer/work.git`) for `LMER_WORK_REPO` to point at, and prints the `.env` line to add instead of editing `.env`. `lmer platform run` then serves it to sessions.
+
+- Accepts an absolute path, `~/...` or `file:///...`; refuses a URL, a relative path, `~user/...`, and a path containing `:` or `,`.
+- Sets `receive.fsckObjects=true` and `transfer.fsckObjects=true`, so every object a session pushes is checked before the platform accepts it, and `receive.denyNonFastForwards=true`, so no push force-moves a branch (the default branch can't be deleted either; another branch can be deleted and re-created, and a tag moved). The platform's server also forces these on every connection. Removes git's sample hooks and makes the directory mode `0700`.
+- Re-running it on an existing bare repo re-applies those settings and keeps its history and your hooks; a non-empty directory that is not a bare repo is refused.
+
+The socket, the trust boundary, limits and migration to a hosted remote: [LOCAL-WORK-REPO.md](./LOCAL-WORK-REPO.md).
 
 ### Building the Container Image
 
