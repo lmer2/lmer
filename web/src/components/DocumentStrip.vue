@@ -3,6 +3,8 @@
 // docs/RUN-DOCUMENTS.md describes the behaviour; the shape was approved with the
 // operator: a wrapping grid where there is room, one swipeable row on a phone,
 // unseen ones marked, and an ✕ that hides a document from this list only.
+// Issue 724: "clear" is for documents the operator is done with, and the strip
+// takes no space at all while nothing is shown.
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { mdiClose, mdiPaperclip } from '@mdi/js'
 
@@ -36,7 +38,7 @@ let timer = null
 let resize = null
 
 const unseen = computed(() => documents.value.filter((row) => !row.seen).length)
-const visible = computed(() => documents.value.length > 0 || hidden.value.length > 0)
+const visible = computed(() => documents.value.length > 0)
 
 let requestToken = 0
 
@@ -87,6 +89,20 @@ async function hide(row) {
   } finally {
     await refresh()
   }
+}
+
+async function clear(rows) {
+  const gone = new Set(rows.map((row) => `${row.session}/${row.name}`))
+  const kept = (list) => list.filter((row) => !gone.has(`${row.session}/${row.name}`))
+  documents.value = kept(documents.value)
+  hidden.value = kept(hidden.value)
+  const results = await Promise.allSettled(
+    rows.map((row) => markSessionDocument(row.session, row.name, { cleared: row.version })),
+  )
+  await refresh()
+  const failed = results.filter((result) => result.status === 'rejected')
+  // After the refresh, which would otherwise clear the line: the rows are back.
+  if (failed.length) error.value = `could not clear ${failed.length} document(s): ${failed[0].reason?.message || 'error'}`
 }
 
 async function showAgain(row) {
@@ -180,6 +196,12 @@ defineExpose({ refresh })
       <button v-if="hidden.length" type="button" class="strip-link" @click="showHidden = !showHidden">
         hidden ({{ hidden.length }})
       </button>
+      <button
+        type="button"
+        class="strip-link"
+        :aria-label="`clear all documents from ${owner}`"
+        @click="clear([...documents, ...hidden])"
+      >clear all</button>
       <span v-if="error" class="text-error">{{ error }}</span>
     </div>
     <ul v-if="showHidden && hidden.length" class="hidden-list text-body-small" aria-label="hidden documents">
@@ -187,6 +209,7 @@ defineExpose({ refresh })
         <v-icon :icon="iconFor(row.name, row.kind)" size="16" class="me-1" />
         <span class="doc-name">{{ row.name }}</span>
         <button type="button" class="strip-link ms-2" @click="showAgain(row)">show again</button>
+        <button type="button" class="strip-link ms-3" :aria-label="`clear ${row.name}`" @click="clear([row])">clear</button>
       </li>
     </ul>
   </section>

@@ -181,11 +181,19 @@ def test_dependency_set_is_minimal():
       src/documentHighlight.js, pinned exactly, loaded only with the viewer's
       chunk (asserted in tests/test_platform_web_bundle.py). Its output is escaped
       spans that Markdown.vue still sanitises, admitting only its class names.
+    - mermaid — charts in the documents a run offers (issue 724), which human-focused
+      specs depend on. Pinned exactly; the honest cost is about a hundred
+      transitive packages (d3, dagre, cytoscape, elk, katex among them), paid only
+      by a viewer whose document holds a chart: it is its own chunk, imported on
+      first use (asserted in tests/test_platform_web_bundle.py). Drawn with the
+      strict security level and shown as an image, so nothing it emits runs or
+      fetches in the page (src/mermaid.js). Writing a flowchart layout by hand was
+      the alternative, and it would cover one diagram type of the many specs use.
     """
     payload = json.loads((WEB / "package.json").read_text(encoding="utf-8"))
     assert set(payload["dependencies"]) == {
         "vue", "vuetify", "@mdi/js", "@xterm/xterm", "@xterm/addon-fit",
-        "markdown-it", "dompurify", "d3-force", "highlight.js",
+        "markdown-it", "dompurify", "d3-force", "highlight.js", "mermaid",
     }
     assert set(payload["devDependencies"]) == {
         "@vitejs/plugin-vue", "vite", "vite-plugin-vuetify",

@@ -158,6 +158,21 @@ def test_a_recovery_arriving_later_keeps_every_turn_where_a_pane_saw_it():
     assert _blips(second) == [True, False, True, False]
 
 
+def test_each_half_of_a_blip_names_the_other():
+    # #724: a pane that drew the retry note before the recovery arrived uses this
+    # to draw the recovery too, instead of reading as an outage until it reloads.
+    events = [
+        _health(1, FAIL, "2026-11-11T12:00:00Z"),
+        _event(2, channel="agent", text="working", at="2026-11-11T12:00:10Z"),
+        _health(3, OK, "2026-11-11T12:00:30Z"),
+    ]
+    turns, _ = transcripts._comms_turns(events, "s")
+    retry, working, recovery = (t.to_dict() for t in turns)
+    assert retry["blip_of"] == recovery["id"]
+    assert recovery["blip_of"] == retry["id"]
+    assert "blip_of" not in working
+
+
 def test_an_outage_that_lasted_stays_in_history():
     events = [_health(1, FAIL, "2026-11-11T12:00:00Z"), _health(2, OK, "2026-11-11T12:01:01Z")]
     turns, _ = transcripts._comms_turns(events, "s")

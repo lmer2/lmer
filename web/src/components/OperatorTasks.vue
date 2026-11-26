@@ -10,7 +10,6 @@ const honoured = new Map()
 // space until there is something to do. Collapsed to its one header line, it
 // still reads as the sitrep, and that choice is remembered per project.
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { useDisplay } from 'vuetify'
 import {
   mdiCheck,
   mdiChevronDown,
@@ -60,7 +59,6 @@ const ICONS = {
   other: mdiFormatListChecks,
 }
 
-const { mobile } = useDisplay()
 const tasks = ref([])
 const problem = ref(null)
 const openId = ref(null)
@@ -234,7 +232,7 @@ defineExpose({ collapsed, tasks })
             <v-icon :icon="ICONS[task.kind] || ICONS.other" size="18" class="tasks-icon" />
             <div class="task-text">
               <span class="task-title">{{ task.title }}</span>
-              <span v-if="!mobile && meta(task)" class="task-meta text-medium-emphasis">{{ meta(task) }}</span>
+              <span v-if="meta(task)" class="task-meta text-medium-emphasis">{{ meta(task) }}</span>
             </div>
             <v-btn :icon="openId === task.id ? mdiChevronUp : mdiChevronDown" variant="text" size="small" density="comfortable"
               :aria-label="`${openId === task.id ? 'hide' : 'show'} details of ${task.title}`"
@@ -243,7 +241,6 @@ defineExpose({ collapsed, tasks })
               :aria-label="`done: ${task.title}`" @click="done(task)">done</v-btn>
           </div>
           <div v-if="openId === task.id" class="task-body">
-            <p v-if="mobile && meta(task)" class="task-meta text-medium-emphasis mb-1">{{ meta(task) }}</p>
             <Markdown v-if="task.description" :text="task.description" class="text-body-medium mb-2" />
             <div class="task-reply">
               <v-text-field v-model="notes[task.id]" :label="`note to ${assistantName} (optional)`" density="compact"
@@ -327,12 +324,17 @@ defineExpose({ collapsed, tasks })
   flex: 1;
   min-width: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 8px;
+  column-gap: 8px;
   overflow: hidden;
 }
+/* The title is what identifies a task (issue 724). Title and state share the line
+   when both fit; otherwise the state wraps under the title, and the two line
+   heights add up to the row's own 36px of content, so it never grows. */
 .task-title {
   font-weight: 500;
+  line-height: 20px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -340,7 +342,11 @@ defineExpose({ collapsed, tasks })
 }
 .task-meta {
   font-size: .8125rem;
+  line-height: 16px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 .task-body {
   padding: 4px 10px 10px 36px;

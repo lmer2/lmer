@@ -41,3 +41,16 @@ export function isOpen(doc, place) {
   return Boolean(viewer.doc && doc && viewer.place === place
     && viewer.doc.session === doc.session && viewer.doc.name === doc.name && viewer.doc.from === doc.from)
 }
+
+// Where a run's document goes (issue 724). Beside the run where the content
+// column holds both (the run keeps 420px, the viewer 480px); in the run view's
+// place where it does not — the centre band, or Ratchet's drawer open beside a
+// desktop window; over the window on a phone. Decided by the measured width, not
+// by the band toggle: a narrow window squeezes the same way.
+export const SIDE_BY_SIDE_PX = 900
+
+export function runDocumentLayout({ open, mobile, width }) {
+  if (!open) return null
+  if (mobile) return 'screen'
+  return width >= SIDE_BY_SIDE_PX ? 'side' : 'in-place'
+}

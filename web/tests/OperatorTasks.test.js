@@ -289,3 +289,25 @@ it('shows no chip when nothing is waiting', async () => {
   await flushPromises()
   expect(wrapper.find('.task-chip').exists()).toBe(false)
 })
+
+// #724: the title identifies a task, so the state follows it in the row at every
+// width (a phone used to drop the state from the row) and is never repeated in
+// the expanded body. Which line it lands on is layout, measured by the browser
+// probe web/tests/browser/small_followups.py rather than here.
+it('keeps the state in the row after the title, on a phone too, and not again in the body', async () => {
+  const width = window.innerWidth
+  window.innerWidth = 390
+  window.dispatchEvent(new Event('resize'))
+  try {
+    strip()
+    await flushPromises()
+    const text = wrapper.findAll('.task-text')[0]
+    expect(text.findAll(':scope > span').map(node => node.classes()[0])).toEqual(['task-title', 'task-meta'])
+    expect(text.get('.task-meta').text()).toContain('reviewed · green')
+    await button(`show details of ${TASKS[0].title}`).trigger('click')
+    expect(wrapper.get('.task-body').find('.task-meta').exists()).toBe(false)
+  } finally {
+    window.innerWidth = width
+    window.dispatchEvent(new Event('resize'))
+  }
+})

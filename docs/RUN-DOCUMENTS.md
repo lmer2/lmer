@@ -57,15 +57,38 @@ Layout constants (folder names, name rule, limits) live in
     dot, "new ·", a tinted border. The heading counts them ("· 3 new").
   - **✕** hides that version from your list without deleting anything. If the run
     offers a changed version, it comes back as unseen. "hidden (N)" lists hidden
-    documents with "show again".
-  - Seen and hidden are kept by the platform, so they hold across devices.
-  - A run that offers nothing shows no strip at all.
+    documents with "show again" and "clear".
+  - **Clear** is for a document you are done with: that version leaves the strip
+    and the hidden list, and only a changed version brings it back (as new).
+    "clear all" under the cards clears every document in the strip, hidden ones
+    included. Nothing is deleted from the run's store.
+  - Seen, hidden and cleared are kept by the platform, so they hold across devices.
+  - A run that offers nothing, or whose documents are all hidden or cleared, shows
+    no strip at all. A document offered after that brings the strip back.
   - The strip refreshes every 15 s while the page is visible, and on focus.
 - **The viewer** opens beside the run on a wide screen (Vuetify's non-mobile
-  breakpoint, where the run list is a permanent drawer). Otherwise it opens over
-  the run with a back arrow, and the browser's back gesture closes it. In Ratchet's
-  drawer it opens inside the drawer. Opening a document marks that version seen.
+  breakpoint, where the run list is a permanent drawer) when the content column
+  holds both: 420px for the run and 480px for the document. Where it does not —
+  the centre band, or Ratchet's drawer open beside a desktop window — the
+  document takes the run view's place, and closing it gives the run view back.
+  The width is measured, so a narrow window and the band behave alike. On a
+  phone it opens over the run with a back arrow, and the browser's back gesture
+  closes it. In Ratchet's drawer it opens inside the drawer. Opening a document
+  marks that version seen.
   - Markdown (`.md`, `.markdown`) is rendered, with a rendered/source switch.
+    Raw HTML is never rendered. HTML comments (`<!-- … -->`) are left out of
+    the rendered view, so a stamp line does not show; the source view, fences
+    and code spans keep them. As in HTML, a comment ends at its first `-->`, so
+    a fence inside a comment is hidden too.
+  - A ```` ```mermaid ```` block is drawn as a chart in the rendered view; the
+    source view keeps the text. The chart is an image of mermaid's SVG (strict
+    security level, the app's light or dark theme, a document's `%%{init}%%`
+    cannot change the theme or security settings), so nothing in the finished
+    chart runs or fetches. While drawing, mermaid loads an image a node names; the
+    page's image policy (`img-src 'self' data: blob:` in `index.html`) refuses any
+    other origin, so at most a same-origin GET is made. Its copy button copies the chart's source. A chart wider than the pane scrolls sideways in its box. A
+    block that does not parse keeps its source with a one-line note. mermaid is
+    downloaded the first time a document holds such a block.
   - Code is one highlighted block with line numbers, by extension: py, js/mjs/cjs,
     ts, vue/html/xml/svg, json, yaml/yml, toml/ini/cfg/conf, sh/bash, sql,
     diff/patch, css, go, rs, Dockerfile, md.
@@ -111,7 +134,7 @@ Same guard as `GET /api/sessions/{id}/uploads/{name}`.
 |---|---|
 | `GET /api/sessions/{id}/documents` | The run's strip: `{documents, hidden, hidden_count}`. Each row: `session, name, bytes, changed, version, kind, seen, hidden`. |
 | `GET /api/sessions/{id}/documents/{name}` | One document from that session's own store. |
-| `POST /api/sessions/{id}/documents/{name}/marks` | `{seen: version}`, `{hidden: version}` or `{hidden: null}`. |
+| `POST /api/sessions/{id}/documents/{name}/marks` | `{seen: version}`, `{hidden: version}`, `{hidden: null}` or `{cleared: version}`. A cleared version is in neither `documents` nor `hidden`. |
 
 `version` is `"<size>-<mtime_ns>-<inode>-<ctime_ns>"`. An offer is a rename, so it
 gets a new inode, and a session that swaps the content and puts the mtime back

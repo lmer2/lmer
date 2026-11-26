@@ -1214,9 +1214,10 @@ panel. Notes from connectors older than this rule carry no `connector_state`;
 on read, such a failing note whose recovery on the same channel and direction
 came within 60 seconds is served with `blip: true` along with that recovery,
 and the pane does not draw either. They stay in place, so positions a live pane
-polls by never move, and a note a pane drew before its recovery arrived stays
-drawn until the pane reloads. The journal keeps both. Stamped notes are never
-blips.
+polls by never move. Each carries `blip_of`, the id of the other half: a pane
+that drew the retry note before its recovery arrived draws the recovery too,
+and a pane that re-reads the pair withdraws both. The journal keeps both.
+Stamped notes are never blips.
 
 **Limits stated plainly.** The matrix connector speaks the client-server API
 as a bot account. It handles an end-to-end encrypted room only when it acts as
