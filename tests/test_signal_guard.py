@@ -410,6 +410,9 @@ class TestPatternsMatchRealCommands:
         # And the bare form, which carries no verb at all, is still a milestone.
         assert _is_signal('lmer-signal "the MR is up"')
         assert not _is_signal("lmer-signal thread open #a-channel")
+        # Offering a document (#702) reports nothing either.
+        assert not _is_signal("lmer-signal offer spec.md plan.md")
+        assert not _is_signal("lmer-signal withdraw plan.md")
 
     def test_the_completion_status_value_is_a_real_choice(self):
         # The row matches `--status=complete` specifically, so the *value* has to

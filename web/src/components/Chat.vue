@@ -123,6 +123,7 @@ import { assistantName } from '../ratchet.js'
 // Send Privately (issue 510). Static: too small to earn a chunk of its own, and
 // mounted only while open, so its text exists only then.
 import PrivateSend from './PrivateSend.vue'
+import AttachmentCards from './AttachmentCards.vue'
 // The optional sketch phase (issue 246, slice 2). Its own chunk, like the
 // renderer and the terminal: it is a canvas and three tools that most sends
 // never open, and the fleet view must not pay for it on first paint.
@@ -1673,6 +1674,14 @@ defineExpose({ total: shown, canLoadEarlier, loadEarlier, composerOpen: computed
               >
             </template>
           </div>
+
+          <!-- What the message carried on the bus (issue 702): every speaker's,
+               openable in the document viewer. -->
+          <AttachmentCards
+            v-if="message.attachments?.length"
+            :attachments="message.attachments"
+            :place="assistantHistory ? 'assistant' : 'run'"
+          />
 
           <!-- Tools are collapsed to a line each: name, what it acted on, and
                whether it failed. A wall of JSON is what the terminal is for.

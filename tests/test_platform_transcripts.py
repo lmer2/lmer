@@ -35,11 +35,12 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from lmer_cli import user_harnesses
-from lmer_platform import api, registry, runs, spawn, store, transcripts
+from lmer_platform import api, registry, runs, spawn, store, transcripts, uploads
 from lmer_platform import config as cfg
 from tests.conftest import denied_read, strip_lmer_env
 
@@ -4365,3 +4366,38 @@ def test_a_uuid_named_file_without_a_child_dir_is_the_parents(platform_root):
     parent = plant_parent("s-kids7")
     (transcripts.session_transcript_dir("s-kids7") / "claude" / ".lmer-children").mkdir()
     assert [s.path for s in transcripts.locate_sources("s-kids7")] == [parent]
+
+
+# --- attachments at their message (issue #702) -------------------------------
+
+def _comms_event(cursor, record):
+    return SimpleNamespace(cursor=cursor, message=record)
+
+
+def test_a_bus_records_attachments_reach_its_message():
+    record = {
+        "id": "s:000003", "kind": "message", "text": "mockups attached", "at": "2026-11-13T10:00:00Z",
+        "source": {"channel": "agent"},
+        "attachments": [
+            {"name": "strip.png", "bytes": 2048, "media_type": "image/png",
+             "path": f"{uploads.CONTAINER_UPLOADS_DIR}/20261113-100000-strip.png"},
+            {"name": "notes.md", "bytes": 10, "media_type": "text/markdown",
+             "path": "/somewhere/else/notes.md"},
+            {"name": "private.txt", "path": f"{uploads.CONTAINER_UPLOADS_DIR}/.lmer-private"},
+            {"no": "name"},
+        ],
+    }
+    turns, _ = transcripts._comms_turns([_comms_event(1, record)], "sess-1")
+    (turn,) = turns
+    assert turn.to_dict()["attachments"] == [
+        {"name": "strip.png", "stored": "20261113-100000-strip.png", "bytes": 2048,
+         "media_type": "image/png", "session": "sess-1"},
+        {"name": "notes.md", "stored": None, "bytes": 10, "media_type": "text/markdown", "session": "sess-1"},
+        {"name": "private.txt", "stored": None, "bytes": None, "media_type": None, "session": "sess-1"},
+    ]
+
+
+def test_a_message_without_attachments_serialises_as_before():
+    record = {"id": "s:000004", "kind": "message", "text": "hello", "source": {"channel": "agent"}}
+    turns, _ = transcripts._comms_turns([_comms_event(2, record)], "sess-1")
+    assert "attachments" not in turns[0].to_dict()

@@ -72,6 +72,8 @@ BLOCK_SURFACES = {
     "AnswerBox.vue": {"note"},
     "RunMeta.vue": {"record.description"},
     "OperatorTasks.vue": {"task.description"},
+    # A document a run offers (#702): markdown whole, and code as one fence.
+    "DocumentViewer.vue": {"text", "fenced"},
 }
 
 #: Agent-written text that is deliberately shown as text, and why. Not a list of

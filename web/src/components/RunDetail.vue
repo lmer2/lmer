@@ -10,6 +10,7 @@ import {
   mdiSourceRepository, mdiTextBoxOutline, mdiWeatherSunset,
 } from '@mdi/js'
 import AnswerBox from './AnswerBox.vue'
+import DocumentStrip from './DocumentStrip.vue'
 import AskChannel from './AskChannel.vue'
 import AskHistory from './AskHistory.vue'
 import Chat from './Chat.vue'
@@ -833,6 +834,10 @@ async function forget() {
          alert was the first of two copies of the same paragraph, with the copy that
          has a reply box under it. The label alone stays, because "why am I looking
          at this run" is what the alert is for. -->
+    <!-- What the run offers to be read (issue 702), above the reason it is
+         waiting: a spec waiting for approval sits right over the answer box. -->
+    <DocumentStrip v-if="terminalSession" :session-id="terminalSession" owner="this run" place="run" :now="now" />
+
     <v-alert
       v-if="run.attention"
       :type="run.attention.reason === 'crashed' ? 'error' : 'warning'"

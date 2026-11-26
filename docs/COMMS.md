@@ -881,13 +881,21 @@ lmer-signal ask "<question>" [--option T]... [--timeout S] [--interval S] [--no-
 lmer-signal wait <id> [--timeout S]                 resume a wait
 lmer-signal close <id> [--reason T]                 stop waiting
 lmer-signal list [--open] [--json] [--since SEQ]    the conversation so far
+lmer-signal offer <path>... [--as NAME] | --list    show documents in the run's strip
+lmer-signal withdraw <name>...                      take documents off the strip
 ```
 
 Text may be given positionally, with `--message-file PATH`, or with
 `--stdin` / `-` (prefer the last two for anything with backticks, `$` or
 quotes). `--attach PATH` (repeatable, on `note`/`post`/`ask`) copies a file
 into the session's upload store (`LMER_UPLOADS_DIR`) and references it on the
-record; without a store it is refused.
+record; without a store it is refused. The record's attachments are drawn as cards under
+the message in the chat pane, for every speaker, and open in the document viewer.
+
+`offer` and `withdraw` do not post anything. They copy files into, and remove
+them from, `documents/` in the session's upload store, which the platform shows
+as a strip at the top of the run's view. [RUN-DOCUMENTS.md](RUN-DOCUMENTS.md)
+has the layout, the limits and the safety rules.
 
 The command talks to the supervisor at `http://127.0.0.1:$LMER_FASTAPI_PORT`
 with `LMER_FASTAPI_TOKEN`, both inherited from the supervisor; a standalone

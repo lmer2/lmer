@@ -131,7 +131,7 @@ from . import session_io
 from . import session_threads
 from . import statusline
 from . import transcripts
-from . import uploads, usage_api, usage_live, usage_rollup
+from . import documents, uploads, usage_api, usage_live, usage_rollup
 from .answer import AnswerError, AnswerRequest, answer_run
 from .ask import AskChannelError
 from .uploads import UploadError
@@ -2741,7 +2741,7 @@ def create_app(
     import anyio
     from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
     from fastapi.responses import (
-        FileResponse, JSONResponse, PlainTextResponse, StreamingResponse,
+        FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse,
     )
     from starlette.websockets import WebSocketDisconnect
     from starlette.requests import Request
@@ -2861,6 +2861,7 @@ def create_app(
     from starlette.middleware.gzip import GZipMiddleware
 
     app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.add_middleware(documents.ProtectiveHeaders)
     # Outside compression: a request counts as waiting from the moment it
     # reaches the app until its response starts, compression included.
     app.add_middleware(load.RequestTracker, ledger=in_flight)
@@ -3202,6 +3203,10 @@ def create_app(
             "  POST /api/sessions/{id}/private      Send Privately {text}; 0400\n"
             "                                       file, reply's `reference` only\n"
             "  DELETE /api/sessions/{id}/private/{name}  withdraw an undelivered one\n\n"
+            "Documents a session offers (lmer-signal offer):\n"
+            "  GET  /api/sessions/{id}/documents     the run's strip, with seen/hidden\n"
+            "  GET  /api/sessions/{id}/documents/{name}  one document, as text/plain\n"
+            "  POST /api/sessions/{id}/documents/{name}/marks  {seen|hidden: version}\n\n"
             "Stored host-side and bind-mounted into the container, because the\n"
             "input route types bytes at a PTY and has nowhere for a file. A\n"
             "session started before this existed has no store and is told so.\n\n"
@@ -5332,6 +5337,55 @@ def create_app(
                 "Content-Disposition": f'{disposition}; filename="{stored}"',
             },
         )
+
+    # Documents a session offers (issue #702): docs/RUN-DOCUMENTS.md. Same guard
+    # as the upload read route; the files are worker-written, so text is only
+    # ever served as text/plain and nothing is rendered by the browser itself.
+    @app.get("/api/sessions/{session_id}/documents", dependencies=guard)
+    def session_documents(session_id: str):
+        try:
+            session_io.require_session(session_id)
+            return documents.listing(session_id)
+        except SessionIOError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except documents.DocumentError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/documents/{name}", dependencies=guard)
+    def session_document(session_id: str, name: str):
+        try:
+            session_io.require_session(session_id)
+            raw, content_type, inline = documents.read(session_id, name)
+        except SessionIOError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except documents.DocumentError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        return Response(
+            content=raw,
+            media_type=content_type,
+            headers={
+                **documents.PROTECTIVE_HEADERS,
+                # The name matched the listing rule, so it needs no quoting beyond this.
+                "Content-Disposition": f'{"inline" if inline else "attachment"}; filename="{name}"',
+            },
+        )
+
+    @app.post("/api/sessions/{session_id}/documents/{name}/marks", dependencies=guard)
+    def session_document_marks(session_id: str, name: str, body: object = Body(default=None)):
+        if not isinstance(body, dict) or not ({"seen", "hidden"} & set(body)):
+            raise HTTPException(status_code=400, detail="send {seen: version} or {hidden: version | null}")
+        hidden = body.get("hidden")
+        try:
+            session_io.require_session(session_id)
+            entry = documents.mark(
+                session_id, name, seen=body.get("seen"), hidden=hidden,
+                clear_hidden="hidden" in body and hidden is None,
+            )
+        except SessionIOError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except documents.DocumentError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        return {"name": name, "marks": entry}
 
     # Send Privately (issue #510): the operator's text becomes a 0400 file in the
     # session's own store and the reply carries only a reference line, which the

@@ -732,6 +732,18 @@ def session_run(session_id):
     return row[0] if row else None
 
 
+def sessions_of_run(run_key):
+    """Every session ever bound to *run_key*, including ones that exited cleanly.
+
+    The registry forgets a clean exit; this table does not, which is why the
+    document strip (issue 702) asks it for a run's earlier sessions.
+    """
+    if not enabled() or not run_key:
+        return []
+    with reader() as db:
+        return [row[0] for row in db.execute("SELECT session FROM sessions WHERE run_key=?", (run_key,))]
+
+
 def bind_session(session_id, workspace_id, run_key=None):
     get(workspace_id, active=True)
     with database() as db:

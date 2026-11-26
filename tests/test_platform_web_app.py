@@ -52,6 +52,24 @@ def test_entry_components_are_present():
         assert (WEB / "src" / "components" / name).is_file(), f"missing {name}"
 
 
+_STATEMENT = re.compile(r"^(?:const|let|var|function|async function|class|export )")
+
+
+@pytest.mark.parametrize(
+    "source", [p for p in _text_sources() if p.suffix in {".js", ".vue"}], ids=lambda p: p.name,
+)
+def test_no_statement_sits_among_the_imports(source):
+    """The house rule on imports: they come first, then code."""
+    text = source.read_text(encoding="utf-8")
+    if source.suffix == ".vue":
+        script = re.search(r"<script[^>]*>(.*?)</script>", text, re.S)
+        text = script.group(1) if script else ""
+    lines = text.splitlines()
+    imports = [index for index, line in enumerate(lines) if line.startswith("import ")]
+    early = [line for line in lines[: imports[-1]] if _STATEMENT.match(line)] if imports else []
+    assert early == []
+
+
 # --- self-containedness -----------------------------------------------------
 
 @pytest.mark.parametrize("source", _text_sources(), ids=lambda p: p.name)
@@ -158,11 +176,16 @@ def test_dependency_set_is_minimal():
       was writing the force model by hand. A canvas/WebGL graph library was
       rejected for the opposite reason: it would own its own rendering surface
       and take the theming and the accessibility with it.
+    - highlight.js — syntax highlighting in the viewer for documents a run offers
+      (issue 702). Core build plus the languages registered in
+      src/documentHighlight.js, pinned exactly, loaded only with the viewer's
+      chunk (asserted in tests/test_platform_web_bundle.py). Its output is escaped
+      spans that Markdown.vue still sanitises, admitting only its class names.
     """
     payload = json.loads((WEB / "package.json").read_text(encoding="utf-8"))
     assert set(payload["dependencies"]) == {
         "vue", "vuetify", "@mdi/js", "@xterm/xterm", "@xterm/addon-fit",
-        "markdown-it", "dompurify", "d3-force",
+        "markdown-it", "dompurify", "d3-force", "highlight.js",
     }
     assert set(payload["devDependencies"]) == {
         "@vitejs/plugin-vue", "vite", "vite-plugin-vuetify",
