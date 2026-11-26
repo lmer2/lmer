@@ -166,6 +166,19 @@ class TestPostMessage:
         assert "\n".join(sections) == "\n".join(lines)
         assert body["blocks"][-1]["type"] == "context"
 
+    # Without footer or notice no blocks are sent: plain text, which Slack shows in full.
+    @pytest.mark.parametrize("footer, connection_notice", [
+        ("Sent by run", False), ("Sent by run", True), (None, True),
+    ])
+    @pytest.mark.parametrize("lines", [1, 35], ids=["one section", "split sections"])
+    def test_every_section_block_expands(self, monkeypatch, footer, connection_notice, lines):
+        """#748: without `expand` Slack folds a section behind "Show more" after about two lines."""
+        text = "\n".join(f"{index:04d} " + "x" * 95 for index in range(lines))
+        body = self._posted(monkeypatch, text=text, footer=footer, connection_notice=connection_notice)
+        sections = [block for block in body["blocks"] if block["type"] == "section"]
+        assert len(sections) == (2 if lines > 1 else 1)
+        assert all(block["expand"] is True for block in sections)
+
     def _sections(self, monkeypatch, text):
         body = self._posted(monkeypatch, text=text, footer="Sent by run")
         return [block["text"]["text"] for block in body["blocks"] if block["type"] == "section"]

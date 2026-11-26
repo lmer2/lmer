@@ -1,0 +1,2 @@
+fixed:
+- "Slack: signed thread posts and connection notices set `expand` on their section blocks, so Slack should stop collapsing them behind \"Show more\". Live after the image rebuild and a restart of the Slack connectors, the listener and the platform daemon; confirm on a long thread post."

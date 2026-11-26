@@ -391,7 +391,7 @@ class SlackClient:
             "text": thread_posts.signed(body, footer),
         }
         if connection_notice or footer:
-            blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": part}}
+            blocks = [{"type": "section", "expand": True, "text": {"type": "mrkdwn", "text": part}}
                       for part in _section_texts(body)]
             if connection_notice:
                 blocks[0]["block_id"] = CONNECTION_NOTICE_BLOCK_PREFIX + uuid.uuid4().hex
