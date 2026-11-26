@@ -3319,7 +3319,7 @@ def create_app(
             "Documents a session offers (lmer-signal offer):\n"
             "  GET  /api/sessions/{id}/documents     the run's strip, with seen/hidden\n"
             "  GET  /api/sessions/{id}/documents/{name}  one document, as text/plain\n"
-            "  POST /api/sessions/{id}/documents/{name}/marks  {seen|hidden: version}\n\n"
+            "  POST /api/sessions/{id}/documents/{name}/marks  {seen|hidden|cleared: version}\n\n"
             "Stored host-side and bind-mounted into the container, because the\n"
             "input route types bytes at a PTY and has nowhere for a file. A\n"
             "session started before this existed has no store and is told so.\n\n"
@@ -5538,13 +5538,17 @@ def create_app(
 
     @app.post("/api/sessions/{session_id}/documents/{name}/marks", dependencies=guard)
     def session_document_marks(session_id: str, name: str, body: object = Body(default=None)):
-        if not isinstance(body, dict) or not ({"seen", "hidden"} & set(body)):
-            raise HTTPException(status_code=400, detail="send {seen: version} or {hidden: version | null}")
+        if not isinstance(body, dict) or not ({"seen", "hidden", "cleared"} & set(body)):
+            raise HTTPException(
+                status_code=400, detail="send {seen: version}, {hidden: version | null} or {cleared: version}",
+            )
+        if "cleared" in body and body["cleared"] is None:
+            raise HTTPException(status_code=400, detail="a clear names the version it clears")
         hidden = body.get("hidden")
         try:
             session_io.require_session(session_id)
             entry = documents.mark(
-                session_id, name, seen=body.get("seen"), hidden=hidden,
+                session_id, name, seen=body.get("seen"), hidden=hidden, cleared=body.get("cleared"),
                 clear_hidden="hidden" in body and hidden is None,
             )
         except SessionIOError as exc:

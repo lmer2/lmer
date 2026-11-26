@@ -308,10 +308,14 @@ def test_older_transcript_files_do_not_hide_the_active_session(rig):
 @pytest.mark.parametrize("name", ["claude", "codex", "pi", "canonical"])
 def test_prompt_extraction_is_complete_but_display_stays_capped(name):
     from lmer_platform import transcripts
-    text = "unique prefix " + "x" * 9000
+    # Sized from the display cap, which issue 724 raised for prose; the cut keeps
+    # the beginning.
+    text = "unique prefix " + "x" * (transcripts.MESSAGE_TEXT_LIMIT + 1000)
     record = prompt_record(name, text)
     assert transcripts.prompt_from_record(record) == text
-    assert transcripts.normalise_records([record])[0].truncated is True
+    shown = transcripts.normalise_records([record])[0]
+    assert shown.truncated is True
+    assert shown.text.startswith("unique prefix")
 
 
 def test_subagents_injected_context_and_tool_results_do_not_confirm(rig):

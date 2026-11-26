@@ -343,6 +343,31 @@ def test_show_again_clears_hidden(client):
     assert [row["name"] for row in rows(client)["documents"]] == ["spec.md"]
 
 
+def test_cleared_takes_a_version_off_both_lists_until_it_changes(client):
+    # #724: hidden is reversible from "hidden (N)"; cleared is the operator done
+    # with it, so it is listed nowhere until the run offers a changed version.
+    store_dir = register(FIRST)
+    offer(store_dir, "spec.md", b"one", mtime=1_700_000_000)
+    offer(store_dir, "plan.md", b"plan", mtime=1_700_000_050)
+    listing = rows(client)
+    versions = {row["name"]: row["version"] for row in listing["documents"]}
+    mark(client, "plan.md", {"hidden": versions["plan.md"]})
+    assert mark(client, "plan.md", {"cleared": versions["plan.md"]}).status_code == 200
+    assert mark(client, "spec.md", {"cleared": versions["spec.md"]}).status_code == 200
+    assert rows(client) == {"documents": [], "hidden": [], "hidden_count": 0}
+    assert (store_dir / layout.DOCUMENTS_DIRNAME / "spec.md").exists(), "clearing never deletes"
+    offer(store_dir, "spec.md", b"two!", mtime=1_700_000_100)
+    [row] = rows(client)["documents"]
+    assert row["name"] == "spec.md" and row["seen"] is False
+
+
+@pytest.mark.parametrize("body", [{"cleared": 5}, {"cleared": ""}, {"cleared": "x" * 97}, {"cleared": None}])
+def test_a_malformed_clear_is_refused(client, body):
+    store_dir = register(FIRST)
+    offer(store_dir, "spec.md")
+    assert mark(client, "spec.md", body).status_code == 400
+
+
 def test_marks_live_outside_the_containers_mount(client):
     store_dir = register(FIRST)
     offer(store_dir, "spec.md")

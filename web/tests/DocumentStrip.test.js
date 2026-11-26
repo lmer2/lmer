@@ -97,10 +97,40 @@ it('the ✕ hides a document for that version, and "hidden" lists it to show aga
   expect(markSessionDocument).toHaveBeenLastCalledWith('s-1', 'spec.md', { hidden: null })
 })
 
-it('a strip with everything hidden still offers the way back', async () => {
-  await mountStrip({ documents: [], hidden: [row('spec.md', { hidden: true })], hidden_count: 1 })
-  expect(cards()).toEqual([])
-  expect(document.querySelector('.document-strip').textContent).toContain('hidden (1)')
+// Issue 724: with nothing left to show the strip takes no space, and an offer
+// made afterwards brings it back.
+it('a strip with everything hidden takes no space, and a new offer brings it back', async () => {
+  vi.useFakeTimers()
+  try {
+    await mountStrip({ documents: [], hidden: [row('spec.md', { hidden: true })], hidden_count: 1 })
+    expect(document.querySelector('.document-strip')).toBeNull()
+    fetchSessionDocuments.mockResolvedValue({
+      documents: [row('report.md')], hidden: [row('spec.md', { hidden: true })], hidden_count: 1,
+    })
+    await vi.advanceTimersByTimeAsync(15000)
+    await flushPromises()
+    expect(cards().map((card) => card.querySelector('.doc-name').textContent.trim())).toEqual(['report.md'])
+    expect(document.querySelector('.document-strip').textContent).toContain('hidden (1)')
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('clear takes a hidden document off the list for good, and clear all takes everything', async () => {
+  await mountStrip({ documents: [row('plan.md'), row('goals.md')], hidden: [row('spec.md', { hidden: true })], hidden_count: 1 })
+  fetchSessionDocuments.mockResolvedValue({ documents: [row('plan.md'), row('goals.md')], hidden: [], hidden_count: 0 })
+  ;[...document.querySelectorAll('.strip-link')].find((link) => link.textContent.includes('hidden (1)')).click()
+  await flushPromises()
+  document.querySelector('[aria-label="clear spec.md"]').click()
+  await flushPromises()
+  expect(markSessionDocument).toHaveBeenCalledWith('s-1', 'spec.md', { cleared: '10-7' })
+  expect(document.querySelector('.document-strip').textContent).not.toContain('hidden (')
+  fetchSessionDocuments.mockResolvedValue({ documents: [], hidden: [], hidden_count: 0 })
+  document.querySelector('[aria-label="clear all documents from this run"]').click()
+  await flushPromises()
+  expect(markSessionDocument).toHaveBeenCalledWith('s-1', 'plan.md', { cleared: '10-7' })
+  expect(markSessionDocument).toHaveBeenCalledWith('s-1', 'goals.md', { cleared: '10-8' })
+  expect(document.querySelector('.document-strip')).toBeNull()
 })
 
 it('a session the daemon does not know has an empty strip, not an error', async () => {
@@ -135,4 +165,13 @@ it('a slow answer for an earlier session never lands over the current one', asyn
   release({ documents: [row('alpha.md')], hidden: [], hidden_count: 0 })
   await flushPromises()
   expect(cards().map((card) => card.querySelector('.doc-name').textContent.trim())).toEqual(['beta.md'])
+})
+
+it('a clear the platform refused says so, and the document comes back', async () => {
+  await mountStrip({ documents: [row('spec.md')] })
+  markSessionDocument.mockRejectedValue(new Error('HTTP 500'))
+  document.querySelector('[aria-label="clear all documents from this run"]').click()
+  await flushPromises()
+  expect(cards()).toHaveLength(1)
+  expect(document.querySelector('.document-strip').textContent).toContain('could not clear 1 document(s): HTTP 500')
 })

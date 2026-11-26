@@ -632,9 +632,9 @@ def _conversation(records):
 
     The server's normaliser rather than a description of it: everything that breaks
     the text match happens inside it — a wrapper tag cut out of the middle of an
-    operator turn, a credential shape masked, a turn past ``TEXT_LIMIT`` kept by its
-    tail — and a fixture stating the result by hand would keep passing after that
-    code changed under it.
+    operator turn, a credential shape masked, a turn past ``MESSAGE_TEXT_LIMIT`` cut
+    to its beginning — and a fixture stating the result by hand would keep passing
+    after that code changed under it.
 
     ``seq`` is assigned exactly where :func:`lmer_platform.transcripts.read_messages`
     assigns it, as the index of the turn in the whole run's conversation. That is
@@ -900,17 +900,16 @@ _TYPED_IN_ONE = "two things:\n- rebase on prep-release\n- then push"
 
 
 def _long_paste():
-    """A message longer than the server's per-turn cap, and its head is the point.
+    """A message longer than the server's per-turn cap for prose.
 
-    ``keep="tail"`` is deliberate there (an agent's turn ends with its conclusion),
-    so what the transcript loses from a *pasted* one is the sentence the operator
-    wrote above it. No normalisation can put that back.
+    The cap keeps the beginning (issue 724), so what the transcript loses from a
+    pasted one is its end. No normalisation can put that back.
     """
     from lmer_platform import transcripts
 
-    frames = "\n".join(f"  at frame {index} of the traceback" for index in range(900))
+    frames = "\n".join(f"  at frame {index} of the traceback" for index in range(9000))
     text = f"this is the failure, the interesting part is the top:\n{frames}"
-    assert len(text) > transcripts.TEXT_LIMIT, "the fixture no longer exceeds the cap"
+    assert len(text) > transcripts.MESSAGE_TEXT_LIMIT, "the fixture no longer exceeds the cap"
     return text
 
 
@@ -945,7 +944,7 @@ def _cases():
             ]),
             "pending": [{"text": _NAMING_A_TOKEN, "at": 0, "since": 1}],
         },
-        "kept_by_its_tail": {
+        "kept_by_its_head": {
             "messages": _conversation([
                 working,
                 _operator_turn(_long_paste()),
@@ -1115,8 +1114,9 @@ def _run_probe(script, what):
     if not node:
         require_node_toolchain("no Node available (run `lmer platform setup-ui`)")
 
+    # On stdin: a case past MESSAGE_TEXT_LIMIT is larger than one argv string may be.
     result = subprocess.run(
-        [node, "-e", script], capture_output=True, text=True, timeout=120,
+        [node, "-"], input=script, capture_output=True, text=True, timeout=120,
     )
     assert result.returncode == 0, (
         f"the {what} probe failed:\n{result.stdout}\n{result.stderr}"
@@ -1153,7 +1153,7 @@ def test_the_transcript_really_does_come_back_saying_something_else():
     Three transformations, all deliberate where they live and none of them the
     view's business (:mod:`lmer_platform.transcripts`): a wrapper tag is cut out of
     a user turn wherever it appears, a credential shape is masked, and a turn past
-    the per-turn cap keeps its tail. Each one leaves a transcript copy that is not
+    the per-turn cap keeps its beginning. Each one leaves a transcript copy that is not
     the string that was sent, which is what the exact-text match was measuring.
     """
     cases = _cases()
@@ -1173,11 +1173,12 @@ def test_the_transcript_really_does_come_back_saying_something_else():
         "the read path served a credential; the scrub is what this case is about"
     )
 
-    tail = cases["kept_by_its_tail"]["messages"][1]
-    assert tail["truncated"] is True, "the fixture no longer trips the per-turn cap"
-    assert not tail["text"].startswith("this is the failure"), (
-        "the cap kept the head, so the operator's own sentence survived"
+    head = cases["kept_by_its_head"]["messages"][1]
+    assert head["truncated"] is True, "the fixture no longer trips the per-turn cap"
+    assert head["text"].startswith("this is the failure"), (
+        "the cap no longer keeps the beginning, which issue 724 decided it must"
     )
+    assert head["text"] != _long_paste()
 
     # And the whitespace case differs in whitespace *only*, which is the property
     # that makes it safe to forgive.
@@ -1212,7 +1213,7 @@ def test_a_message_the_transcript_rewrote_keeps_its_bubble_and_this_is_the_cost(
     for case, sent in (
         ("quoted_markup", _QUOTING_MARKUP),
         ("masked_credential", _NAMING_A_TOKEN),
-        ("kept_by_its_tail", _long_paste()),
+        ("kept_by_its_head", _long_paste()),
     ):
         assert settled[case] == [sent], (
             f"{case}: the bubble was dropped for a transcript turn that does not "

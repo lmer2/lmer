@@ -335,7 +335,9 @@ def test_every_view_that_shows_agent_words_renders_them():
     assert re.search(r"<Markdown\s+:text=\"question\.text\"", box), (
         "a live session's question is still raw text"
     )
-    assert re.search(r"<Markdown[^>]*:text=\"message\.text\"", _read(CHAT), re.S), (
+    # Issue 724: a long message is rendered from its opening until expanded, and
+    # `opening` hands back the whole text otherwise.
+    assert re.search(r"<Markdown[^>]*:text=\"opening\(message\)\"", _read(CHAT), re.S), (
         "the conversation is still raw text"
     )
 
@@ -1011,8 +1013,13 @@ def test_the_rendered_html_is_allowlisted_before_it_reaches_v_html():
     """
     text = _read(MARKDOWN)
     path = _render_path()
-    assert "DOMPurify.sanitize(markdown.render(text, { runFiles: lookup }), SANITIZE)" in path, (
+    assert "purify.sanitize(markdown.render(text, { runFiles: lookup }), SANITIZE)" in path, (
         "the sanitiser does not wrap the parser's output"
+    )
+    # Its own instance (issue 724): the class hook below is for this renderer's
+    # output, and on the shared instance it reached what mermaid sanitises.
+    assert "const purify = typeof window === 'undefined' ? DOMPurify : DOMPurify(window)" in path, (
+        "the renderer sanitises with the shared DOMPurify instance, so its hook leaks"
     )
     for key in ("ALLOWED_TAGS", "ALLOWED_ATTR", "ALLOWED_URI_REGEXP"):
         assert key in path, f"the sanitiser has no {key}"
@@ -1050,17 +1057,17 @@ def test_the_rendered_html_is_allowlisted_before_it_reaches_v_html():
     ), "what v-html renders is not the output of one of the three render functions"
     # The document shape (#702): its own parser, sanitised like the others, with
     # only what a highlighter emits added — and `class` cut to its names by a hook.
-    assert "DOMPurify.sanitize(documentMarkdown.render(text), SANITIZE_DOCUMENT)" in path
+    assert "purify.sanitize(documentMarkdown.render(text), SANITIZE_DOCUMENT)" in path
     assert re.search(
         r"const SANITIZE_DOCUMENT = \{\s*\.\.\.SANITIZE,\s*ADD_TAGS: \['span'\],\s*ADD_ATTR: \['class'\],\s*\}",
         path,
     ), "the document allowlist adds more than <span> and class"
-    assert "DOMPurify.addHook('uponSanitizeAttribute'" in path and "HIGHLIGHT_CLASS.test(name)" in path, (
+    assert "purify.addHook('uponSanitizeAttribute'" in path and "HIGHLIGHT_CLASS.test(name)" in path, (
         "class values are not cut down to the highlighter's names"
     )
     assert "html: false" in path[path.index("const documentMarkdown = new MarkdownIt({"):]
     assert (
-        "DOMPurify.sanitize(markdown.renderInline(text, { runFiles: lookup }), "
+        "purify.sanitize(markdown.renderInline(text, { runFiles: lookup }), "
         "SANITIZE_INLINE)"
     ) in path, "the inline shape does not sanitise what its parse produced"
 
@@ -1074,7 +1081,7 @@ def test_the_fallback_when_there_is_no_dom_is_not_the_raw_text():
     showed before they rendered anything.
     """
     path = _render_path()
-    assert "DOMPurify.isSupported" in path, (
+    assert "purify.isSupported" in path, (
         "a DOM-less DOMPurify would pass the parser's output straight through"
     )
     assert "markdown.utils.escapeHtml(text)" in path, (

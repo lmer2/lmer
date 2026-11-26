@@ -586,15 +586,11 @@ def test_the_channel_file_itself_is_left_as_written(platform_root):
     assert leak not in json.dumps(page.to_dict())
 
 
-def test_a_very_long_answer_is_trimmed_like_any_other_turn(platform_root):
-    """The channel allows more characters than one turn is served with.
-
-    ``MAX_ANSWER_CHARS`` is twice ``TEXT_LIMIT``, so a merged answer has to pass
-    through the same truncation as everything else — and keep the same end, since
-    what a person types last is what they concluded.
-    """
-    assert protocol.MAX_ANSWER_CHARS > transcripts.TEXT_LIMIT
-    body = "x" * (transcripts.TEXT_LIMIT + 200) + " the actual decision"
+def test_the_longest_answer_the_channel_allows_is_served_whole(platform_root):
+    """A person's answer is prose under ``MESSAGE_TEXT_LIMIT`` (issue 724), and the
+    channel's own ceiling is far below it, so no answer is ever cut."""
+    assert protocol.MAX_ANSWER_CHARS < transcripts.MESSAGE_TEXT_LIMIT
+    body = "the opening line " + "x" * (protocol.MAX_ANSWER_CHARS - 40) + " the actual decision"
     plant_session("s-long")
     plant_question("s-long", "which branch?", answer=body)
 
@@ -603,9 +599,8 @@ def test_a_very_long_answer_is_trimmed_like_any_other_turn(platform_root):
         if message.role == "user" and message.via == transcripts.ASK_CHANNEL_VIA
     ]
     assert len(merged) == 1
-    assert merged[0].truncated
-    assert len(merged[0].text) <= transcripts.TEXT_LIMIT
-    assert merged[0].text.endswith("the actual decision")
+    assert not merged[0].truncated
+    assert merged[0].text == body
 
 
 # --- the route that serves it -------------------------------------------------
@@ -944,7 +939,7 @@ def test_a_private_stamp_on_a_reference_line_shows_a_bounded_purpose(platform_ro
 
 def test_an_overlong_purpose_on_a_reference_line_is_cut_to_the_writers_cap(platform_root):
     session_id = "s-private-long-raw"
-    plant_rows(session_id, [user_row(_reference(session_id, "Z" * 50000))])
+    plant_rows(session_id, [user_row(_reference(session_id, "Z" * (transcripts.MESSAGE_TEXT_LIMIT + 1000)))])
     [turn] = transcripts.read_messages(session_id, limit=100).messages
     assert turn.truncated
     assert _bounded(turn.private) == "Z" * (uploads.MAX_PURPOSE_CHARS - 1) + "…"
@@ -1620,24 +1615,41 @@ def test_an_undated_copy_prefers_a_dated_turn(platform_root):
     assert [m.comms_kind for m in turns if m.via == transcripts.COMMS_VIA] == ["note"]
 
 
-def test_the_tail_fallback_is_the_inbound_half_only(platform_root):
-    """A dated copy must not reach the tail path: it is the one path that does not
+def test_an_inbound_record_past_the_ceiling_still_hides_its_harness_copy(platform_root):
+    """The head fallback's own case: the relay line is built whole from the record,
+    the harness's copy of it is cut to its beginning, so only the beginnings match.
+    The bus caps a record well under the ceiling, so this is the planted extreme."""
+    session_id = "s-head-inbound"
+    # A distinct ending, so comparing ends instead of beginnings cannot match.
+    body = "the opening the operator wrote " + "z" * (transcripts.MESSAGE_TEXT_LIMIT + 400) + " and its end"
+    record = plant_record(session_id, 1, "message", body, channel="slack", author="tester", ref="t1",
+                          at="2026-07-20T09:00:01Z")
+    line, _tagged = bus.relay_payload(bus.Message.from_dict(record))
+    plant_rows(session_id, [user_row(line, at="2026-07-20T09:00:02.000Z")])
+    turns = transcripts.read_messages(session_id, limit=100).messages
+    assert [m.via for m in turns] == [transcripts.COMMS_VIA], (
+        "the harness's head-cut copy of a long relayed message is shown beside the record"
+    )
+
+
+def test_the_head_fallback_is_the_inbound_half_only(platform_root):
+    """A dated copy must not reach the head path: it is the one path that does not
     bound a claim by the record's time, and confining it is what makes the
     docstring's "never one after it" true by construction rather than by odds.
 
     Both truncation ends matter — the bus refuses over-limit text rather than
-    cutting it, and both sides cut with the same `keep="tail"` — so a change at
-    either end would restore the duplicate silently. This states it."""
-    long = "z" * (transcripts.TEXT_LIMIT + 400)
-    session_id = "s-tail-dated"
+    cutting it, and both sides cut keeping the beginning — so a change at either
+    end would restore the duplicate silently. This states it."""
+    long = "z" * (transcripts.MESSAGE_TEXT_LIMIT + 400)
+    session_id = "s-head-dated"
     plant_rows(session_id, [assistant_row(long, at="2026-07-20T09:00:09.000Z")])
-    # A dated record whose text differs at the head but shares the kept tail.
-    plant_record(session_id, 1, "note", "different start " + long,
+    # A dated record whose text differs at the end but shares the kept beginning.
+    plant_record(session_id, 1, "note", long + " different end",
                  at="2026-07-20T09:00:02Z")
 
     turns = transcripts.read_messages(session_id, limit=100).messages
     assert sum(1 for m in turns if m.via is None) == 1, (
-        "a dated copy claimed a turn later than its own record through the tail path"
+        "a dated copy claimed a turn later than its own record through the head path"
     )
     assert [m.comms_kind for m in turns if m.via == transcripts.COMMS_VIA] == ["note"], (
         "and the record itself is on the page, so the count above means what it says"

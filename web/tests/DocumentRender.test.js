@@ -3,10 +3,11 @@
 // input here is hostile; nothing in the result may be live or fetch anything.
 import { afterEach, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
+import DOMPurify from 'dompurify'
 import hljs from 'highlight.js/lib/core'
 import Markdown from '../src/components/Markdown.vue'
 import { highlight, languageFor } from '../src/documentHighlight.js'
-import { mountPane } from './mount.js'
+import { mountPane, stretch } from './mount.js'
 
 let wrapper
 
@@ -167,4 +168,94 @@ it('the sanitiser holds even when the highlighter returns hostile markup', async
   for (const anchor of root.querySelectorAll('a[href]')) {
     expect(anchor.getAttribute('href')).not.toMatch(/^javascript:/i)
   }
+})
+
+// Issue 724: the class hook is this renderer's own. On the shared DOMPurify
+// instance it also stripped the classes from the SVG mermaid sanitises with that
+// instance, which drew every chart in the document viewer unstyled.
+it('the renderer\'s class rule does not reach anyone else who sanitises', async () => {
+  const rendered = await render('```python\nprint(1)\n```\n\n<b class="evil">x</b>')
+  expect(rendered.querySelector('[class="evil"]')).toBeNull()
+  const svg = DOMPurify.sanitize('<svg><g class="node"><rect class="label-box"></rect></g></svg>',
+    { USE_PROFILES: { svg: true } })
+  expect(svg).toContain('class="node"')
+  expect(svg).toContain('class="label-box"')
+})
+
+// Issue 724 item 7: a document's HTML comments are not shown in the rendered
+// view. Code keeps them, raw HTML stays off, and the chat parser is untouched.
+it('drops HTML comments from a rendered document, wherever they are outside code', async () => {
+  const text = [
+    '<!-- spec-for-approval spec=abc goals=def -->',
+    '# The spec',
+    '',
+    'Before <!-- an inline note --> after.',
+    '',
+    '<!--',
+    'a comment',
+    'over lines',
+    '-->',
+    'The paragraph under it.',
+    '',
+    '```html',
+    '<!-- kept in a fence -->',
+    '```',
+    '',
+    'A span: `<!-- kept in code -->`.',
+    '',
+    '    <!-- kept in indented code -->',
+    '',
+    'An unclosed <!-- stays as text',
+  ].join('\n')
+  const rendered = await render(text)
+  const words = rendered.textContent
+  expect(rendered.firstElementChild.tagName).toBe('H1')
+  for (const gone of ['spec-for-approval', 'an inline note', 'a comment', 'over lines']) {
+    expect(words).not.toContain(gone)
+  }
+  expect(rendered.querySelector('p').textContent).toBe('Before  after.')
+  expect(words).toContain('The paragraph under it.')
+  expect(rendered.querySelector('pre code.language-html').textContent).toContain('<!-- kept in a fence -->')
+  expect([...rendered.querySelectorAll('p code')].map((code) => code.textContent)).toContain('<!-- kept in code -->')
+  expect(words).toContain('<!-- kept in indented code -->')
+  expect(words).toContain('An unclosed <!-- stays as text')
+})
+
+it('a comment hides nothing it could turn into markup, and chat still shows comments as text', async () => {
+  const rendered = await render('<!-- <script>alert(1)</script> -->\n\nBefore <!-- <img src=x onerror=alert(1)> --> <b>bold</b>')
+  expect(rendered.querySelector('script, img, b')).toBeNull()
+  expect(rendered.textContent).toContain('<b>bold</b>')
+  wrapper.unmount()
+  wrapper = mountPane(Markdown, { text: 'Chat <!-- stays --> text' })
+  await flushPromises()
+  expect(wrapper.element.textContent).toContain('<!-- stays -->')
+})
+
+it('a comment ends at its first -->, as in HTML: a commented-out fence is hidden, <!--> is empty', async () => {
+  const rendered = await render(['<!--', '```text', 'private note', '```', '-->', '# Visible', '', 'A <!--> b'].join('\n'))
+  expect(rendered.textContent).not.toContain('private note')
+  expect(rendered.querySelector('pre')).toBeNull()
+  expect(rendered.querySelector('h1')?.textContent).toBe('Visible')
+  expect(rendered.querySelector('p').textContent).toBe('A  b')
+})
+
+// Review of !513: each `<!--` searched the rest of the source, so 80 KB of
+// unclosed openers took about nine seconds. One remembered search makes it linear.
+it('a document full of unclosed comment openers renders in linear time', async () => {
+  const started = performance.now()
+  const rendered = await render('<!--\n'.repeat(40000) + 'tail line')
+  const took = performance.now() - started
+  expect(rendered.textContent).toContain('tail line')
+  expect(took).toBeLessThan(stretch(3000))
+})
+
+// Review of !513, round 2: many openers sharing one `-->` whose line is padded
+// before more text; each opener re-checked the same padded tail (7.9 s at 391 KB).
+it('openers sharing one padded closing line render in linear time too', async () => {
+  const n = 16000
+  const started = performance.now()
+  const rendered = await render('<!--\n'.repeat(n) + '--> ' + ' '.repeat(20 * n) + 'tail')
+  const took = performance.now() - started
+  expect(rendered.textContent).toContain('tail')
+  expect(took).toBeLessThan(stretch(3000))
 })

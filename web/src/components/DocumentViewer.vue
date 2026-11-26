@@ -2,6 +2,7 @@
 // One document, beside the run or over it (issue 702; docs/RUN-DOCUMENTS.md).
 // What is shown follows the type the daemon read off the bytes, never the name.
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useTheme } from 'vuetify'
 import { mdiArrowLeft, mdiClose, mdiDownload } from '@mdi/js'
 
 import { readFileAt } from '../api.js'
@@ -9,6 +10,7 @@ import { highlight, languageFor } from '../documentHighlight.js'
 import { humanBytes, iconFor, kindOf } from '../documentKinds.js'
 import { closeDocument, viewer } from '../documentViewer.js'
 import { ago } from '../format.js'
+import { drawCharts } from '../mermaid.js'
 import CopyButton from './CopyButton.vue'
 
 const Markdown = defineAsyncComponent(() => import('./Markdown.vue'))
@@ -25,6 +27,9 @@ const props = defineProps({
 const MAX_SHOW_BYTES = 2 * 1024 * 1024
 // The control characters no text file carries, as lmer_platform.uploads decides it.
 const CONTROL = /[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/
+
+const theme = useTheme()
+const dark = computed(() => Boolean(theme.global.current.value.dark))
 
 const state = ref('idle')
 const text = ref('')
@@ -114,6 +119,12 @@ async function load(current) {
       ? 'This document is no longer offered: the run withdrew or replaced it.'
       : `It could not be read: ${exc.message}`
   }
+}
+
+// Mermaid blocks become charts in the rendered view. A theme change re-renders
+// the document (keyed below), so the charts are drawn again in the new colours.
+function onRendered(element) {
+  if (element) drawCharts(element, { dark: dark.value })
 }
 
 function close() {
@@ -230,7 +241,8 @@ onBeforeUnmount(() => {
       <img v-else-if="state === 'image'" :src="imageUrl" :alt="doc.name" class="viewer-image">
       <template v-else-if="state === 'text'">
         <pre v-if="isMarkdown && showSource" class="viewer-plain">{{ text }}</pre>
-        <Markdown v-else-if="isMarkdown" :text="text" document :highlight="highlight" class="viewer-markdown" />
+        <Markdown v-else-if="isMarkdown" :key="dark ? 'dark' : 'light'" :text="text" document :highlight="highlight"
+          class="viewer-markdown" @rendered="onRendered" />
         <div v-else-if="isCode" class="viewer-code">
           <pre class="viewer-gutter" aria-hidden="true">{{ gutter }}</pre>
           <Markdown :text="fenced" document :highlight="highlight" class="viewer-fence" />
@@ -313,6 +325,26 @@ onBeforeUnmount(() => {
 .viewer-markdown :deep(h1) { font-size: 1.5rem; margin: 0.6em 0 0.4em; }
 .viewer-markdown :deep(h2) { font-size: 1.25rem; margin: 1em 0 0.3em; }
 .viewer-markdown :deep(h3) { font-size: 1.08rem; margin: 0.9em 0 0.3em; }
+/* A chart wider than the pane scrolls inside its own box; a narrower one keeps
+   its drawn size rather than being stretched. */
+.viewer-markdown :deep(.mermaid-chart) {
+  overflow-x: auto;
+  margin: 12px 0;
+  padding: 8px;
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-radius: 6px;
+}
+.viewer-markdown :deep(.mermaid-chart img) {
+  display: block;
+  max-width: none;
+  height: auto;
+  margin: 0 auto;
+}
+.viewer-markdown :deep(.mermaid-note) {
+  font-size: 0.8125rem;
+  opacity: 0.75;
+  margin: 4px 0 12px;
+}
 /* The header's copy button copies the whole file; the fence's own is redundant. */
 .viewer-fence :deep(.code-copy) {
   display: none;

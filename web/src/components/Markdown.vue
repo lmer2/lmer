@@ -133,6 +133,63 @@ const documentMarkdown = new MarkdownIt({
   highlight: (code, language) => (activeHighlight ? activeHighlight(code, language) : ''),
 })
 
+// HTML comments in a document (issue 724). `html: false` escapes them, so a run's
+// stamp line `<!-- spec-for-approval … -->` opened the page as a paragraph of
+// punctuation. Dropped here at block and inline level, and only here: the rules
+// emit no token at all, so nothing in a comment can become markup, and they run
+// after the fence, indented-code and backtick rules, so a comment in code stays
+// code. A comment ends at the first `-->`, as in HTML and CommonMark, and `<!-->`
+// is an empty one. The source view and the chat parser are untouched.
+
+// The next `-->` at or after `from`, remembered on the parser state: queries only
+// move forward, so a document full of unclosed `<!--` costs one search, not one
+// per opener (review of !513: 80 KB of them took nine seconds).
+function nextCommentClose(state, from) {
+  const known = state.lmerCommentClose
+  if (known && from >= known.from && (known.at < 0 || known.at >= from)) return known.at
+  const at = state.src.indexOf('-->', from)
+  state.lmerCommentClose = { from, at }
+  return at
+}
+
+// Where a close sits and whether text follows it on its line depend on the close
+// alone, so they are worked out once per close: many openers sharing one `-->`
+// with a long padded tail otherwise trimmed that tail once each (review of !513).
+function commentCloseLine(state, close) {
+  const known = state.lmerCommentLine
+  if (known && known.close === close) return known
+  let line = 0
+  let last = state.lineMax - 1
+  while (line < last) {
+    const middle = (line + last) >> 1
+    if (state.eMarks[middle] < close) line = middle + 1
+    else last = middle
+  }
+  // Text after the comment on its closing line makes the whole thing a paragraph,
+  // where the inline rule below takes the comment out.
+  const trailing = /\S/.test(state.src.slice(close + 3, state.eMarks[line]))
+  state.lmerCommentLine = { close, line, trailing }
+  return state.lmerCommentLine
+}
+
+documentMarkdown.block.ruler.before('html_block', 'document_comment', (state, startLine, endLine, silent) => {
+  const start = state.bMarks[startLine] + state.tShift[startLine]
+  if (state.sCount[startLine] - state.blkIndent >= 4 || !state.src.startsWith('<!--', start)) return false
+  const close = nextCommentClose(state, start + 2)
+  if (close < 0 || close > state.eMarks[endLine - 1]) return false
+  const { line, trailing } = commentCloseLine(state, close)
+  if (trailing || line < startLine) return false
+  if (!silent) state.line = line + 1
+  return true
+}, { alt: ['paragraph', 'reference', 'blockquote'] })
+documentMarkdown.inline.ruler.before('html_inline', 'document_comment', (state) => {
+  if (!state.src.startsWith('<!--', state.pos)) return false
+  const close = nextCommentClose(state, state.pos + 2)
+  if (close < 0) return false
+  state.pos = close + 3
+  return true
+})
+
 // Every safety setting goes on both parsers, here, so a document cannot be
 // rendered by a parser that missed one.
 for (const parser of [markdown, documentMarkdown]) {
@@ -199,8 +256,12 @@ const SANITIZE_DOCUMENT = {
   ADD_ATTR: ['class'],
 }
 const HIGHLIGHT_CLASS = /^(?:hljs(?:-[a-z0-9_]+)*|language-[a-z0-9_+-]+|[a-z]+_{1,3})$/
-if (typeof DOMPurify.addHook === 'function') {
-  DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+// This renderer's own instance, so the hook below applies to its output alone. On
+// the shared default instance it also stripped the classes from the SVG mermaid
+// sanitises, and every chart in the document viewer lost its styles (issue 724).
+const purify = typeof window === 'undefined' ? DOMPurify : DOMPurify(window)
+if (typeof purify.addHook === 'function') {
+  purify.addHook('uponSanitizeAttribute', (node, data) => {
     if (data.attrName !== 'class') return
     const kept = ['SPAN', 'CODE'].includes(node.nodeName)
       ? data.attrValue.split(/\s+/).filter((name) => HIGHLIGHT_CLASS.test(name))
@@ -342,8 +403,8 @@ function renderMarkdown(text, files) {
   // against. There always is one here — this only ever runs in a browser — so the
   // branch is not about a case that happens; it is about the belt never quietly
   // becoming a decoration if that stops being true.
-  const html = DOMPurify.isSupported
-    ? DOMPurify.sanitize(markdown.render(text, { runFiles: lookup }), SANITIZE)
+  const html = purify.isSupported
+    ? purify.sanitize(markdown.render(text, { runFiles: lookup }), SANITIZE)
     : `<p>${markdown.utils.escapeHtml(text)}</p>`
   if (renderCache.size >= RENDER_CACHE_MAX) renderCache.clear()
   renderCache.set(key, html)
@@ -375,8 +436,8 @@ function renderMarkdownInline(text, files) {
   if (hit !== undefined) return hit
   // No <p> around the fallback, unlike the block path: this output goes inside a
   // sentence, and a paragraph would break the line it was put in.
-  const html = DOMPurify.isSupported
-    ? DOMPurify.sanitize(markdown.renderInline(text, { runFiles: lookup }), SANITIZE_INLINE)
+  const html = purify.isSupported
+    ? purify.sanitize(markdown.renderInline(text, { runFiles: lookup }), SANITIZE_INLINE)
     : markdown.utils.escapeHtml(text)
   if (inlineCache.size >= RENDER_CACHE_MAX) inlineCache.clear()
   inlineCache.set(key, html)
@@ -394,8 +455,8 @@ function renderDocument(text, highlight) {
   let html
   activeHighlight = highlight || null
   try {
-    html = DOMPurify.isSupported
-      ? DOMPurify.sanitize(documentMarkdown.render(text), SANITIZE_DOCUMENT)
+    html = purify.isSupported
+      ? purify.sanitize(documentMarkdown.render(text), SANITIZE_DOCUMENT)
       : `<pre>${documentMarkdown.utils.escapeHtml(text)}</pre>`
   } finally {
     activeHighlight = null
@@ -426,6 +487,10 @@ const props = defineProps({
   highlight: { type: Function, default: null },
 })
 
+// After each render, with the element the markup went into: the document viewer
+// draws charts into it (issue 724).
+const emit = defineEmits(['rendered'])
+
 const body = ref(null)
 const copyHosts = []
 
@@ -451,7 +516,12 @@ function addCodeButtons() {
   }
 }
 
-onMounted(addCodeButtons)
+function decorate() {
+  addCodeButtons()
+  emit('rendered', body.value)
+}
+
+onMounted(decorate)
 onBeforeUnmount(clearCodeButtons)
 
 const rendered = computed(() => (props.document
@@ -460,7 +530,7 @@ const rendered = computed(() => (props.document
     ? renderMarkdownInline(props.text, props.files)
     : renderMarkdown(props.text, props.files)))
 
-watch(rendered, addCodeButtons, { flush: 'post' })
+watch(rendered, decorate, { flush: 'post' })
 
 // Delegated, because the markup is injected: one listener per rendered block,
 // which also covers text that arrives later. `preventDefault` runs for any run
