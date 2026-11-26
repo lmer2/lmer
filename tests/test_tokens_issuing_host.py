@@ -99,6 +99,21 @@ class TestWorkRepoHostDefault:
         monkeypatch.setenv("LMER_WORK_REPO", "/srv/local/work")
         assert lookup("git.example.com") is None
 
+    @lookups
+    @pytest.mark.parametrize("value", [
+        "ext::python3 /Agents/global/libexec/lmer-work-git %S",
+        "file://localhost/srv/local/work.git",
+        "FILE:///srv/local/work.git",
+    ])
+    def test_a_local_work_repo_names_no_issuing_host(self, lookup, monkeypatch, value):
+        # #726: the bridge URL is not scp syntax for a host named "ext".
+        monkeypatch.setenv("GITLAB_TOKEN", _STUB)
+        monkeypatch.setenv("LMER_WORK_REPO", value)
+        assert lookup("ext") is None
+        assert lookup("localhost") is None
+        assert tokens._host_from_git_url(value) is None
+        assert clone_and_exec._host_from_git_url(value) is None
+
 
 class TestExplicitIssuingHost:
     """LMER_GITLAB_TOKEN_HOST names the issuing host directly."""

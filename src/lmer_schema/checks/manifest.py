@@ -441,6 +441,16 @@ def _check_sources(report, manifest, plexus_repo_url) -> None:
         if plexus_host is not None and declared_host != plexus_host:
             override = SOURCE_ENV_OVERRIDES.get(name)
             hatch = f"; set {override} for a cross-host source" if override else ""
+            if not plexus_host:
+                report.add(
+                    "manifest.sources-cross-host",
+                    _MANIFEST_PATH,
+                    f"`{where}.repo` needs a hosted plexus repo: declared sources "
+                    "share the plexus repo's host and credential, and this plexus "
+                    "repo names no host (a local work repo has none)",
+                    detail=f"{declared_host} has no plexus host to match{hatch}",
+                )
+                continue
             report.add(
                 "manifest.sources-cross-host",
                 _MANIFEST_PATH,

@@ -24,7 +24,11 @@ from lmer_cli.tokens import _is_github_host
 # every other sink uses (lmer_platform.workrepo, clone_cache, gates): this
 # module prints combined git output verbatim on the failure and retry paths,
 # and the work-repo origin is a tokenized clone URL. One regex, one place.
-from lmer_cli.container.clone_and_exec import _scrub_credentials
+from lmer_cli.container.clone_and_exec import (
+    LOCAL_WORK_BRIDGE_URL,
+    _scrub_credentials,
+    is_remote_helper_url,
+)
 
 # The gate-in-flight marker (issue #201). Same reasoning as the token import
 # above: the decision "is a long gate running right now?" has exactly one
@@ -92,6 +96,10 @@ DEFERRAL_QUEUE_NAME = "deferred-commits.jsonl"
 CLAIM_PUSH_WON = "won"
 CLAIM_PUSH_LOST_RACE = "lost-race"
 CLAIM_PUSH_ERROR = "error"
+
+# What a `Run dir:` line adds to a repo-relative path when the work repo is
+# local (#726) and there is no forge to link to.
+LOCAL_LINK_NOTE = "local work repo, no web link"
 
 # Markers git prints on a push the server refused because the remote ref
 # advanced (non-fast-forward). Anything else on a failed push — transport,
@@ -174,6 +182,8 @@ def _web_base_from_remote(remote: str) -> Optional[str]:
     ``git@host:path.git``, normalize to https. Returns None when no
     host/project can be derived (e.g. a local-path remote).
     """
+    if is_remote_helper_url(remote) or remote.lower().startswith("file:"):
+        return None
     if "://" in remote:
         parts = urlsplit(remote)
         host = parts.hostname
@@ -282,6 +292,35 @@ def checkout_branch(repo_path) -> str:
     except Exception:
         return DEFAULT_WEB_BRANCH
     return branch.strip() if rc == 0 and branch.strip() else DEFAULT_WEB_BRANCH
+
+
+def run_dir_link(path, web_url=None) -> Optional[str]:
+    """What a printed ``Run dir:`` line cites: the web URL, or for a local work
+    repo (#726) the repo-relative path, so the line is not silently dropped
+    when there is no forge to link to. None in every other case, as before.
+
+    ``web_url`` is the caller's resolver (default :func:`web_url_for`). The
+    local case reads ``LMER_WORK_REPO`` and runs no git.
+    """
+    url = (web_url or web_url_for)(path)
+    if url or not _work_repo_is_local():
+        return url
+    try:
+        work_repo_path = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work")).resolve()
+        target = Path(path).resolve()
+        if target != work_repo_path and work_repo_path not in target.parents:
+            return None
+        rel = "." if target == work_repo_path else target.relative_to(work_repo_path).as_posix()
+        return f"{rel} ({LOCAL_LINK_NOTE})"
+    except Exception:
+        return None
+
+
+def _work_repo_is_local() -> bool:
+    value = os.environ.get("LMER_WORK_REPO", "").strip()
+    if is_remote_helper_url(value):
+        return value == LOCAL_WORK_BRIDGE_URL
+    return value.startswith(("/", "~")) or value.lower().startswith("file:")
 
 
 def web_url_for(path) -> Optional[str]:

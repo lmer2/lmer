@@ -59,6 +59,7 @@ from .connectors import ThreadConnectors, register_connectors
 from .ctl import segment_field
 from .thread_service import ThreadServices, register_services
 from .usage_live import UsageLive, register as register_usage
+from . import work_git
 from .config import (
     connector_path,
     list_connectors,
@@ -468,66 +469,89 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"⚠️  cannot create the session registry directory ({exc}); "
               "container sweeps will remove nothing until it exists.", flush=True)
 
-    # After the re-attach and before the server, in that order for both halves:
-    # a surviving assistant has to be re-attached first or this would see it as
-    # unmarked and the ensure would race the marking, and an assistant that is up
-    # before uvicorn accepts anything is one whose row is in the first fleet view
-    # the UI renders.
-    supervisor = _supervise_assistant(config)
-    # After the assistant, before the server: a digest spools whether or not one
-    # is running (:func:`lmer_platform.assistant.notify`), so this order is not
-    # about correctness — it is that the assistant's own row is in the fleet view
-    # the first tick baselines against, so its start is never itself an event.
-    detector = _watch_for_attention(config)
-    # Before the hub: its consumer has to be on the hub when the hub starts, or
-    # the first records it journals are nobody's activity.
-    tracking = _track_time(config)
-    hub = _subscribe_to_comms(tracking)
-    threads = _run_thread_connectors(config)
-    services = _serve_thread_requests()
-    usage = _collect_usage(config)
+    # Before the assistant: its own session clones a local work repo through
+    # this server (#726). Nothing starts for a hosted work repo.
+    work_git_server = _serve_local_work_repo(config)
 
-    app = create_app(config, secret, ingress=ingress)
-    uvicorn.run(
-        app,
-        host=config.bind_address,
-        port=config.bind_port,
-        log_level=args.log_level,
-        access_log=False,
-    )
-    # The server has stopped serving. A supervisor sitting in its backoff would
-    # otherwise start a container with nothing left to serve it — and the
-    # assistant is deliberately *not* stopped here: sessions outlive the daemon
-    # (spec R11), and ending one is ``assistant.stop``'s bookkeeping to do when an
-    # operator asks for it.
-    supervisor.stop()
-    # And withdrawn, in that order: a stopped supervisor left reachable would
-    # answer a re-arm for a daemon that is shutting down (it refuses, but the
-    # refusal is a detail of ``resume``), and in a process that runs this more than
-    # once — tests, an embedding caller — it would answer for the previous run.
-    register_supervisor(None)
-    # Nothing is left to read a digest the way nothing is left to serve, and a
-    # detector sitting in its interval would otherwise keep fetching a mirror for
-    # a daemon that has stopped.
-    detector.stop()
-    hub.stop()
-    register_hub(None)
-    # After the hub, which calls the consumer, and before the connectors, whose
-    # bindings the last decisions read.
-    tracking.stop()
-    register_tracking(None)
-    # Last, and after the hub: a connector still running would go on posting
-    # into a thread from a daemon that has stopped watching it, and the note it
-    # posts on the way out is the only thing that tells the thread so.
-    threads.stop()
-    register_connectors(None)
-    # The servicers hold nothing between requests, so this is only about not
-    # answering for a daemon that has stopped.
-    services.stop()
-    register_services(None)
-    usage.stop()
-    register_usage(None)
+    # A start or stop below that raises must not leave pushes running uncapped.
+    # A death no finally sees is left to the guard (work_git_guard).
+    try:
+        # After the re-attach and before the server, in that order for both halves:
+        # a surviving assistant has to be re-attached first or this would see it as
+        # unmarked and the ensure would race the marking, and an assistant that is up
+        # before uvicorn accepts anything is one whose row is in the first fleet view
+        # the UI renders.
+        supervisor = _supervise_assistant(config)
+        # After the assistant, before the server: a digest spools whether or not one
+        # is running (:func:`lmer_platform.assistant.notify`), so this order is not
+        # about correctness — it is that the assistant's own row is in the fleet view
+        # the first tick baselines against, so its start is never itself an event.
+        detector = _watch_for_attention(config)
+        # Before the hub: its consumer has to be on the hub when the hub starts, or
+        # the first records it journals are nobody's activity.
+        tracking = _track_time(config)
+        hub = _subscribe_to_comms(tracking)
+        threads = _run_thread_connectors(config)
+        services = _serve_thread_requests()
+        usage = _collect_usage(config)
+
+        app = create_app(config, secret, ingress=ingress)
+        uvicorn.run(
+            app,
+            host=config.bind_address,
+            port=config.bind_port,
+            log_level=args.log_level,
+            access_log=False,
+        )
+        # The server has stopped serving. A supervisor sitting in its backoff would
+        # otherwise start a container with nothing left to serve it — and the
+        # assistant is deliberately *not* stopped here: sessions outlive the daemon
+        # (spec R11), and ending one is ``assistant.stop``'s bookkeeping to do when an
+        # operator asks for it.
+        supervisor.stop()
+        # And withdrawn, in that order: a stopped supervisor left reachable would
+        # answer a re-arm for a daemon that is shutting down (it refuses, but the
+        # refusal is a detail of ``resume``), and in a process that runs this more than
+        # once — tests, an embedding caller — it would answer for the previous run.
+        register_supervisor(None)
+        # Nothing is left to read a digest the way nothing is left to serve, and a
+        # detector sitting in its interval would otherwise keep fetching a mirror for
+        # a daemon that has stopped.
+        detector.stop()
+        hub.stop()
+        register_hub(None)
+        # After the hub, which calls the consumer, and before the connectors, whose
+        # bindings the last decisions read.
+        tracking.stop()
+        register_tracking(None)
+        # Last, and after the hub: a connector still running would go on posting
+        # into a thread from a daemon that has stopped watching it, and the note it
+        # posts on the way out is the only thing that tells the thread so.
+        threads.stop()
+        register_connectors(None)
+        # The servicers hold nothing between requests, so this is only about not
+        # answering for a daemon that has stopped.
+        services.stop()
+        register_services(None)
+        usage.stop()
+        register_usage(None)
+    finally:
+        if work_git_server is not None:
+            work_git_server.stop()
     return 0
+
+
+def _serve_local_work_repo(config):
+    """Start the local work repo's git server (#726), or None. Never fatal: a
+    launch that needs it is refused with its own message instead."""
+    try:
+        server = work_git.serve(config)
+    except Exception as exc:  # the daemon serves hosted work and the UI without it
+        print(f"⚠️  local work repo not served ({exc}); sessions using it will be refused.", flush=True)
+        return None
+    if server is not None:
+        print(f"📦 Serving the local work repo {server.repo} to sessions on {server.path}", flush=True)
+    return server
 
 
 def _run_thread_connectors(config=None) -> ThreadConnectors:

@@ -67,6 +67,14 @@ URLs work too: lmer prints what to forward when no key is set up. Tokens per hos
 other variable, are covered in [AUTHENTICATION.md](docs/AUTHENTICATION.md) and
 [LMER-CLI.md](docs/LMER-CLI.md).
 
+**Rather not set up a hosted repo?** The work repo can instead be a local bare
+repository that the platform serves to sessions. Once lmer is installed (step
+2), run `lmer work-repo init` and set `LMER_WORK_REPO=~/.lmer/work.git` (no
+token) in place of the first two lines above. It works on this machine only,
+needs the platform running, and shows no web links. Moving it to a hosted
+remote later is a `git push --mirror`. See
+[LOCAL-WORK-REPO.md](docs/LOCAL-WORK-REPO.md).
+
 ### 2. Install and start the platform
 
 The web UI is built from source, so install from a checkout:
