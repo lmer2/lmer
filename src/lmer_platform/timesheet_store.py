@@ -36,7 +36,7 @@ STATE_FAILED = "failed"
 #: The schema :data:`_SCHEMA` and :data:`_ADDED_COLUMNS` build, as recorded in
 #: ``PRAGMA user_version``. **Bump it whenever either changes**: a connection
 #: builds the schema only when the file's number differs (#744).
-TIMESHEET_SCHEMA = 1
+TIMESHEET_SCHEMA = 2
 
 #: Every table this store owns, each ``CREATE ... IF NOT EXISTS``.
 _SCHEMA = (
@@ -136,6 +136,7 @@ _ADDED_COLUMNS = (
     ("kept", "sessions", "TEXT NOT NULL DEFAULT '[]'"),
     ("kept", "identity", "TEXT NOT NULL DEFAULT ''"),
     ("kept", "issues", "TEXT NOT NULL DEFAULT '[]'"),
+    ("kept", "away", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
 

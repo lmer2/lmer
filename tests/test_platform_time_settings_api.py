@@ -204,6 +204,27 @@ def test_defaults_are_patched_cleared_and_validated(client):
         assert _detail(client.patch("/api/time/defaults", json=body), 400)["code"] == "time_settings_invalid"
 
 
+def test_count_actions_is_a_switch_on_by_default(client, monkeypatch):
+    """Issue #753, D32: the switch for the action signals."""
+    defaults = _ok(client.get("/api/time/settings"))["defaults"]
+    assert defaults["count_actions"] == {
+        "value": True, "source": "default", "stored": None, "env": "LMER_PLATFORM_TIME_COUNT_ACTIONS",
+        "kind": "bool", "default": True,
+    }
+    reply = _ok(client.patch("/api/time/defaults", json={"count_actions": False}))
+    assert reply["defaults"]["count_actions"]["value"] is False
+    assert _stored()["time_count_actions"] is False
+    assert cfg.time_settings()["count_actions"].value is False
+    monkeypatch.setenv("LMER_PLATFORM_TIME_COUNT_ACTIONS", "true")
+    assert cfg.time_settings()["count_actions"].source == "env"
+    assert cfg.time_settings()["count_actions"].value is True
+    for value in ("off", 0, "no"):
+        assert _detail(client.patch("/api/time/defaults", json={"count_actions": value}), 400)["code"] \
+            == "time_settings_invalid"
+    _ok(client.patch("/api/time/defaults", json={"count_actions": None}))
+    assert "time_count_actions" not in _stored()
+
+
 def test_the_switch_stops_and_restarts_tracking_and_keeps_the_registry(client):
     off = _ok(client.patch("/api/time/defaults", json={"tracking": False}))
     assert off["applied"] == timetrack_live.STOPPED and timetrack.get_tracker() is None

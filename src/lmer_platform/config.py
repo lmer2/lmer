@@ -160,7 +160,8 @@ __all__ = [
     "upload_settings", "upload_types", "chat_settings", "dock_settings",
     "DEFAULT_STALL_IDLE_SECONDS", "DEFAULT_STALL_BACKSTOP_SECONDS",
     "ENV_STALL_IDLE_SECONDS", "ENV_STALL_BACKSTOP_SECONDS",
-    "TIME_SETTING_KEYS", "TIME_INT_SETTINGS", "TIME_STR_SETTINGS", "time_settings",
+    "TIME_SETTING_KEYS", "TIME_INT_SETTINGS", "TIME_STR_SETTINGS", "TIME_BOOL_SETTINGS", "time_settings",
+    "ENV_TIME_COUNT_ACTIONS",
     "ENV_TIME_IDLE_GRACE_MINUTES", "ENV_TIME_MIN_ENTRY_SECONDS",
     "ENV_TIME_PAUSE_HOURS", "ENV_TIME_TITLE_MAX_AGE_DAYS",
     "ENV_TIME_SWEEP_SECONDS", "ENV_TIME_WRITER_NAME", "ENV_TIME_WRITER_EMAIL",
@@ -404,6 +405,8 @@ ENV_TIME_MIN_ENTRY_SECONDS = "LMER_PLATFORM_TIME_MIN_ENTRY_SECONDS"
 ENV_TIME_PAUSE_HOURS = "LMER_PLATFORM_TIME_PAUSE_HOURS"
 ENV_TIME_TITLE_MAX_AGE_DAYS = "LMER_PLATFORM_TIME_TITLE_MAX_AGE_DAYS"
 ENV_TIME_SWEEP_SECONDS = "LMER_PLATFORM_TIME_SWEEP_SECONDS"
+#: Off stops actions in the control UI counting as activity (issue #753, D32).
+ENV_TIME_COUNT_ACTIONS = "LMER_PLATFORM_TIME_COUNT_ACTIONS"
 #: The identity the timesheet writer commits as.
 ENV_TIME_WRITER_NAME = "LMER_PLATFORM_TIME_WRITER_NAME"
 ENV_TIME_WRITER_EMAIL = "LMER_PLATFORM_TIME_WRITER_EMAIL"
@@ -423,8 +426,14 @@ TIME_SETTING_KEYS = {
     "pause_hours": ("time_pause_hours", ENV_TIME_PAUSE_HOURS),
     "title_max_age_days": ("time_title_max_age_days", ENV_TIME_TITLE_MAX_AGE_DAYS),
     "sweep_seconds": ("time_sweep_seconds", ENV_TIME_SWEEP_SECONDS),
+    "count_actions": ("time_count_actions", ENV_TIME_COUNT_ACTIONS),
     "writer_name": ("time_writer_name", ENV_TIME_WRITER_NAME),
     "writer_email": ("time_writer_email", ENV_TIME_WRITER_EMAIL),
+}
+
+#: PlatformConfig field -> default, for the time group's switches.
+TIME_BOOL_SETTINGS = {
+    "time_count_actions": True,
 }
 
 #: PlatformConfig field -> default, for the time group's text settings.
@@ -810,6 +819,7 @@ class PlatformConfig:
     time_sweep_seconds: int = TIME_INT_SETTINGS["time_sweep_seconds"].default
     time_writer_name: str = DEFAULT_TIME_WRITER_NAME
     time_writer_email: str = DEFAULT_TIME_WRITER_EMAIL
+    time_count_actions: bool = TIME_BOOL_SETTINGS["time_count_actions"]
     #: Why time tracking is off, one sentence per problem in the registry or
     #: the time settings. Derived by :func:`_validate` and never read from or
     #: written to ``config.json`` (:data:`_DERIVED_FIELDS`).
@@ -1012,6 +1022,19 @@ def _validate_time_tracking(config: PlatformConfig) -> PlatformConfig:
         )
         problems.append(f"{field_name} is unusable ({value!r}): {reason}")
         changes[field_name] = rule.default
+    for field_name, default in TIME_BOOL_SETTINGS.items():
+        value = _coerced_bool(getattr(config, field_name))
+        reason = _bool_setting_reason(value)
+        if reason is None:
+            if value is not getattr(config, field_name):
+                changes[field_name] = value
+            continue
+        logger.warning(
+            "platform_%s_invalid value=%r — %s; time tracking is disabled until "
+            "it is fixed", field_name, getattr(config, field_name), reason,
+        )
+        problems.append(f"{field_name} is unusable ({getattr(config, field_name)!r}): {reason}")
+        changes[field_name] = default
     for field_name, default in TIME_STR_SETTINGS.items():
         value = getattr(config, field_name)
         reason = _time_text_reason(value, field=field_name)
@@ -1932,7 +1955,11 @@ def time_settings() -> dict:
     """
     numbers = {key: spec for key, spec in TIME_SETTING_KEYS.items() if spec[0] in TIME_INT_SETTINGS}
     texts = {key: spec for key, spec in TIME_SETTING_KEYS.items() if spec[0] in TIME_STR_SETTINGS}
+    switches = {key: spec for key, spec in TIME_SETTING_KEYS.items() if spec[0] in TIME_BOOL_SETTINGS}
     resolved = _int_group_settings(numbers, group="time")
+    resolved.update(_group_settings(
+        switches, group="time", layer=_layer_bool, default=TIME_BOOL_SETTINGS.__getitem__,
+    ))
     resolved.update(_group_settings(
         texts, group="time", layer=_time_layer, default=TIME_STR_SETTINGS.__getitem__,
     ))
@@ -2169,9 +2196,11 @@ def _layer_bool(raw: object, *, layer: str, field: str) -> Optional[bool]:
 
 
 def _time_layer(raw: object, *, layer: str, field: str) -> object:
-    """:func:`_layer_int` for any time setting, text or number."""
+    """:func:`_layer_int` for any time setting: text, number or switch."""
     if field in TIME_INT_SETTINGS:
         return _layer_int(raw, layer=layer, field=field)
+    if field in TIME_BOOL_SETTINGS:
+        return _layer_bool(raw, layer=layer, field=field)
     if raw is None:
         return None
     reason = _time_text_reason(raw, field=field)

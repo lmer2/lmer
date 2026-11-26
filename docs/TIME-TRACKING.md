@@ -3,8 +3,9 @@
 The platform daemon records the time people spend working through lmer, per
 person and per project, and writes every finished entry to `timesheet.d/` in
 the work repo. A timer starts on its own when a person writes in a project's
-thread and stops after they go quiet. It can also be started and stopped by
-hand, from the control UI or by asking Ratchet.
+thread, or does work in lmer such as clearing a task or typing into a run, and
+stops after they go quiet. It can also be started and stopped by hand, from the
+control UI or by asking Ratchet, and held while they work away from lmer.
 
 lmer knows no tracker. Each project picks a **tracking handler**. The built-in
 `timesheet` handler writes the entry to the work repo and nothing more. Any
@@ -353,12 +354,13 @@ issues:
 | `source` | `lmer`, or `hand` for a hand-written entry (the default when absent). |
 | `sessions` | Optional. The runs the entry covered, in the order they were added, each once. An item has `run`, the platform run key `host/project/<uid or slug>` (the key an `lmer://run/` reference carries), and `uid`, the 32-hex execution uid of a schema-2 run ([SCHEMA-V2.md](./SCHEMA-V2.md)); it needs at least one of the two. lmer writes the key only when the list is not empty. |
 | `issues` | Optional. The issue and merge-request URLs the entry's run was about, the first being the one its field values follow. lmer writes the key only when the list is not empty. |
+| `away` | Optional. The spans the person [held the entry](#working-away) while working away from lmer, in order, each `{start, end, note}`: timestamps as `start` and `end` are, and the note they wrote. lmer writes the key only when the list is not empty. |
 
-lmer writes every key above except `sessions` and `issues`, which it leaves
+lmer writes every key above except `sessions`, `issues` and `away`, which it leaves
 out when empty. A parser that does not know them, or the `edit` trigger (an
 older `lmer_timesheet`), reports a soft problem and still returns the entry, so
-a sync process keeps working. A `sessions` or `issues` item that cannot be
-used is a problem on the entry's row and is dropped; the entry itself is kept.
+a sync process keeps working. A `sessions`, `issues` or `away` item that cannot
+be used is a problem on the entry's row and is dropped; the entry itself is kept.
 
 Issue URLs are normalised before they are stored, compared or looked up: the
 scheme and host are lower-cased, the query, the fragment and trailing slashes
@@ -435,11 +437,56 @@ never touches `.sync/`.
 
 A person has at most one running timer.
 
-**What counts as activity.** A `message` or `answer` on `slack`, `matrix` or
-`platform` that maps to a person ([People](#people)) counts, including messages
-to Ratchet. Its time is the record's own `at`. Agent, supervisor, assistant
-and peer posts do not count, and neither do terminal output, an open session
-or clicks in the web UI.
+### What counts as activity
+
+Two kinds of thing count: a person's **messages**, and the **actions** they take
+in lmer that are work (issue #753). Everything else counts for nothing.
+
+**Messages.** A `message` or `answer` on `slack`, `matrix` or `platform` that maps
+to a person ([People](#people)) counts, including messages to Ratchet. Its time is
+the record's own `at`. Agent, supervisor, assistant and peer posts do not count,
+and neither does terminal output or an open session.
+
+**Actions.** A route the operator credential calls counts for `default_person`
+once it has succeeded, at the daemon's clock. A refusal counts nothing. Some
+actions **may start** a timer, as a message does. Others only **extend** a timer
+already running on their project: they never start, switch, prompt or change the
+entry's run. Elsewhere they are only noted. The project is the one the route
+names: the session's home, the run's home, or the project in the request.
+
+A call that sends `X-Lmer-Principal` counts nothing. That header means someone
+else is acting with the shared secret: the Matrix bridge sends it for the
+Matrix sender it acts for. The same goes for a filed answer that names its
+`author`. A host script that calls `lmer-ctl` with the shared secret and no
+principal counts as the operator.
+
+| action | counts | run credited |
+|---|---|---|
+| A task's **done** in the assistant pane (`POST /api/assistant/tasks/{id}/clear`, sent when its undo window ends) and a **task note** | may start | the task's `run`, the run key it was filed for (`lmer-ctl task add --run`), when that run is tracked in the task's project; a task without one is run-less |
+| **Typing into a session's terminal** in the control UI (the terminal socket's input, or `POST /api/sessions/{id}/input` without the steering form), answering a harness dialog included | may start; at most once per 30 seconds per session | the session's run; Ratchet's session is run-less |
+| Answering a question on a session with no bus (an older image) | may start | the session's run |
+| Spawning a run, answering it, resuming it, winding it down | may start | the session it starts (answering or resuming a schema-2 run starts a new execution), or the session wound down |
+| Exiting a session, forgetting, adopting, moving, muting or relating a run, editing its title or description; connecting, disconnecting or recovering a thread, adding or removing a reference | extends only | none |
+| Opening a document (marking it seen), hiding it or showing it again | extends only | none |
+| Saving a project's settings, restoring it, its channel routes, its time settings | extends only | none |
+| Starting, stopping or rotating the assistant; parking or releasing a conversation request; releasing a thread; saving its standing instructions or handoff | extends only | none |
+| Editing the running timer (`PATCH /api/time/current`) | extends only | none |
+
+These never count:
+
+- A message is already counted, so the action that carries it adds nothing: a web-chat send (with its uploads and Send Privately), a steering message, or an answer on a session with a bus.
+- Reads: every `GET`, the screen's polls, refreshes and reconnects, the terminal's resize frames and ticket mints, escape-only input (a focus report or an arrow key alone), the slot editor's dry runs, and a private file withdrawn after a failed send.
+- Platform-wide settings, with no project to credit: platform settings, the time people and defaults, slots, rotating every assistant, rescans and prunes. Creating a project, which nobody works in yet, and archiving one, after which no new time starts on it, are in this group too.
+- Automatic tracking on or off, the entries page, and time status.
+- Any call with an assistant or connector credential. Ratchet's own `lmer-ctl` calls are the agent's, and the person's request to it already counted as a message.
+- Keystrokes at a host terminal (`docker attach`), whose record names no author.
+- Merges, comments and pushes on a forge. Seeing them would need polling the forge; a [hold](#working-away) covers that time.
+
+Each action is one request, so it counts once however many tabs show it.
+`time_count_actions` ([Platform settings](#platform-settings)) turns actions off;
+messages count whatever it says.
+
+### How a timer runs
 
 **Which project.** One message can be recorded by several sessions. Records
 that share a channel message reference (`source.ref`, or else the record id)
@@ -556,6 +603,46 @@ stop a manual timer following runs.
   follows runs in its project (D27). Manual start, stop and edits work as ever, and a manual start or
   stop leaves the setting as it is. `GET /api/time/status` reports it as
   `automatic: {on, off_since}`.
+
+### Working away
+
+A person who leaves lmer to keep working on the same thing (reviewing an MR on
+the forge, say) **holds** the running entry: **Away** in the time bar, or
+`lmer-ctl time away`, with a short note of what they are doing and a length of
+15 minutes, 30 minutes (preselected in the bar), 1 hour or 2 hours. While held,
+the entry does not go idle and no new one starts; it keeps its run, title and
+fields.
+
+- **A hold ends** at the first of: **Back** (`lmer-ctl time back`), a stop, the
+  person's next counted activity on the same project (their own edit of the
+  entry included), or its limit. Ending by Back or by activity leaves the entry
+  running. Ratchet's edit of the entry keeps the hold, so "away reviewing PRs,
+  put it under #604" can be a hold and a retitle in either order.
+- **At the limit** the held time counts up to it, as activity at that moment, and
+  the usual idle grace runs from there: with nothing else, the entry ends at the
+  limit (`trigger.stop: idle`). A forgotten hold therefore adds at most its length.
+- **Nothing running:** a hold starts an automatic entry on the given project (the
+  bar's, or Ratchet's own), held from its start, `trigger.start: manual`. It needs
+  the project's required fields as a manual start does.
+- **Activity on another project** during a hold switches as usual: the held entry
+  ends at that activity (`switch`) and a new one starts there.
+- **Holding again** replaces the note and starts the new length from now.
+- **A manual timer** never ends by itself, so a hold on it only records the span.
+- **With automatic tracking off or paused**, a hold of an automatic entry, or one
+  with nothing running, is refused: start a manual timer instead. Turning
+  automatic tracking off ends a running hold then, as does tracking ending for
+  the person (switched off, or the person removed); the held time counts up to
+  that moment.
+- **A switch** ends an open hold on the old entry; the new one is not held. When
+  Ratchet's edit splits a held entry, the hold goes on in the new part.
+
+Each hold becomes an item of the entry's `away` list ([Entries](#entries)):
+`{start, end, note}`. It shows on the entries page and is in the file the sync
+process reads. `GET /api/time/status` shows an open hold as `running.hold`
+(`{start, until, note}`), with `idle_at` a grace after `until`. The bar shows it as
+"Away: <note> · until HH:MM".
+
+### Fields, edits and values
 
 **Required handler fields.**
 
@@ -728,20 +815,22 @@ Every route is under the platform's usual authentication. Refusals answer
 
 | route | does |
 |---|---|
-| `GET /api/time/status?project=&record=` | The acting person's running timer (`running`: project, mode `manual`/`auto`, start, last activity, client, title, fields, `sessions`, `identity` (the entry's run, or null), `issues`, `work_key`, `title_source` (`run`, `person`, `recent`, or `""` when the title has no source), `sources` (`person` for each value a person set, `key` for a field value their memory for the work item supplied), `unassigned` (required fields it runs without), `elapsed_seconds`, `idle_at`), `running_elsewhere`, `warnings` (`no_client`, `missing_field`, `handler`, `held`, `writer`), `prompts` (each `{id, workspace_id, project_key, project_name, work_key, label, run, issues, missing: [{key, label, per_issue}], at, message}`), the `pause` window, the `outbox`, `automatic` (`{on, off_since}`), `writer_refusal`, `unmapped` identities, `acting` (who, and `via`: `default_person`, `record`, `request` or `session`), the defined `handlers` and `handler_problems`, and per-project options under `projects`: handler definition, client labels, idle grace, recent titles, clients and field values, and `key_suggestions` (`[{key, matched, taken}]`, the registry short names offered for the project key; always empty for an assistant). The operator sees every active project. An assistant sees its own: `running` only when the timer is on its project (otherwise `running` is null and `running_elsewhere` is true), prompts and warnings for its project only, and no `writer_refusal` or `outbox.last_error`. |
+| `GET /api/time/status?project=&record=` | The acting person's running timer (`running`: project, mode `manual`/`auto`, start, last activity, client, title, fields, `sessions`, `identity` (the entry's run, or null), `issues`, `work_key`, `title_source` (`run`, `person`, `recent`, or `""` when the title has no source), `hold` (an open [hold](#working-away), `{start, until, note}`, or null), `away` (the holds it has ended), `sources` (`person` for each value a person set, `key` for a field value their memory for the work item supplied), `unassigned` (required fields it runs without), `elapsed_seconds`, `idle_at`), `running_elsewhere`, `warnings` (`no_client`, `missing_field`, `handler`, `held`, `writer`), `prompts` (each `{id, workspace_id, project_key, project_name, work_key, label, run, issues, missing: [{key, label, per_issue}], at, message}`), the `pause` window, the `outbox`, `automatic` (`{on, off_since}`), `writer_refusal`, `unmapped` identities, `acting` (who, and `via`: `default_person`, `record`, `request` or `session`), the defined `handlers` and `handler_problems`, and per-project options under `projects`: handler definition, client labels, idle grace, recent titles, clients and field values, and `key_suggestions` (`[{key, matched, taken}]`, the registry short names offered for the project key; always empty for an assistant). The operator sees every active project. An assistant sees its own: `running` only when the timer is on its project (otherwise `running` is null and `running_elsewhere` is true), prompts and warnings for its project only, and no `writer_refusal` or `outbox.last_error`. |
 | `POST /api/time/start` `{project, client?, title?, fields?, record?, prompt?}` | Start by hand. `project` is the workspace id. `prompt` (an id from `status`) answers that prompt instead, and `project` may then be left out. `422 time_refused` with `missing` while a required field has no valid value. |
 | `POST /api/time/stop` `{project?, record?}` | Stop by hand, opening the pause window when `time_pause_hours` gives it a length. With `project`, only when the running timer is on it. |
+| `POST /api/time/away` `{note, minutes, project?, client?, title?, fields?, record?}` | [Hold](#working-away) the running entry for `minutes` (15, 30, 60 or 120) with what the person is doing; outcome `held`. With nothing running, start an entry on `project`, held (outcome `started`); `client`, `title` and `fields` are then checked as a manual start's. `422 time_refused` for another length, an empty note, a `project` other than the running timer's, or automatic tracking off or paused. |
+| `DELETE /api/time/away` `{project?, record?}` | Back: end the hold now; the entry carries on (outcome `released`, or `noted` when nothing is held). |
 | `PATCH /api/time/current` `{client?, title?, fields?, record?, base?}` | Edit the running timer. An omitted value is left as it is; `""` clears it. A change after time has accrued splits the entry (outcome `split`). `base` holds the values the caller's form loaded: a value equal to it is not an edit. |
 | `PUT /api/time/auto` `{on, record?}` | Turn the acting person's automatic tracking on (`true`) or off (`false`); off stays until turned on. Turning it on ends a running automatic timer at its last activity when tracking was off, and the reply then carries that `entry`, `seq` and `kept` too. The reply carries `automatic` and the running timer; for an assistant on another project, the timer and the finished entry are null. `400 time_invalid` when `on` is not a boolean. |
-| `GET /api/time/settings` | `tracking` (`{switch, runs, problems, live}`), `people` as stored, `default_person` (`{stored, effective}`), `defaults` (per setting: `value`, `source` (`env`, `config.json` or `default`), `stored`, `env`, `kind` (`int` or `text`), `default`, and `minimum` for an `int`), `projects` (`[{workspace_id, name, idle_grace_minutes, effective_idle_grace_minutes}]`) and `unmapped`. |
+| `GET /api/time/settings` | `tracking` (`{switch, runs, problems, live}`), `people` as stored, `default_person` (`{stored, effective}`), `defaults` (per setting: `value`, `source` (`env`, `config.json` or `default`), `stored`, `env`, `kind` (`int`, `bool` or `text`), `default`, and `minimum` for an `int`), `projects` (`[{workspace_id, name, idle_grace_minutes, effective_idle_grace_minutes}]`) and `unmapped`. |
 | `POST /api/time/people` `{key, name?, slack?, matrix?}` | Operator. Add a person. `409 time_person_exists` for a listed key. |
 | `PATCH /api/time/people/{key}` `{name?, slack?, matrix?, add?}` | Operator. A list given replaces the stored one; `add` (`["slack:U…", "matrix:@…"]`) appends ids, moving each from whoever had it. The key cannot change. |
 | `DELETE /api/time/people/{key}` | Operator. Remove a person; a `default_person` naming them is cleared. |
-| `PATCH /api/time/defaults` `{tracking?, default_person?, idle_grace_minutes?, min_entry_seconds?, pause_hours?, title_max_age_days?, sweep_seconds?, writer_name?, writer_email?}` | Operator. `null` or `""` clears a key so the default shows through. |
+| `PATCH /api/time/defaults` `{tracking?, default_person?, idle_grace_minutes?, min_entry_seconds?, pause_hours?, title_max_age_days?, sweep_seconds?, writer_name?, writer_email?, count_actions?}` | Operator. `null` or `""` clears a key so the default shows through. |
 | `POST /api/time/me` `{key?, name?, record?}` | Assistant. List the person who asked under a new `key`, or rename them; the reply adds `person`, `created` and `identity`. `409 time_identity_listed` when they are already listed under another key. |
 | `PATCH /api/time/project` `{project?, handler?, clients?, idle_grace_minutes?, project_key?, record?}` | A project's time settings: the operator's for any project, an assistant's for its own. `""` clears one; the project key cannot be cleared. |
 | `POST /api/time/handlers/check` `{name, text}` | Parse a handler definition with the daemon's own parser: `{ok, handler, problems}`. `name` is the file name without `.yaml`. |
-| `GET /api/time/entries?from=&to=&project=&client=&handler=&status=&record=` | The acting person's entries, newest first. `from`/`to` are a UTC day (`YYYY-MM-DD`, `to` inclusive) or an ISO 8601 timestamp; `project` is a project key or workspace id; `status` is a stage (`running`, `in_outbox`, `kept_locally`, `written`) or a sync status (`synced`, `held`, `pending`). Each row has its `stage`, `sync` (`status`, `detail`, `link`, `ref`, `reason`, `at`, `hash`), `path`, `origin` (`tracker`, `outbox`, `mirror`, `clone`), `raw` text, `problems`, `sessions` (the linked runs, `[{run, uid}]`), `issues`, `identity`, `title_source` and `unassigned`. |
+| `GET /api/time/entries?from=&to=&project=&client=&handler=&status=&record=` | The acting person's entries, newest first. `from`/`to` are a UTC day (`YYYY-MM-DD`, `to` inclusive) or an ISO 8601 timestamp; `project` is a project key or workspace id; `status` is a stage (`running`, `in_outbox`, `kept_locally`, `written`) or a sync status (`synced`, `held`, `pending`). Each row has its `stage`, `sync` (`status`, `detail`, `link`, `ref`, `reason`, `at`, `hash`), `path`, `origin` (`tracker`, `outbox`, `mirror`, `clone`), `raw` text, `problems`, `sessions` (the linked runs, `[{run, uid}]`), `issues`, `away` (each `{start, end, note}`; an open hold on the running row has a null `end`), `identity`, `title_source` and `unassigned`. |
 
 Written entries are read from the mirror and from the writer's clone, so an
 entry pushed since the mirror last pulled is still listed. The clone is read
@@ -789,6 +878,9 @@ None of the verbs takes a person. The daemon resolves who asked
 lmer-ctl time status  [--project P] [--record ID]
 lmer-ctl time start   --project P | --prompt ID [--client C] [--title T] [--field KEY=VALUE]... [--record ID]
 lmer-ctl time stop    [--project P] [--record ID]
+lmer-ctl time away    --note T --for 15m|30m|1h|2h [--project P] [--client C] [--title T]
+                      [--field KEY=VALUE]... [--record ID]
+lmer-ctl time back    [--project P] [--record ID]
 lmer-ctl time set     [--title T] [--client C] [--field KEY=VALUE]... [--record ID]
 lmer-ctl time auto    on|off [--record ID]
 lmer-ctl time entries [--from DATE] [--to DATE] [--project P] [--client C]
@@ -801,7 +893,7 @@ lmer-ctl time person remove KEY
 lmer-ctl time defaults set [--tracking on|off] [--default-person KEY]
                       [--idle-grace-minutes N] [--min-entry-seconds N] [--pause-hours N]
                       [--title-max-age-days N] [--sweep-seconds N]
-                      [--writer-name T] [--writer-email T]
+                      [--writer-name T] [--writer-email T] [--count-actions on|off]
 lmer-ctl time me      [--key K] [--name N] [--record ID]
 lmer-ctl time project set [--project P] [--handler H] [--client C]... [--clear-clients]
                       [--idle-grace-minutes N] [--key K]
@@ -819,7 +911,9 @@ key). `--field` is repeatable and splits at the first `=`. `set` edits the
 running timer (`PATCH /api/time/current`): a flag left out leaves that value
 as it is, an empty value clears it, and `set` with nothing to change is
 refused before any request. `start --prompt` answers a prompt from `status`.
-`auto` is `PUT /api/time/auto`. `--record` names a bus record id (from
+`auto` is `PUT /api/time/auto`. `away` holds the running entry
+([Working away](#working-away)); `--client`, `--title` and `--field` matter only
+when nothing runs and it starts one. `back` ends the hold. `--record` names a bus record id (from
 `lmer-ctl comms`) on the caller's own session.
 
 A run's issues beyond its target are set with
@@ -834,7 +928,11 @@ today"). It calls `lmer-ctl time start --project "$LMER_WORKSPACE_ID"`, `stop`
 or `status` while it handles the request, and tells the person what came back.
 "I'm on #604 now" retitles the running timer with `lmer-ctl time set --title`.
 "Stop tracking me automatically" and "track me automatically again" are
-`lmer-ctl time auto off` and `lmer-ctl time auto on`. It never passes a name.
+`lmer-ctl time auto off` and `lmer-ctl time auto on`. "I am away reviewing PRs
+for an hour" is one `lmer-ctl time away --project "$LMER_WORKSPACE_ID" --note
+'reviewing PRs' --for 1h`, the note in the person's words; a length between the
+choices rounds up, anything over two hours is 2h, and Ratchet says which it used.
+"I'm back" is `lmer-ctl time back`. It never passes a name.
 A retitle once time has accrued splits the entry ([Edits
 split](#automatic-and-manual-time)). The person's messages to Ratchet extend
 the running entry and never retitle it. When a start is refused with `missing`, Ratchet
@@ -875,9 +973,14 @@ process, outside lmer.
   it. It has two states:
   - **Slim**, one line: the timer's mode icon, project, client (a chip), title,
     elapsed time and mode, or with no timer the project a Start would track.
+    While the entry is [held](#working-away), "Away: <note> · until HH:MM".
     Then the warning chips (no client, a missing handler field, entries held by
     sync, entries not written, a suppressed automatic start), then Start or
-    Stop, and **Edit**. A greyed-out Start says why beside it (no project, the
+    Stop, **Away** or **Back**, and **Edit**. **Away** opens a small dialog, usable
+    on a phone: what you are doing, the length (15m, 30m, 1h or 2h; 30m is
+    picked), and Confirm. With nothing running it starts an entry on the bar's
+    project with the editor's values, held, and says why when a required field is
+    missing. **Back** ends the hold. A greyed-out Start says why beside it (no project, the
     required fields still missing, or a field that fails its pattern). A held chip opens the entries page filtered to held
     entries; a prompt chip opens the editor on that project.
   - **Edit** adds the controls: project, client and title (comboboxes with the
@@ -909,8 +1012,9 @@ process, outside lmer.
   handler's `link`), trigger icons, the stage, and the sync status (synced
   with its link, held with its reason, or pending). Only `http(s)` links are
   linked; any other link shows as plain text. An entry that covered runs shows
-  a link icon with their count. Expanding a row shows the file path, id,
-  where it was read from, the linked runs, the ledger reference and hash, and
+  a link icon with their count, and an entry with holds a walking icon with
+  theirs. Expanding a row shows the file path, id, where it was read from, each
+  hold's times and note, the linked runs, the ledger reference and hash, and
   the raw text. A linked run opens in the fleet view, the way a run reference
   in chat does, and closes the dialog; a run the fleet view no longer tracks
   shows a notice instead.
@@ -939,6 +1043,7 @@ container. The same list, with each variable, is in
 | `time_pause_hours` | `LMER_PLATFORM_TIME_PAUSE_HOURS` | `0` | Pause after a manual stop, in hours; `0` is none. |
 | `time_title_max_age_days` | `LMER_PLATFORM_TIME_TITLE_MAX_AGE_DAYS` | `30` | How long recent values, kept entries and prompts are kept; at least 1. |
 | `time_sweep_seconds` | `LMER_PLATFORM_TIME_SWEEP_SECONDS` | `30` | Idle sweep interval; at least 1. |
+| `time_count_actions` | `LMER_PLATFORM_TIME_COUNT_ACTIONS` | `true` | Whether [actions](#what-counts-as-activity) in lmer count as activity, besides messages; `true` or `false`. |
 | `time_writer_name` | `LMER_PLATFORM_TIME_WRITER_NAME` | `lmer timesheet` | The writer's commit author name. |
 | `time_writer_email` | `LMER_PLATFORM_TIME_WRITER_EMAIL` | `timesheet@lmer.invalid` | The writer's commit author email. |
 | (none) | `LMER_PLATFORM_TIME_WRITER_TOKEN` | unset | The writer's push token; unset uses the mirror's credential. |
@@ -981,7 +1086,7 @@ this page:
 | D2 | the person registry: [People](#people) |
 | D3 | header, bar, sidebar, Ratchet: [The control UI](#the-control-ui), [Asking Ratchet](#asking-ratchet) |
 | D4 | manual overrides automatic; the pause window, none by default; a person's automatic tracking off: [Automatic and manual time](#automatic-and-manual-time) |
-| D5 | what counts as activity: [Automatic and manual time](#automatic-and-manual-time) |
+| D5 | what counts as activity, messages and (#753) actions: [What counts as activity](#what-counts-as-activity) |
 | D6 | a project is a platform project: [Projects](#projects) |
 | D7 | tracking runs in the daemon; restart closes idle timers: [Automatic and manual time](#automatic-and-manual-time) |
 | D8 | start changes live state only; stop writes the entry: [Automatic and manual time](#automatic-and-manual-time) |
@@ -1004,3 +1109,7 @@ this page:
 | D26 | an entry's `issues`: [Entries](#entries) |
 | D27 | manual timers follow runs: [Automatic and manual time](#automatic-and-manual-time) |
 | D28 | `sessions` per split part; Ratchet adds no run: [Automatic and manual time](#automatic-and-manual-time) |
+| D29 | actions count through their route, may start or only extend, the operator credential only: [What counts as activity](#what-counts-as-activity) |
+| D30 | a task's done or note credits the run it was filed for (its `run`): [What counts as activity](#what-counts-as-activity) |
+| D31 | the working-away hold and the entry's `away` spans: [Working away](#working-away), [Entries](#entries) |
+| D32 | `time_count_actions`, the switch for actions: [Platform settings](#platform-settings) |

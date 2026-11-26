@@ -19,7 +19,7 @@ from lmer_platform import (
 from lmer_platform import config as cfg
 from lmer_platform.timetrack import Tracker
 from lmer_platform.timetrack_runs import RunFacts
-from lmer_timesheet import Entry, SessionRef, Trigger, entry_path, parse_handler
+from lmer_timesheet import Away, Entry, SessionRef, Trigger, entry_path, parse_handler
 from tests.test_platform_projects import fleet  # noqa: F401
 from tests.test_platform_timetrack import Clock
 
@@ -190,3 +190,32 @@ def test_running_and_kept_rows_carry_identity_and_issues(platform, tmp_path):
     rows = timetrack_entries._live_rows(tracker, PERSON, {}, {}, skip_ids=set())
     [kept] = [row for row in rows if row["stage"] == timetrack_entries.STAGE_KEPT]
     assert (kept["identity"], kept["issues"]) == (ref.to_dict(), [ISSUE_12])
+
+
+# --- held spans (issue #753, D31) --------------------------------------------------
+
+def test_a_written_entry_carries_its_held_spans(tmp_path):
+    entry = Entry(id="e-3", person=PERSON, project="widgets", handler="tracker-p",
+                  fields={"task_id": "t12"}, start=T0, end=T0 + timedelta(minutes=40),
+                  trigger=Trigger(start="activity", stop="idle"),
+                  away=[Away(start=T0 + timedelta(minutes=5), end=T0 + timedelta(minutes=35),
+                             note="reviewing PRs")])
+    row = _file(tmp_path, entry)
+    assert row["away"] == [{"start": "2026-10-01T09:05:00Z", "end": "2026-10-01T09:35:00Z",
+                            "note": "reviewing PRs"}]
+    assert row["problems"] == []
+
+
+def test_the_running_row_shows_an_open_hold_and_the_kept_row_its_span(platform, tmp_path):
+    clock = Clock(T0)
+    tracker = Tracker(platform, now=clock)
+    docs = projects.create("Docs")["id"]
+    tracker.hold(PERSON, docs, note="reviewing PRs", minutes=15, at=T0)
+    rows = timetrack_entries._live_rows(tracker, PERSON, {}, {}, skip_ids=set())
+    [running] = [row for row in rows if row["stage"] == timetrack_entries.STAGE_RUNNING]
+    assert running["away"] == [{"start": "2026-10-01T09:00:00Z", "end": None, "note": "reviewing PRs"}]
+    tracker.stop(PERSON, None, at=T0 + timedelta(seconds=20), trigger="manual")
+    rows = timetrack_entries._live_rows(tracker, PERSON, {}, {}, skip_ids=set())
+    [kept] = [row for row in rows if row["stage"] == timetrack_entries.STAGE_KEPT]
+    assert kept["away"] == [{"start": "2026-10-01T09:00:00Z", "end": "2026-10-01T09:00:20Z",
+                             "note": "reviewing PRs"}]

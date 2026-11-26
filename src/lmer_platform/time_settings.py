@@ -13,7 +13,8 @@ from __future__ import annotations
 from typing import Optional
 
 from .config import (
-    TIME_INT_SETTINGS, TIME_SETTING_KEYS, TIME_STR_SETTINGS, _int_setting_reason, _time_text_reason,
+    TIME_BOOL_SETTINGS, TIME_INT_SETTINGS, TIME_SETTING_KEYS, TIME_STR_SETTINGS, _int_setting_reason,
+    _time_text_reason,
     time_settings,
 )
 from .people import _TRANSPORTS, parse_registry
@@ -195,6 +196,10 @@ def patch_defaults(current: dict, body: dict) -> dict:
             changes[field] = value.strip() if isinstance(value, str) else value
         elif field in TIME_INT_SETTINGS:
             changes[field] = _int_value(field, value)
+        elif field in TIME_BOOL_SETTINGS:
+            if not isinstance(value, bool):
+                raise SettingsRefused(400, "time_settings_invalid", f"{key} must be true or false.")
+            changes[field] = value
         else:
             reason = _time_text_reason(value, field=field)
             if reason:
@@ -252,6 +257,12 @@ def map_identity(current: dict, identity: tuple, *, key: Optional[str], name: Op
     return add_person(current, body), key.strip(), True
 
 
+def _kind(field: str) -> str:
+    if field in TIME_INT_SETTINGS:
+        return "int"
+    return "bool" if field in TIME_BOOL_SETTINGS else "text"
+
+
 def view(config, stored: dict) -> dict:
     """``GET /api/time/settings`` without the project and unmapped parts."""
     resolved = time_settings()
@@ -260,8 +271,9 @@ def view(config, stored: dict) -> dict:
         setting = resolved[key]
         defaults[key] = {
             "value": setting.value, "source": setting.source, "stored": stored.get(field),
-            "env": env, "kind": "int" if field in TIME_INT_SETTINGS else "text",
+            "env": env, "kind": _kind(field),
             "default": (TIME_INT_SETTINGS[field].default if field in TIME_INT_SETTINGS
+                        else TIME_BOOL_SETTINGS[field] if field in TIME_BOOL_SETTINGS
                         else TIME_STR_SETTINGS[field]),
         }
         if field in TIME_INT_SETTINGS:

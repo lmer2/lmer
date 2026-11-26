@@ -348,6 +348,7 @@ def test_time_settings_defaults(platform_root):
         "sweep_seconds": 30,
         "writer_name": "lmer timesheet",
         "writer_email": "timesheet@lmer.invalid",
+        "count_actions": True,
     }
     assert {setting.source for setting in settings.values()} == {"default"}
     config = cfg.load()
@@ -362,6 +363,7 @@ def test_time_settings_defaults(platform_root):
 TIME_VALUES = {
     "idle_grace_minutes": 7, "min_entry_seconds": 5, "pause_hours": 2, "title_max_age_days": 9,
     "sweep_seconds": 11, "writer_name": "Timesheet Bot", "writer_email": "bot@example.org",
+    "count_actions": False,
 }
 
 
@@ -452,6 +454,8 @@ def test_an_unusable_export_falls_through_to_the_file(platform_root, monkeypatch
     ({"time_writer_email": "nobody"}, "time_writer_email"),
     ({"time_writer_name": "Bot <bot@example.org>"}, "time_writer_name"),
     ({"time_writer_name": ""}, "time_writer_name"),
+    ({"time_count_actions": "off"}, "time_count_actions"),
+    ({"time_count_actions": 1}, "time_count_actions"),
 ])
 def test_an_unusable_time_setting_in_config_json_disables_tracking(platform_root, caplog, values, field):
     _write({"people": [ALICE], "default_person": "alice", **values})
@@ -463,12 +467,23 @@ def test_an_unusable_time_setting_in_config_json_disables_tracking(platform_root
     assert [problem.split(" ", 1)[0] for problem in config.time_problems] == [field]
     assert getattr(config, field) == (
         cfg.TIME_INT_SETTINGS[field].default if field in cfg.TIME_INT_SETTINGS
+        else cfg.TIME_BOOL_SETTINGS[field] if field in cfg.TIME_BOOL_SETTINGS
         else cfg.TIME_STR_SETTINGS[field]
     ), "the field keeps a usable value of its type"
     assert "time tracking is disabled" in caplog.text
     registry = people.Registry.from_config(config)
     assert not registry.enabled
     assert registry.person_for(_message("slack", author_id="U0ALICE")) is None
+
+
+def test_count_actions_reads_true_or_false_from_config_json_and_the_environment(platform_root, monkeypatch):
+    _write({"people": [ALICE], "time_count_actions": "false"})
+    config = cfg.load()
+    assert config.time_count_actions is False and config.time_tracking_enabled
+    monkeypatch.setenv("LMER_PLATFORM_TIME_COUNT_ACTIONS", "TRUE")
+    assert cfg.load().time_count_actions is True
+    monkeypatch.setenv("LMER_PLATFORM_TIME_COUNT_ACTIONS", "yes")
+    assert cfg.load().time_count_actions is False, "an unusable export costs its own layer only"
 
 
 def test_time_integers_have_their_own_log_keys_and_units():

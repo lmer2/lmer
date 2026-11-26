@@ -28,6 +28,8 @@ function settings(overrides = {}) {
       writer_name: { value: 'lmer timesheet', source: 'default', stored: null, kind: 'text', default: 'lmer timesheet' },
       writer_email: { value: 'timesheet@lmer.invalid', source: 'default', stored: null, kind: 'text',
         default: 'timesheet@lmer.invalid' },
+      count_actions: { value: true, source: 'default', stored: null, env: 'LMER_PLATFORM_TIME_COUNT_ACTIONS',
+        kind: 'bool', default: true },
     },
     projects: [
       { workspace_id: 'alpha', name: 'Alpha', idle_grace_minutes: 5, effective_idle_grace_minutes: 5 },
@@ -155,6 +157,18 @@ it('saves only the defaults that changed, an emptied one as null, and marks the 
   await flushPromises()
   expect(api.updateTimeDefaults).toHaveBeenCalledWith({ idle_grace_minutes: '20', title_max_age_days: null })
   expect(wrapper.get('.time-settings-applied').text()).toBe('Applied to the running daemon.')
+})
+
+it('sends the count-actions switch as true, false, or null for the default (#753)', async () => {
+  const wrapper = await mounted()
+  const select = wrapper.findAllComponents({ name: 'VSelect' })
+    .find(item => item.attributes('data-setting') === 'count_actions')
+  expect(select.props('items').map(item => item.title)).toEqual(['Default (on)', 'On', 'Off'])
+  expect(select.text()).toContain('default on')
+  await select.vm.$emit('update:modelValue', 'false')
+  await button(wrapper, 'Save').trigger('click')
+  await flushPromises()
+  expect(api.updateTimeDefaults).toHaveBeenCalledWith({ count_actions: false })
 })
 
 it('shows the daemon\'s refusal and keeps the edit', async () => {

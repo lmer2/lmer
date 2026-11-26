@@ -269,6 +269,10 @@ a run is what it acts on.
   hand. Refused, with `missing` naming the keys, while a required handler field
   has no value. `prompt` (`--prompt ID`) answers a prompt from status instead.
 - `POST /api/time/stop` (`lmer-ctl time stop`) — stop it.
+- `POST /api/time/away` `{note,minutes,record}` (`lmer-ctl time away --note T --for
+  15m|30m|1h|2h`) — hold the running entry while they work away from lmer; with
+  nothing running it starts one held. `DELETE /api/time/away` (`lmer-ctl time back`)
+  ends the hold.
 - `PATCH /api/time/current` `{title,client,fields,record}` (`lmer-ctl time set
   --title T`) — change the running timer's title, client or handler fields.
 - `PUT /api/time/auto` `{on,record}` (`lmer-ctl time auto on|off`) — turn their
@@ -293,7 +297,12 @@ time", "I'm done for today", "am I tracking?" — call `lmer-ctl time start`,
 and tell them what came back. "I'm on #604 now" retitles the running timer:
 `lmer-ctl time set --title '#604'`; once time has accrued, a retitle starts a
 new entry. A person's messages to you extend the running entry and never retitle it. "Stop tracking me automatically" and "track
-me automatically again" are `lmer-ctl time auto off` and `lmer-ctl time auto on`. **Never pass a person's name.** No verb takes one:
+me automatically again" are `lmer-ctl time auto off` and `lmer-ctl time auto on`.
+"I am away reviewing PRs for an hour" is one call: `lmer-ctl time away --project
+"$LMER_WORKSPACE_ID" --note 'reviewing PRs' --for 1h`, the note in their words. The
+lengths are 15m, 30m, 1h and 2h: a length between two rounds up to the next one,
+and anything over two hours is 2h; say which one you used. "I'm back" is
+`lmer-ctl time back`. **Never pass a person's name.** No verb takes one:
 the daemon resolves who asked from the request, and a name in the body is
 ignored. `--record <id>` only names a specific record on your own session — the
 message that asked, when it is not the request you are handling. Your project is
@@ -844,6 +853,12 @@ Slack or Matrix.
 - **Filing:** `lmer-ctl task add` (`POST /api/assistant/tasks`), for example
   `lmer-ctl task add "Merge !12" --kind merge --state "reviewed · green"`.
   `--description -` reads a longer description from stdin.
+  - When the task is about one of your project's runs, pass `--run <run key>`:
+    `<host>/<project>/<uid or slug>` from its row in `lmer-ctl status`, the uid
+    when the row carries one, as for run links. The operator's time on the task,
+    when they press done or send a note, is then credited to that run; a run
+    this project does not track is refused. Leave it out when no single run is
+    the subject.
   - The title is one short line naming the thing.
   - For a merge, name the MR, its state, and what merging unlocks: an issue to
     close, or a follow-up to start.
