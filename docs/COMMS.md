@@ -1474,9 +1474,10 @@ Sent by auth fix · develop · Alpha · box1/2985
 ```
 
 On Slack the text goes in `section` blocks and the line in a `context` block,
-which Slack shows small and grey. The plain `text` that notifications and
-history readers get ends with the same line. A text over a section's 3000
-characters is split at line ends, or inside a line where no link, entity or
+which Slack shows small and grey. The sections set `expand`, so Slack shows them
+in full instead of behind "see more" (#748). The plain `text` that
+notifications and history readers get ends with the same line. A text over a
+section's 3000 characters is split at line ends, or inside a line where no link, entity or
 backtick run is cut. A code fence split in two is closed and reopened. On matrix
 the plain `body` ends with the line. A `formatted_body` (`org.matrix.custom.html`)
 shows it in `<sub>` with Element's muted grey, after the escaped text; a post
