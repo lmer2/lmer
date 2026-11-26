@@ -22,6 +22,10 @@ OWNERSHIP_CHANGED = (
 THREAD_RELEASE = "/api/threads/release"
 #: Fields tied to one destination — what :func:`_queue` adds, and a DM reply's parent session.
 _QUEUED_FIELDS = ("workspace_id", "request_id", "instruction", "actions", "handoff", "parent")
+_BOUND = "SELECT request_id FROM request_context WHERE project_id=?"
+_NEXT_OPEN = ("SELECT id FROM requests WHERE project_id=? AND state IN "
+              "('queued','delivered','reply_sending','reply_uncertain') "
+              "AND id NOT IN (SELECT request_id FROM request_parking) ORDER BY rowid LIMIT 1")
 
 
 def preflight():
@@ -53,13 +57,20 @@ def refused_before_effect():
 
 
 def active(workspace_id):
+    """The project's bound request, binding the oldest open one when none is."""
+    # Decided on a reader first (#744): only a bind needs the write lock, and
+    # the write transaction decides again so two callers cannot bind two requests.
+    with projects.reader() as db:
+        db.execute("BEGIN")
+        row = db.execute(_BOUND, (workspace_id,)).fetchone()
+        if row:
+            return row[0]
+        if not db.execute(_NEXT_OPEN, (workspace_id,)).fetchone():
+            return None
     with projects.database() as db:
-        row = db.execute("SELECT request_id FROM request_context WHERE project_id=?", (workspace_id,)).fetchone()
+        row = db.execute(_BOUND, (workspace_id,)).fetchone()
         if not row:
-            row = db.execute("SELECT id FROM requests WHERE project_id=? AND state IN "
-                             "('queued','delivered','reply_sending','reply_uncertain') "
-                             "AND id NOT IN (SELECT request_id FROM request_parking) ORDER BY rowid LIMIT 1",
-                             (workspace_id,)).fetchone()
+            row = db.execute(_NEXT_OPEN, (workspace_id,)).fetchone()
             if row:
                 db.execute("INSERT INTO request_context VALUES (?,?)", (workspace_id, row[0]))
         return row[0] if row else None
@@ -93,7 +104,8 @@ def get(identity):
 
 
 def listing(workspace_id=None):
-    with projects.database() as db:
+    with projects.reader() as db:
+        db.execute("BEGIN")
         rows = [_decode(row) for row in db.execute("SELECT * FROM requests ORDER BY rowid DESC LIMIT 200")]
         for row in rows:
             parked = db.execute("SELECT at,by,reason FROM request_parking WHERE request_id=?", (row["id"],)).fetchone()
@@ -147,7 +159,7 @@ def _parkable(row):
 
 
 def _uncertain_actions(identity):
-    with projects.database() as db:
+    with projects.reader() as db:
         return [dict(action) for action in db.execute(
             "SELECT method,path,state FROM request_actions WHERE request_id=? AND state IN ('sending','uncertain')",
             (identity,))]
@@ -159,7 +171,7 @@ def _uncertain_effect(row):
 
 
 def _parked(identity):
-    with projects.database() as db:
+    with projects.reader() as db:
         return db.execute("SELECT 1 FROM request_parking WHERE request_id=?", (identity,)).fetchone() is not None
 
 
@@ -187,7 +199,7 @@ def recovery(row):
     if row["state"] != "invalid" and row["ownership"] == _current(row):
         return None
     uncertain = _uncertain(row)
-    with projects.database() as db:
+    with projects.reader() as db:
         bound = db.execute("SELECT 1 FROM request_context WHERE request_id=?", (row["id"],)).fetchone()
     released = row["state"] == "invalid" and not bound
     return {"code": "request_ownership_changed", "reason": row["error"] or OWNERSHIP_CHANGED,
@@ -583,7 +595,7 @@ def drain(state):
 
 
 def _unavailable(row, reason):
-    with projects.database() as db:
+    with projects.reader() as db:
         receipts = [dict(action) for action in db.execute(
             "SELECT method,path,state,result,error FROM request_actions WHERE request_id=?", (row["id"],))]
     return {"at": store.utc_now_iso(), "kind": "request_unavailable", "note": reason,
@@ -627,7 +639,7 @@ def reply(identity, text, *, workspace_id, session_id):
 
 def _for_thread(thread, workspace_id):
     """*workspace_id*'s requests for a thread, newest first."""
-    with projects.database() as db:
+    with projects.reader() as db:
         rows = [_decode(row) for row in db.execute(
             "SELECT * FROM requests WHERE project_id=? AND state NOT IN ('choice','choice_reply') ORDER BY rowid DESC",
             (workspace_id,))]
@@ -671,7 +683,8 @@ def _handoff_ids(base, workspace_id, target_id):
     new request instead of matching the first one.
     """
     previous, index = None, 0
-    with projects.database() as db:
+    with projects.reader() as db:
+        db.execute("BEGIN")
         while True:
             identity = hashlib.sha256(json.dumps([base, workspace_id, "handoff", target_id, index]).encode()).hexdigest()
             if not db.execute("SELECT 1 FROM requests WHERE id=?", (identity,)).fetchone():

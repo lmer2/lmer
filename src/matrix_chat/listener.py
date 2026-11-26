@@ -159,8 +159,9 @@ class Listener:
         root = resolve_thread_root(event)
         permalink = matrix_to_link(room_id, root)
         async with self._lock:
-            project_mention = (self.config.mentions.enabled and projects.enabled()
-                               and is_assistant_mention(event, self.config.account.user_id))
+            project_mention = (self.config.mentions.enabled
+                               and is_assistant_mention(event, self.config.account.user_id)
+                               and await asyncio.to_thread(projects.enabled))
             if not project_mention:
                 if self.sessions.touch(room_id, root) or is_thread_connected(room_id, root, kind="matrix"):
                     return

@@ -22,7 +22,7 @@ from lmer_timesheet import Entry, entry_path
 from . import sqlite_wal, store, timesheet_writer
 
 __all__ = [
-    "DB_FILE", "STATE_QUEUED", "STATE_FAILED", "OutboxRow", "database",
+    "DB_FILE", "STATE_QUEUED", "STATE_FAILED", "OutboxRow", "database", "reader",
     "enqueue", "enqueue_in", "notify_writer", "pending", "mark_delivered",
     "mark_failed", "outbox_status",
 ]
@@ -33,8 +33,12 @@ STATE_QUEUED = "queued"
 #: An attempt failed; the row is still queued and ``last_error`` says why.
 STATE_FAILED = "failed"
 
-#: Every table this store owns, each ``CREATE ... IF NOT EXISTS``, run on
-#: every open: a table added here exists the next time any caller connects.
+#: The schema :data:`_SCHEMA` and :data:`_ADDED_COLUMNS` build, as recorded in
+#: ``PRAGMA user_version``. **Bump it whenever either changes**: a connection
+#: builds the schema only when the file's number differs (#744).
+TIMESHEET_SCHEMA = 1
+
+#: Every table this store owns, each ``CREATE ... IF NOT EXISTS``.
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS outbox (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -138,8 +142,8 @@ _ADDED_COLUMNS = (
 def _add_columns(db) -> None:
     """Add any of :data:`_ADDED_COLUMNS` the file lacks.
 
-    Run under ``BEGIN IMMEDIATE``, so two connections opening an old file at
-    once cannot both add the same column.
+    Run under :func:`_ensure_schema`'s ``BEGIN IMMEDIATE``, so two connections
+    opening an old file at once cannot both add the same column.
     """
     for table, column, declaration in _ADDED_COLUMNS:
         present = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
@@ -151,11 +155,10 @@ def _migrate_prompts(db) -> None:
     """Move any ``prompts`` row (one per project, before #665) into
     ``key_prompts`` as that project's run-less prompt.
 
-    ``prompts`` itself stays, so an older daemon can still open the file.
-
-    Checked first because this runs on every :func:`database` call, reads
-    included, and ``DELETE FROM prompts`` dirties pages even on an empty table:
-    unconditionally, every status read was a real write and commit.
+    ``prompts`` itself stays, so an older daemon can still open the file, and
+    can still write it: so every :func:`database` call checks, and a
+    :func:`reader` that finds a row opens one first. Checked before writing
+    because ``DELETE FROM prompts`` dirties pages even on an empty table.
     """
     if not db.execute("SELECT 1 FROM prompts LIMIT 1").fetchone():
         return
@@ -181,17 +184,65 @@ class OutboxRow:
     last_attempt_at: Optional[str]
 
 
-@contextmanager
-def database():
+def _ensure_schema(db) -> None:
+    """Build the schema unless the file already records this one, as
+    :func:`lmer_platform.projects._ensure_schema` does: check, then check
+    again under ``BEGIN IMMEDIATE``."""
+    if db.execute("PRAGMA user_version").fetchone()[0] == TIMESHEET_SCHEMA:
+        return
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute("PRAGMA user_version").fetchone()[0] != TIMESHEET_SCHEMA:
+            for statement in _SCHEMA:
+                db.execute(statement)
+            _add_columns(db)
+            db.execute(f"PRAGMA user_version = {TIMESHEET_SCHEMA}")
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def _connect() -> sqlite3.Connection:
     path = store.platform_dir() / DB_FILE
     sqlite_wal.create_private(path)
-    with closing(sqlite3.connect(path, timeout=30)) as db, db:
+    db = sqlite3.connect(path, timeout=30)
+    try:
         sqlite_wal.prepare(db, durable=True)
         db.row_factory = sqlite3.Row
-        db.executescript(";\n".join(_SCHEMA) + ";")
+        _ensure_schema(db)
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+@contextmanager
+def database():
+    """A write transaction: ``BEGIN IMMEDIATE``, committed when the block ends."""
+    with closing(_connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        _add_columns(db)
         _migrate_prompts(db)
+        yield db
+
+
+@contextmanager
+def reader():
+    """One read snapshot that takes no write lock, for a call that only reads (#744).
+
+    ``query_only`` rather than ``mode=ro``, for the reason
+    :func:`lmer_platform.projects.reader` gives. The legacy ``prompts`` check
+    is the snapshot's first read, so what the caller reads has none left over.
+    """
+    with closing(_connect()) as db:
+        db.execute("PRAGMA query_only = ON")
+        while True:
+            db.execute("BEGIN")
+            if not db.execute("SELECT 1 FROM prompts LIMIT 1").fetchone():
+                break
+            db.rollback()
+            with database():
+                pass
         yield db
 
 
@@ -240,7 +291,7 @@ def notify_writer() -> None:
 
 def pending() -> list[OutboxRow]:
     """Every undelivered row, oldest first."""
-    with database() as db:
+    with reader() as db:
         return [OutboxRow(**dict(row)) for row in db.execute("SELECT * FROM outbox ORDER BY seq")]
 
 
@@ -265,7 +316,7 @@ def outbox_status() -> dict:
     The oldest row is the one every later row waits behind, so its error is
     the one that explains the queue.
     """
-    with database() as db:
+    with reader() as db:
         depth = db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
         failed = db.execute(
             "SELECT COUNT(*) FROM outbox WHERE state=?", (STATE_FAILED,)

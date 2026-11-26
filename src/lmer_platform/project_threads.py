@@ -43,20 +43,39 @@ def remember(session_id, permalink):
 
 
 def observe_connectors():
-    component = connectors.ensure_connectors()
-    for session, records in component.sessions().items():
-        for record in records:
-            remember(session, record["permalink"])
+    """Record every connector's and standing thread's owner row, writing only what changed.
+
+    Runs on every :func:`ownership` read, so a pass that finds nothing new opens
+    no write transaction (#744). A connector record replaces its row, as
+    :func:`remember` does; a standing thread only adds a missing one.
+    """
+    if not projects.enabled():
+        return
+    replaced = {}
+    for session, records in connectors.ensure_connectors().sessions().items():
+        owner = session_owner(session) if records else None
+        for record in records if owner else ():
+            replaced[(key(record["permalink"]), owner["owner"])] = (owner["project_id"], owner["run_key"])
+    added = {}
     for project in projects.listing():
         for permalink in project["settings"].get("threads") or []:
-            with projects.database() as db:
-                db.execute("INSERT OR IGNORE INTO thread_owners VALUES (?,?,?,NULL)",
-                           (key(permalink), f"project:{project['id']}", project["id"]))
+            added.setdefault((key(permalink), f"project:{project['id']}"), (project["id"], None))
+    if not replaced and not added:
+        return
+    with projects.reader() as db:
+        stored = {(row[0], row[1]): (row[2], row[3]) for row in db.execute(
+            "SELECT thread,owner,project_id,run_key FROM thread_owners")}
+    replace = [(*pair, *value) for pair, value in replaced.items() if stored.get(pair) != value]
+    add = [(*pair, value[0]) for pair, value in added.items() if pair not in stored and pair not in replaced]
+    if replace or add:
+        with projects.database() as db:
+            db.executemany("INSERT OR REPLACE INTO thread_owners VALUES (?,?,?,?)", replace)
+            db.executemany("INSERT OR IGNORE INTO thread_owners VALUES (?,?,?,NULL)", add)
 
 
 def ownership(permalink, parent=None):
     observe_connectors()
-    with projects.database() as db:
+    with projects.reader() as db:
         rows = [dict(row) for row in db.execute("SELECT * FROM thread_owners WHERE thread=? ORDER BY owner", (key(permalink),))]
     found = []
     for row in rows:

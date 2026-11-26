@@ -437,7 +437,8 @@ async def handle_mention(event, say):
     thread_ts = event.get("thread_ts") or event.get("ts")
 
     if MENTIONS.enabled:
-        if not projects.enabled() and (session_manager.touch(channel, thread_ts) or is_thread_connected(channel, thread_ts)):
+        if not await asyncio.to_thread(projects.enabled) and (
+                session_manager.touch(channel, thread_ts) or is_thread_connected(channel, thread_ts)):
             return
         await _forward_assistant(channel, event)
         return

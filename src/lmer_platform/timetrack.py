@@ -747,7 +747,7 @@ class Tracker:
         refusal = self._refusal(person)
         if refusal is not None:
             return refusal
-        with timesheet_store.database() as db:
+        with timesheet_store.reader() as db:
             row = db.execute("SELECT * FROM key_prompts WHERE id=?", (int(prompt_id),)).fetchone()
         if row is None or row["person"] != person:
             return Result(REFUSED, reasons=(f"prompt {prompt_id} is not one of {person}'s",))
@@ -797,7 +797,7 @@ class Tracker:
 
     def prompt_workspace(self, person: str, prompt_id: int) -> Optional[str]:
         """The project *person*'s prompt *prompt_id* is for, or ``None``."""
-        with timesheet_store.database() as db:
+        with timesheet_store.reader() as db:
             row = db.execute("SELECT person, workspace_id FROM key_prompts WHERE id=?",
                              (int(prompt_id),)).fetchone()
         return row["workspace_id"] if row is not None and row["person"] == person else None
@@ -988,7 +988,7 @@ class Tracker:
         now = _at(self._now())
         settings = _settings()
         cutoff = _cutoff(now, settings)
-        with timesheet_store.database() as db:
+        with timesheet_store.reader() as db:
             timer = _read_timer(db, person)
             pause = _read_pause(db, person)
             auto_off = _read_auto_off(db, person)
@@ -1071,7 +1071,7 @@ class Tracker:
         key = projects.project_key(workspace_id)
         cutoff = _cutoff(_at(self._now()), _settings())
         out = {"titles": [], "clients": [], "fields": {}}
-        with timesheet_store.database() as db:
+        with timesheet_store.reader() as db:
             rows = db.execute(
                 "SELECT kind, value FROM recents WHERE person=? AND project_key=? AND last_used>=?"
                 " ORDER BY last_used DESC, value", (person, key, cutoff),
@@ -1088,7 +1088,7 @@ class Tracker:
     def kept_entries(self, person: str) -> list:
         """*person*'s entries kept locally for being too short (D11), newest first."""
         cutoff = _cutoff(_at(self._now()), _settings())
-        with timesheet_store.database() as db:
+        with timesheet_store.reader() as db:
             rows = db.execute("SELECT * FROM kept WHERE person=? AND at>=? ORDER BY start DESC",
                               (person, cutoff)).fetchall()
         return [{
