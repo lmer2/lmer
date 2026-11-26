@@ -260,6 +260,9 @@ def test_the_stamp_moves_forward_on_a_second_read(
 # whether a container starts.
 
 class _Started:
+    #: What answer and resume results carry: the session they started.
+    session = type("Session", (), {"session_id": "s-new"})()
+
     def to_dict(self):
         return {"session_id": "s-new"}
 

@@ -811,7 +811,7 @@ def _call_pending_take(args) -> Call:
 
 
 def _task_fields(args) -> dict:
-    body = _given(args, ("kind", "state"))
+    body = _given(args, ("kind", "state", "run"))
     if args.description_file is not None:
         try:
             body["description"] = Path(args.description_file).read_text(encoding="utf-8")
@@ -864,6 +864,23 @@ def _call_time_start(args) -> Call:
 
 def _call_time_stop(args) -> Call:
     return Call("POST", "/api/time/stop", body=_given(args, ("project", "record")))
+
+
+#: ``--for`` spellings -> minutes, the lengths a hold may have (issue #753, D31).
+_HOLD_LENGTHS = {"15m": 15, "30m": 30, "1h": 60, "2h": 120}
+
+
+def _call_time_away(args) -> Call:
+    body = {"note": args.note, "minutes": _HOLD_LENGTHS[args.length],
+            **_given(args, ("project", "client", "title", "record"))}
+    fields = _field_values(args.fields)
+    if fields is not None:
+        body["fields"] = fields
+    return Call("POST", "/api/time/away", body=body)
+
+
+def _call_time_back(args) -> Call:
+    return Call("DELETE", "/api/time/away", body=_given(args, ("project", "record")))
 
 
 def _call_time_set(args) -> Call:
@@ -924,6 +941,8 @@ def _call_time_defaults_set(args) -> Call:
     body = {key: getattr(args, key) for key in _TIME_DEFAULT_KEYS if getattr(args, key) is not None}
     if args.tracking is not None:
         body["tracking"] = args.tracking == "on"
+    if args.count_actions is not None:
+        body["count_actions"] = args.count_actions == "on"
     if not body:
         raise CtlError("time defaults set needs at least one setting to change")
     return Call("PATCH", "/api/time/defaults", body=body)
@@ -1547,6 +1566,8 @@ def create_parser() -> argparse.ArgumentParser:
     for verb in (task_add, task_update):
         verb.add_argument("--kind", choices=TASK_KINDS)
         verb.add_argument("--state", help="One line of current status, e.g. 'reviewed · green · no threads open'.")
+        verb.add_argument("--run", help="The run key the task is for; the operator's time on it is credited "
+                                        "there. Empty clears it on update.")
         source = verb.add_mutually_exclusive_group()
         source.add_argument("--description", help="Markdown body; '-' reads stdin.")
         source.add_argument("--description-file", help="Read the markdown body from this file.")
@@ -1831,6 +1852,30 @@ def _add_time(sub) -> None:
     stop.add_argument("--record", help=record_help)
     stop.set_defaults(call=_call_time_stop)
 
+    away = time_sub.add_parser(
+        "away",
+        help=("Hold their running entry while they work away from lmer, so it does not go idle "
+              "and no new one starts; with nothing running it starts one held "
+              "(POST /api/time/away)."),
+    )
+    away.add_argument("--note", required=True, help="What they are doing, e.g. 'reviewing PRs'.")
+    away.add_argument("--for", dest="length", required=True, choices=tuple(_HOLD_LENGTHS),
+                      help="How long at most; the time counts up to it, and the idle grace runs from there.")
+    away.add_argument("--project", help="The project, needed when nothing is running.")
+    away.add_argument("--client", help="When nothing is running: the new entry's client label.")
+    away.add_argument("--title", help="When nothing is running: the new entry's title.")
+    away.add_argument("--field", dest="fields", action="append", metavar="KEY=VALUE",
+                      help="When nothing is running: a handler field; repeatable.")
+    away.add_argument("--record", help=record_help)
+    away.set_defaults(call=_call_time_away)
+
+    back = time_sub.add_parser(
+        "back", help="End their hold now; the entry carries on (DELETE /api/time/away).",
+    )
+    back.add_argument("--project", help="Only if the running timer is on this project.")
+    back.add_argument("--record", help=record_help)
+    back.set_defaults(call=_call_time_back)
+
     set_p = time_sub.add_parser(
         "set",
         help=(
@@ -1917,6 +1962,8 @@ def _add_time(sub) -> None:
     defaults_sub = defaults.add_subparsers(dest="defaults_action", metavar="ACTION")
     defaults_set = defaults_sub.add_parser("set", help="Change them; an empty value clears one.")
     defaults_set.add_argument("--tracking", choices=("on", "off"), help="The time_tracking switch.")
+    defaults_set.add_argument("--count-actions", choices=("on", "off"),
+                              help="Whether actions in the control UI count as activity, besides messages.")
     defaults_set.add_argument("--default-person", metavar="KEY",
                               help="The person the operator credential acts for.")
     for flag, unit in (("idle-grace-minutes", "minutes"), ("min-entry-seconds", "seconds"),

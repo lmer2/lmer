@@ -502,6 +502,19 @@ ROUTE_TABLE = [
     (["time", "stop"], "POST", "/api/time/stop", None, {}),
     (["time", "stop", "--record", "s-a/000004"], "POST", "/api/time/stop", None,
      {"record": "s-a/000004"}),
+    (["task", "add", "Merge !12", "--run", "forge.test/team/app/fix-12"], "POST", "/api/assistant/tasks",
+     None, {"title": "Merge !12", "run": "forge.test/team/app/fix-12"}),
+    (["task", "update", "t-1", "--run", ""], "PATCH", "/api/assistant/tasks/t-1", None, {"run": ""}),
+    # #753: the working-away hold.
+    (["time", "away", "--note", "reviewing PRs", "--for", "1h"], "POST", "/api/time/away", None,
+     {"note": "reviewing PRs", "minutes": 60}),
+    (["time", "away", "--note", "call", "--for", "15m", "--project", "w-1", "--field", "task_id=abc",
+      "--record", "s-a/000004"], "POST", "/api/time/away", None,
+     {"note": "call", "minutes": 15, "project": "w-1", "record": "s-a/000004",
+      "fields": {"task_id": "abc"}}),
+    (["time", "back"], "DELETE", "/api/time/away", None, {}),
+    (["time", "back", "--record", "s-a/000004"], "DELETE", "/api/time/away", None,
+     {"record": "s-a/000004"}),
     (["time", "set", "--title", "#604 now"], "PATCH", "/api/time/current", None,
      {"title": "#604 now"}),
     (["time", "set", "--client", "", "--field", "task_id=abc123", "--record", "s-a/000004"],
@@ -527,6 +540,8 @@ ROUTE_TABLE = [
     (["time", "defaults", "set", "--tracking", "off", "--idle-grace-minutes", "20",
       "--default-person", ""], "PATCH", "/api/time/defaults", None,
      {"tracking": False, "idle_grace_minutes": "20", "default_person": ""}),
+    (["time", "defaults", "set", "--count-actions", "off"], "PATCH", "/api/time/defaults", None,
+     {"count_actions": False}),
     (["time", "me", "--key", "sam", "--name", "Sam"], "POST", "/api/time/me", None,
      {"key": "sam", "name": "Sam"}),
     (["time", "me"], "POST", "/api/time/me", None, {}),
@@ -546,6 +561,17 @@ def test_a_verb_is_one_route_and_the_arguments_it_was_given(
     assert (call.method, call.path) == (method, path)
     assert call.params == params
     assert call.body == body
+
+
+@pytest.mark.parametrize("argv", [
+    ["time", "away", "--note", "x", "--for", "45m"],
+    ["time", "away", "--for", "1h"],
+])
+def test_a_hold_needs_a_note_and_one_of_the_lengths(configured, capsys, argv):
+    transport = Recorder()
+    with pytest.raises(SystemExit):
+        ctl.main(argv, transport=transport)
+    assert transport.calls == []
 
 
 def test_time_set_with_nothing_to_change_is_refused_before_the_request(configured, capsys):

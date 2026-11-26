@@ -60,6 +60,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets as secrets_mod
 import sqlite3
 import time
@@ -226,7 +227,7 @@ from .workrepo import (
     run_dirs,
 )
 from . import channel_routes, projects, project_context as project_scope, project_requests, project_threads
-from . import timesheet_handlers, timetrack, timetrack_activity, timetrack_entries, timetrack_live
+from . import timesheet_handlers, timetrack, timetrack_activity, timetrack_entries, timetrack_live, timetrack_runs
 from .people import CREDENTIAL_CONNECTOR, CREDENTIAL_OPERATOR, META_CREDENTIAL, Registry
 from .people import identity_of as people_identity
 from . import time_settings
@@ -277,6 +278,99 @@ STATE_RETRY_AFTER_SECONDS = "5"
 #: ``retryable``; ``lmer-ctl spawn`` resends this code and no other.
 THREAD_CHECK_RATE_LIMITED = "thread_check_rate_limited"
 
+
+
+#: Routes whose success is the operator's work (issue #753, D29):
+#: ``(method, path) -> (action kind, may start a timer)``. A route that needs
+#: more than the request's binding calls :func:`_count_action` itself.
+_ACTION_ROUTES = {
+    ("POST", "/api/sessions/{session_id}/wind-down"): ("run_wind_down", True),
+    **{(method, path): ("housekeeping", False) for method, path in (
+        ("POST", "/api/sessions/{session_id}/exit"),
+        ("POST", "/api/runs/forget"),
+        ("POST", "/api/sessions/{session_id}/forget"),
+        ("POST", "/api/runs/adopt"),
+        ("POST", "/api/runs/move"),
+        ("POST", "/api/runs/mute"),
+        ("POST", "/api/runs/unmute"),
+        ("POST", "/api/sessions/{session_id}/mute"),
+        ("POST", "/api/sessions/{session_id}/unmute"),
+        ("POST", "/api/runs/relate"),
+        ("POST", "/api/runs/unrelate"),
+        ("POST", "/api/runs/meta"),
+        ("POST", "/api/sessions/{session_id}/threads"),
+        ("DELETE", "/api/sessions/{session_id}/threads/{thread_id}"),
+        ("POST", "/api/sessions/{session_id}/threads/{thread_id}/recover"),
+        ("POST", "/api/sessions/{session_id}/references"),
+        ("DELETE", "/api/sessions/{session_id}/references/{reference_id}"),
+        ("POST", "/api/sessions/{session_id}/documents/{name}/marks"),
+        ("PATCH", "/api/projects/{workspace_id}"),
+        ("POST", "/api/projects/{workspace_id}/restore"),
+        ("PUT", "/api/projects/{workspace_id}/channel-routes"),
+        ("POST", "/api/assistant/start"),
+        ("POST", "/api/assistant/stop"),
+        ("POST", "/api/assistant/rotate"),
+        ("POST", "/api/assistant/requests/{request_id}/park"),
+        ("POST", "/api/assistant/requests/{request_id}/release"),
+        ("POST", "/api/threads/release"),
+        ("POST", "/api/assistant/instructions"),
+        ("POST", "/api/assistant/handoff"),
+    )},
+}
+#: A terminal escape sequence: what a focus report, an arrow key or a reply to
+#: a terminal query is made of. Input that is only these is not typing.
+_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]P^_X][^\x07\x1b]*(?:\x07|\x1b\\)|O.|[@-Z\\-_])")
+
+
+def _acts_as_person(caller) -> bool:
+    """*caller* is ``default_person`` acting (#753, D29): the operator credential,
+    with no other principal named."""
+    return getattr(caller, "kind", None) == CALLER_OPERATOR and not getattr(caller, "principal", None)
+
+
+def _count_action(caller, kind: str, *, may_start: bool, workspace_id: Optional[str] = None,
+                  session: Optional[str] = None, run: Optional[str] = None) -> None:
+    """The operator credential's *kind* action as time activity (issue #753, D29).
+
+    Any other credential is an agent's or a connector's, never a person's, and
+    an operator-credential call naming another principal (the Matrix bridge)
+    is that principal's, not ``default_person``'s. Only queues: the consumer's thread decides, so this never blocks or fails
+    the route.
+    """
+    if not _acts_as_person(caller):
+        return
+    activity = timetrack_activity.get_activity()
+    if activity is not None:
+        activity.note_action(kind, may_start=may_start, workspace_id=workspace_id, session=session,
+                             run=run)
+
+
+def _is_typing(data: object) -> bool:
+    """*data* holds a keystroke that is not part of an escape sequence."""
+    return isinstance(data, str) and bool(_ESCAPE_RE.sub("", data))
+
+
+def _count_typing(caller, session_id: str, data: object, append_newline: object) -> None:
+    """Input written to a session's terminal: typing, unless it is only escapes."""
+    if _is_typing(data) or append_newline:
+        _count_action(caller, timetrack_activity.ACTION_TERMINAL, may_start=True, session=session_id)
+
+
+def _count_route_action(request, caller) -> None:
+    """:data:`_ACTION_ROUTES`' entry for this request, once its handler succeeded."""
+    try:
+        route = request.scope.get("route")
+        spec = _ACTION_ROUTES.get((request.method, getattr(route, "path", None)))
+        if spec is None:
+            return
+        kind, may_start = spec
+        binding = getattr(request.state, "project_binding", None) or {}
+        _count_action(caller, kind, may_start=may_start, workspace_id=binding.get("workspace_id"),
+                      session=binding.get("session") or request.path_params.get("session_id"),
+                      run=binding.get("key"))
+    except Exception as exc:  # a response is never lost to time tracking
+        logger.warning("platform_time_route_action_failed path=%s error=%s", request.url.path, exc)
 
 def _busy_detail(reason: str, *, retryable: bool, advice: str) -> dict:
     """The body of a 503 for state contention: the cause, then what to do.
@@ -2321,6 +2415,9 @@ class Caller:
     name: Optional[str] = None
     channel: Optional[str] = None
     session_id: Optional[str] = None
+    #: ``X-Lmer-Principal`` on an operator-credential call: someone else, such as
+    #: a Matrix sender the bridge acts for, is acting with the shared secret (#753).
+    principal: Optional[str] = None
 
     @property
     def is_assistant(self) -> bool:
@@ -2893,10 +2990,15 @@ def create_app(
     health_threads = anyio.CapacityLimiter(HEALTH_THREADS)
 
     async def authenticate(
-        authorization: Optional[str] = Header(default=None)
+        authorization: Optional[str] = Header(default=None),
+        principal: Optional[str] = Header(default=None, alias="X-Lmer-Principal"),
     ) -> Caller:
         """Authenticate on the control limiter; see :func:`_authenticate`."""
-        return await anyio.to_thread.run_sync(_authenticate, authorization, limiter=control)
+        caller = await anyio.to_thread.run_sync(_authenticate, authorization, limiter=control)
+        # Called directly (a test), the parameter is still Header's FieldInfo.
+        if isinstance(principal, str) and principal and caller.kind == CALLER_OPERATOR:
+            caller = replace(caller, principal=principal)
+        return caller
 
     async def authenticate_for_health(
         authorization: Optional[str] = Header(default=None)
@@ -2992,11 +3094,14 @@ def create_app(
         )
         with project_api.applied(binding):
             request.state.binding_done = True
+            request.state.project_binding = binding
             yield
 
     async def require_secret(request: Request, caller: Caller = Depends(authenticate)):
         async with _bound(request, caller, control):
             yield caller
+        # Reached only when the handler returned: a refusal raises through the yield.
+        _count_route_action(request, caller)
 
     async def require_secret_for_health(request: Request, caller: Caller = Depends(authenticate_for_health)):
         """:func:`require_secret` — the same checks and refusals — on health's own limiter."""
@@ -3366,6 +3471,10 @@ def create_app(
             "  POST /api/time/stop         stop by hand {record?,project?}; a\n"
             "                              pause follows only when\n"
             "                              time_pause_hours is set\n"
+            "  POST /api/time/away         hold the running entry while away\n"
+            "                              {note,minutes,project?,client?,title?,\n"
+            "                              fields?,record?}; minutes 15/30/60/120\n"
+            "  DELETE /api/time/away       back: end the hold {project?,record?}\n"
             "  PATCH /api/time/current     edit the running timer {client?,title?,\n"
             "                              fields?,record?,base?}; \"\" clears a\n"
             "                              value; a change after time accrued\n"
@@ -3690,6 +3799,43 @@ def create_app(
         result = tracker.stop(acting["person"], workspace_id, at=tracker.now(), trigger="manual")
         return _time_result(result, acting, caller)
 
+    @app.post("/api/time/away", dependencies=guard)
+    def time_away(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """Hold the acting person's running entry while they work away from lmer (#753, D31).
+
+        With nothing running it starts one on ``project``, held from its start,
+        with ``client``, ``title`` and ``fields`` checked as a manual start's.
+        """
+        project_requests.preflight()
+        body = body or {}
+        tracker = _time_tracker(caller)
+        acting = _time_acting(tracker, caller, _time_text(body, "record"))
+        minutes = body.get("minutes")
+        if isinstance(minutes, bool) or not isinstance(minutes, int):
+            raise TimeRefusal(400, "time_invalid",
+                              f"minutes must be one of {', '.join(map(str, timetrack.HOLD_MINUTES))}.")
+        note = body.get("note")
+        if not isinstance(note, str):
+            raise TimeRefusal(400, "time_invalid", "note must be text: what you are doing away.")
+        workspace_id = _time_scope(caller, _time_text(body, "project"))
+        values = _time_values(body)
+        project_requests.effect()
+        result = tracker.hold(acting["person"], workspace_id, note=note, minutes=minutes,
+                              at=tracker.now(), **values)
+        return _time_result(result, acting, caller)
+
+    @app.delete("/api/time/away", dependencies=guard)
+    def time_back(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """End the acting person's hold now: the entry carries on (#753, D31)."""
+        project_requests.preflight()
+        body = body or {}
+        tracker = _time_tracker(caller)
+        acting = _time_acting(tracker, caller, _time_text(body, "record"))
+        workspace_id = _time_scope(caller, _time_text(body, "project"))
+        project_requests.effect()
+        result = tracker.release_hold(acting["person"], workspace_id, at=tracker.now())
+        return _time_result(result, acting, caller)
+
     @app.patch("/api/time/current", dependencies=guard)
     def time_update(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
         """Edit the running timer's client, title or handler fields (D8)."""
@@ -3709,7 +3855,10 @@ def create_app(
             if running is not None:
                 _time_scope(caller, running["workspace_id"])
         project_requests.effect()
-        result = tracker.update_running(acting["person"], base=base, **values)
+        result = tracker.update_running(acting["person"], base=base, by_person=_acts_as_person(caller),
+                                        **values)
+        if result.ok and result.timer is not None:
+            _count_action(caller, "time_edit", may_start=False, workspace_id=result.timer.workspace_id)
         return _time_result(result, acting, caller)
 
     @app.put("/api/time/auto", dependencies=guard)
@@ -3964,6 +4113,7 @@ def create_app(
             raise TimeRefusal(getattr(exc, "status", 400) or 400,
                               getattr(exc, "code", None) or "time_invalid", str(exc)) from exc
         settings = row["settings"]
+        _count_action(caller, "housekeeping", may_start=False, workspace_id=workspace_id)
         return {"workspace_id": workspace_id, "project_key": projects.project_key(workspace_id),
                 **{key: settings.get(field) for key, field in named.items() if key != "project_key"}}
 
@@ -4233,6 +4383,8 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc))
         except SpawnError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        _count_action(caller, "run_spawn", may_start=True, workspace_id=project_scope.current(),
+                      session=result.session_id)
         return result.to_dict()
 
     # --- one session's terminal (spec D16, T16) ------------------------------
@@ -4453,6 +4605,8 @@ def create_app(
             )
         except SessionIOError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        # Typing into the session: no bus message carries it (issue #753).
+        _count_typing(caller, session_id, data, body.get("append_newline"))
         answer = {"session": session_id, "bytes_written": reply.get("bytes_written")}
         # Only when Enter was asked for, and only from the control plane's own
         # answer: the supervisor writes the CR and cannot observe whether the TUI
@@ -4739,6 +4893,10 @@ def create_app(
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
         except AskChannelError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        # A filed answer writes no bus record to count it (issue #753); one that
+        # names its author is that author's, not default_person's.
+        if not body.get("author"):
+            _count_action(caller, "question_answer", may_start=True, session=session_id)
         _note_check(caller, session_id=session_id)
         return {
             "session": session_id,
@@ -5616,6 +5774,8 @@ def create_app(
                 raise WebSocketDisconnect(code=WS_POLICY_VIOLATION) from exc
             except (SessionIOError, projects.ProjectError) as exc:
                 await send_status(websocket, "input_failed", str(exc))
+            else:
+                _count_typing(caller, session_id, data, frame.get("append_newline"))
             return
 
         if kind == "resize":
@@ -6371,6 +6531,9 @@ def create_app(
         except SpawnError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         _note_check_started(caller, result, body)
+        # The execution this started, which on a schema-2 run is a new row (#753).
+        _count_action(caller, "run_continue", may_start=True, workspace_id=project_scope.current(),
+                      session=getattr(getattr(result, "session", None), "session_id", None))
         return result.to_dict()
 
     @app.post("/api/runs/resume", dependencies=guard, status_code=202)
@@ -6451,6 +6614,9 @@ def create_app(
         except SpawnError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         _note_check_started(caller, result, body)
+        # The execution this started, which on a schema-2 run is a new row (#753).
+        _count_action(caller, "run_continue", may_start=True, workspace_id=project_scope.current(),
+                      session=getattr(getattr(result, "session", None), "session_id", None))
         return result.to_dict()
 
     # --- the orchestrating assistant (spec §8, T60) ---------------------------
@@ -6855,8 +7021,27 @@ def create_app(
         except StoreError as exc:
             raise HTTPException(status_code=503, detail=f"The task list is unavailable: {exc}") from exc
 
+    def _task_run(body: dict) -> dict:
+        """*body* with its ``run`` as the canonical key of a run tracked in this
+        project; a run that is not refuses the filing, so the filer finds out (#753)."""
+        if not isinstance(body, dict) or not body.get("run"):
+            return body
+        key = operator_tasks.run_key(body["run"])
+        if not projects.enabled():
+            return {**body, "run": key}
+        canonical = timetrack_runs.resolve_key(key)
+        home = projects.run_home(canonical) if canonical else None
+        if not home or home["project_id"] != project_scope.current():
+            raise operator_tasks.TaskError(f"run {key} is not tracked in this project")
+        return {**body, "run": canonical}
+
     def _task_effect(_task: dict) -> None:
         project_requests.effect()
+
+    def _count_task(caller: Caller, task, *, kind: str = "task_clear") -> None:
+        """Part 1 of #753 (D30): the task's project, and the run it was filed for."""
+        run = task.get("run") if isinstance(task, dict) else None
+        _count_action(caller, kind, may_start=True, workspace_id=project_scope.current(), run=run or None)
 
     def _spooler(note: Optional[str], *, cleared: bool, sent: dict):
         def spool(task: dict) -> None:
@@ -6875,13 +7060,13 @@ def create_app(
     def operator_task_add(body: dict, caller: Caller = Depends(require_secret)) -> dict:
         project_requests.preflight()
         _task_caller(caller, writer="assistant")
-        return _task_call(lambda: operator_tasks.add(body, commit=_task_effect))
+        return _task_call(lambda: operator_tasks.add(_task_run(body), commit=_task_effect))
 
     @app.patch("/api/assistant/tasks/{task_id}", dependencies=guard)
     def operator_task_update(task_id: str, body: dict, caller: Caller = Depends(require_secret)) -> dict:
         project_requests.preflight()
         _task_caller(caller, writer="assistant")
-        return _task_call(lambda: operator_tasks.update(task_id, body, commit=_task_effect))
+        return _task_call(lambda: operator_tasks.update(task_id, _task_run(body), commit=_task_effect))
 
     @app.delete("/api/assistant/tasks/{task_id}", dependencies=guard)
     def operator_task_withdraw(task_id: str, caller: Caller = Depends(require_secret)) -> dict:
@@ -6897,6 +7082,7 @@ def create_app(
         sent = {}
         task = _task_call(lambda: operator_tasks.remove(
             task_id, by="operator", commit=_spooler(note, cleared=True, sent=sent)))
+        _count_task(caller, task)
         return {"task": task, "note": note, **sent}
 
     @app.post("/api/assistant/tasks/{task_id}/note", dependencies=guard)
@@ -6907,6 +7093,7 @@ def create_app(
         task = _task_call(lambda: operator_tasks.get(task_id))
         sent = {}
         _task_call(lambda: _spooler(note, cleared=False, sent=sent)(task))
+        _count_task(caller, task, kind="task_note")
         return {"task": task, "note": note, **sent}
 
     @app.get("/api/assistant/config", dependencies=guard)

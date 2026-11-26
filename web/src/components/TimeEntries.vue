@@ -16,7 +16,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   mdiAlertOutline, mdiChevronDown, mdiChevronUp, mdiGestureTapButton, mdiLinkVariant, mdiMessageTextOutline,
-  mdiOpenInNew, mdiPencilOutline, mdiRefresh, mdiSleep, mdiSwapHorizontal,
+  mdiOpenInNew, mdiPencilOutline, mdiRefresh, mdiSleep, mdiSwapHorizontal, mdiWalk,
 } from '@mdi/js'
 import { fetchTimeEntries } from '../api.js'
 import { issueLabel, targetLink } from '../format.js'
@@ -220,6 +220,11 @@ function identityRun(row) {
   const href = `lmer://run/${run}`
   return { text: run, href, ref: parseRunRef(href) }
 }
+// Spans the person held the entry while working away (#753); times are UTC, as the rest.
+function awayCount(row) {
+  const count = row.away?.length || 0
+  return `${count} ${count === 1 ? 'span' : 'spans'} away: ${row.away.map(span => span.note).join(', ')}`
+}
 function runCount(row) {
   const count = row.sessions?.length || 0
   return `${count} linked ${count === 1 ? 'run' : 'runs'}`
@@ -342,6 +347,9 @@ onBeforeUnmount(() => {
             <span v-if="row.sessions?.length" class="time-entry-run-count text-body-small" role="img"
               :aria-label="runCount(row)" :title="runCount(row)">
               <v-icon :icon="mdiLinkVariant" size="18" />{{ row.sessions.length }}</span>
+            <span v-if="row.away?.length" class="time-entry-away-count text-body-small" role="img"
+              :aria-label="awayCount(row)" :title="awayCount(row)">
+              <v-icon :icon="mdiWalk" size="18" />{{ row.away.length }}</span>
             <span v-if="row.handler" class="time-entry-handler text-body-small text-medium-emphasis">
               {{ row.handler_label || row.handler }}</span>
             <span v-for="(value, field) in row.fields || {}" :key="field" class="time-entry-field text-body-small"
@@ -380,6 +388,16 @@ onBeforeUnmount(() => {
                 <dd class="time-entry-identity">
                   <a :href="identityRun(row).href" @click="openRun($event, identityRun(row).ref)"
                     @auxclick="openRun($event, identityRun(row).ref)">{{ identityRun(row).text }}</a>
+                </dd>
+              </template>
+              <template v-if="row.away?.length">
+                <dt>away</dt>
+                <dd>
+                  <ul class="time-entry-away">
+                    <li v-for="(span, index) in row.away" :key="index" class="time-entry-away-span">
+                      {{ timeOf(span.start, dayOf(row.start)) }}–{{ span.end ? timeOf(span.end, dayOf(row.start)) : 'now' }} {{ span.note }}
+                    </li>
+                  </ul>
                 </dd>
               </template>
               <template v-if="row.sessions?.length">

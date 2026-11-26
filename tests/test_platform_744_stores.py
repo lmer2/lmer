@@ -133,7 +133,7 @@ def test_ingress_reads_take_no_write_lock_and_build_nothing(platform):
 
 # The schema numbers have to move with the schema, as tests/test_platform_projects_db.py
 # pins for projects and assistant_history: bump the number, then update the hash.
-TIMESHEET_FINGERPRINT = "81955372cd7c8f54fac278685cd7ef555de8a2e66e12d97fe23d9023a0ad8998"
+TIMESHEET_FINGERPRINT = "fc43f5dbbf5d1237a30971847950be462a634b4b97d2ad7d8369bbc809f3be71"
 INGRESS_FINGERPRINT = "35e1f372dff124145ab8334b0de56260222cff62ece4cf2d2831687070a08de3"
 
 
@@ -144,7 +144,7 @@ def test_the_timesheet_schema_number_moves_with_its_ddl():
         "timesheet_store._SCHEMA, _ADDED_COLUMNS or _add_columns changed: bump TIMESHEET_SCHEMA, "
         "then update this fingerprint"
     )
-    assert timesheet_store.TIMESHEET_SCHEMA == 1
+    assert timesheet_store.TIMESHEET_SCHEMA == 2
 
 
 def test_the_ingress_schema_number_moves_with_its_ddl():

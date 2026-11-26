@@ -28,7 +28,7 @@ logger = logging.getLogger("lmer_platform.timetrack_runs")
 
 __all__ = [
     "RunFacts", "same_run", "canonical_key", "run_keys", "run_issues", "facts_for",
-    "facts_for_session",
+    "facts_for_session", "resolve_key",
 ]
 
 #: The forge routes that name an issue or a merge request: GitLab's ``/-/``
@@ -73,6 +73,30 @@ def _tracked(ref: SessionRef) -> Optional[tuple]:
         if ref.run and isinstance(aliases, list) and ref.run in aliases:
             return key, entry
     return None
+
+
+def resolve_key(key: str) -> Optional[str]:
+    """The key the tracked run *key* names is tracked under now, or ``None``.
+
+    *key* is that key, one of its aliases, or (issue #753) the slug spelling
+    ``host/project/<slug>`` of a uid-keyed run when exactly one run has it.
+    """
+    try:
+        ref = SessionRef(run=key)
+    except ValueError:
+        return None
+    found = _tracked(ref)
+    if found is not None:
+        return found[0]
+    prefix, _, slug = key.rpartition("/")
+    try:
+        index = runs.load_index()
+    except Exception as exc:
+        logger.info("platform_time_runs_index_unreadable error=%s", exc)
+        return None
+    matches = [other for other, entry in index.items() if isinstance(entry, dict)
+               and other.rpartition("/")[0] == prefix and entry.get("slug") == slug]
+    return matches[0] if len(matches) == 1 else None
 
 
 def run_keys(ref: SessionRef) -> tuple:
