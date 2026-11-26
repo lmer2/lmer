@@ -1,6 +1,6 @@
 <script setup>
 
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   mdiBellRingOutline,
   mdiClose,
@@ -26,7 +26,12 @@ import { readDraft, storeDraft } from '../projects.js'
 import { chatShowTranscript, refreshChatSettings } from '../operatorChat.js'
 import StatusStrip from './StatusStrip.vue'
 import OperatorTasks from './OperatorTasks.vue'
+import DocumentStrip from './DocumentStrip.vue'
+import { closeDocument, viewer } from '../documentViewer.js'
 import { assistantName, offReason } from '../ratchet.js'
+
+// Its own chunk with highlight.js (issue 702), as in App.vue.
+const DocumentViewer = defineAsyncComponent(() => import('./DocumentViewer.vue'))
 
 const props = defineProps({
   workspace: { type: Object, required: true },
@@ -150,7 +155,14 @@ onMounted(() => {
   timer = setInterval(load, POLL_MS)
 })
 
+// A document opened from this drawer belongs to it: closing the drawer, or
+// switching project, closes it too.
+watch(() => props.workspace?.id, () => {
+  if (viewer.place === 'assistant') closeDocument()
+})
+
 onBeforeUnmount(() => {
+  if (viewer.place === 'assistant') closeDocument()
   disposed = true
   generation += 1
   clearInterval(timer)
@@ -293,6 +305,8 @@ onBeforeUnmount(() => {
       <OperatorTasks :workspace-id="workspace.id" :count="status?.operator_tasks || 0"
         :unreadable="status?.operator_tasks === null" :tick="pollTick"
         :sitrep="sitrep" :expand="tasksExpand" :now="now" />
+      <!-- What Ratchet offers to be read (issue 702); opens inside this drawer. -->
+      <DocumentStrip v-if="sessionId" :session-id="sessionId" :owner="assistantName" place="assistant" :now="now" />
       <!-- A block between the alerts and the flex body: v-alert is `flex: 1 1`, so as
            a flex item it took an equal share of the pane's height with the chat. -->
       <div class="uber-notices">
@@ -385,6 +399,7 @@ onBeforeUnmount(() => {
         </Chat>
       </template>
     </div>
+    <DocumentViewer place="assistant" layout="pane" :now="now" />
   </div>
 </template>
 
@@ -392,6 +407,7 @@ onBeforeUnmount(() => {
 /* `min-height`, not `height`: a short window scrolls the drawer rather than
    squeezing the conversation to nothing. */
 .uber-pane {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 100%;

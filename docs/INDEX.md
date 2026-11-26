@@ -380,6 +380,19 @@ How `--service` and `--checkout` let lmer run against an already-running contain
 
 ---
 
+### [RUN-DOCUMENTS.md](./RUN-DOCUMENTS.md)
+**Documents a run offers the operator**
+
+`lmer-signal offer` / `withdraw`, the strip at the top of a run's view (and
+Ratchet's chat), the viewer that renders markdown and highlights code, message
+attachments drawn at their message, the routes, and the safety rules for
+rendering files a worker wrote.
+
+**Best for**: Showing a spec, plan or report to the operator for approval, and
+reviewing how worker-written files are listed, served and rendered.
+
+---
+
 ### [COMMS.md](./COMMS.md)
 **The unified communications channel**
 

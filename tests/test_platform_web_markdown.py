@@ -119,6 +119,18 @@ def _render_path():
     return text[start:end]
 
 
+# Since #702 the render path holds two parsers (chat and document), configured in
+# one loop so a setting cannot land on one and miss the other.
+BOTH_PARSERS = "for (const parser of [markdown, documentMarkdown]) {"
+
+
+def _in_the_parser_loop(statement):
+    path = _render_path()
+    start = path.index(BOTH_PARSERS)
+    end = path.index("\n}\n", start)
+    return f"parser.{statement}" in path[start:end]
+
+
 def _probe(body, *, dom=False):
     """Run *body* under Node with the component's real render path in scope.
 
@@ -492,9 +504,11 @@ def test_a_bare_filename_never_becomes_a_hostname():
         # option, so the operator chose to drop it rather than add a second rule.
         "assert.ok(!markdown.render('www.example.com').includes('href'),",
         "  'www. still fuzzy-links')",
+        "assert.ok(!documentMarkdown.render('see checklist.md').includes('href'),",
+        "  'the document parser fuzzy-links a filename')",
     ])
     _probe(body)
-    assert "markdown.linkify.set({ fuzzyLink: false })" in _render_path(), (
+    assert _in_the_parser_loop("linkify.set({ fuzzyLink: false })"), (
         "fuzzy linking is back on, so any filename with a country-code extension "
         "is a fake hostname again"
     )
@@ -664,13 +678,14 @@ def test_nothing_in_a_transcript_makes_this_browser_fetch_anything():
         "for (const source of ['![alt](http://elsewhere.invalid/p.png)',",
         "                      '![alt](https://elsewhere.invalid/p.png)',",
         "                      '![alt][ref]\\n\\n[ref]: http://elsewhere.invalid/p.png']) {",
-        "  const html = markdown.render(source)",
-        "  assert.ok(!/<img/i.test(html), `an image survived: ${html}`)",
-        "  assert.ok(!/src\\s*=/i.test(html), `something is fetched: ${html}`)",
+        "  for (const html of [markdown.render(source), documentMarkdown.render(source)]) {",
+        "    assert.ok(!/<img/i.test(html), `an image survived: ${html}`)",
+        "    assert.ok(!/src\\s*=/i.test(html), `something is fetched: ${html}`)",
+        "  }",
         "}",
     ])
     _probe(body)
-    assert "markdown.disable(['image'])" in _render_path(), (
+    assert _in_the_parser_loop("disable(['image'])"), (
         "images are stripped afterwards rather than never built"
     )
 
@@ -1026,11 +1041,24 @@ def test_the_rendered_html_is_allowlisted_before_it_reaches_v_html():
     # The inline arm's own guards (that it can produce no block element, and what
     # its allowlist covers) are in tests/test_platform_web_markdown_surfaces.py.
     assert re.search(
-        r"const rendered = computed\(\(\) => \(props\.inline\s*"
+        r"const rendered = computed\(\(\) => \(props\.document\s*"
+        r"\?\s*renderDocument\(props\.text, props\.highlight\)\s*"
+        r":\s*props\.inline\s*"
         r"\?\s*renderMarkdownInline\(props\.text, props\.files\)\s*"
         r":\s*renderMarkdown\(props\.text, props\.files\)\)\)",
         text,
-    ), "what v-html renders is not the output of one of the two render functions"
+    ), "what v-html renders is not the output of one of the three render functions"
+    # The document shape (#702): its own parser, sanitised like the others, with
+    # only what a highlighter emits added — and `class` cut to its names by a hook.
+    assert "DOMPurify.sanitize(documentMarkdown.render(text), SANITIZE_DOCUMENT)" in path
+    assert re.search(
+        r"const SANITIZE_DOCUMENT = \{\s*\.\.\.SANITIZE,\s*ADD_TAGS: \['span'\],\s*ADD_ATTR: \['class'\],\s*\}",
+        path,
+    ), "the document allowlist adds more than <span> and class"
+    assert "DOMPurify.addHook('uponSanitizeAttribute'" in path and "HIGHLIGHT_CLASS.test(name)" in path, (
+        "class values are not cut down to the highlighter's names"
+    )
+    assert "html: false" in path[path.index("const documentMarkdown = new MarkdownIt({"):]
     assert (
         "DOMPurify.sanitize(markdown.renderInline(text, { runFiles: lookup }), "
         "SANITIZE_INLINE)"
@@ -1155,7 +1183,7 @@ def test_rendering_is_memoised_because_the_parent_redraws_every_second():
     assert "renderCache" in text and "RENDER_CACHE_MAX" in text, (
         "every re-mount re-parses every message"
     )
-    assert re.search(r"const rendered = computed\(\(\) => \(props\.inline", text), (
+    assert re.search(r"const rendered = computed\(\(\) => \(props\.document", text), (
         "the render runs on every re-render of the parent, not on a change of text"
     )
     render = _render_path()
@@ -1168,6 +1196,9 @@ def test_rendering_is_memoised_because_the_parent_redraws_every_second():
     # different markup in the two of them — and a row is redrawn by the same tick.
     assert "inlineCache.get(key)" in render, "the inline shape re-parses every tick"
     assert "inlineCache.clear()" in render, "the inline cache is unbounded"
+    assert "documentCache.get(key)" in render and "documentCache.clear()" in render, (
+        "the document shape re-parses a whole file every tick, or keeps every file"
+    )
     # Keyed on the run's file *pairs* as well as the text (#616): the same
     # sentence renders differently once the list arrives, and a hit on the text
     # alone would keep showing the unlinked copy. That the pairs — not just the

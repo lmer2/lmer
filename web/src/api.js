@@ -692,6 +692,43 @@ export function sessionUploadUrl(sessionId, name) {
   return `api/sessions/${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(name)}`
 }
 
+// --- documents a session offers (issue 702) ----------------------------------
+
+// The run's strip: `{documents, hidden, hidden_count}`, merged across the run's
+// sessions by the daemon. Each row names the session whose store holds it.
+export function fetchSessionDocuments(sessionId) {
+  return request(`api/sessions/${encodeURIComponent(sessionId)}/documents`)
+}
+
+export function sessionDocumentUrl(sessionId, name) {
+  return `api/sessions/${encodeURIComponent(sessionId)}/documents/${encodeURIComponent(name)}`
+}
+
+// `{seen: version}`, `{hidden: version}` or `{hidden: null}` (show again).
+export function markSessionDocument(sessionId, name, marks) {
+  return request(`${sessionDocumentUrl(sessionId, name)}/marks`, {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify(marks),
+  })
+}
+
+// A document's or an upload's bytes, with the type the daemon read off them.
+// Never inserted as markup: the viewer decides what to do with each type.
+export async function readFileAt(url) {
+  const response = await fetch(url, { credentials: 'same-origin' })
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`
+    try {
+      detail = (await response.json()).detail || detail
+    } catch {
+      // A non-JSON error body: the status says enough.
+    }
+    const error = new Error(detail)
+    error.status = response.status
+    throw error
+  }
+  return { type: response.headers.get('content-type') || '', bytes: await response.arrayBuffer() }
+}
+
 // --- one session's ask channel -------------------------------------------------
 
 // The live counterpart of answerRun. That one respawns a run that stopped on a

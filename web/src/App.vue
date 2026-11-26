@@ -1,5 +1,5 @@
 <script setup>
-import { computed, mergeProps, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, mergeProps, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useDisplay, useTheme } from 'vuetify'
 import {
   mdiAlertOutline,
@@ -54,7 +54,11 @@ import {
   rememberChoice, rememberFlag, rememberId, rememberIds, storedChoice, storedFlag, storedId, storedIds,
 } from './preferences.js'
 import { onRunRef, runKey } from './runref.js'
+import { closeDocument, viewer } from './documentViewer.js'
 import { burnLabel, usageComparator, usageRanking } from './usage.js'
+
+// Its own chunk with highlight.js: only someone opening a document pays for it.
+const DocumentViewer = defineAsyncComponent(() => import('./components/DocumentViewer.vue'))
 
 const POLL_MS = 10000
 
@@ -345,6 +349,15 @@ async function newProject() {
 // reads the same `mobile` the framework uses to decide overlay-versus-inline, so
 // the two cannot end up disagreeing about which device this is.
 const { mobile } = useDisplay()
+
+// A document opened from the run view: beside it where the left drawer is
+// permanent, over it (with a back arrow) where it is not.
+const runDocumentOpen = computed(() => Boolean(viewer.doc) && viewer.place === 'run' && view.value === 'detail')
+const runDocumentSide = computed(() => runDocumentOpen.value && !mobile.value)
+const runDocumentScreen = computed(() => runDocumentOpen.value && mobile.value)
+watch(() => [view.value, selectedKey.value], () => {
+  if (viewer.place === 'run') closeDocument()
+})
 
 // The override on top of main.js's `defaultTheme: 'system'`, which stays the
 // default for anyone who has never picked.
@@ -1370,7 +1383,10 @@ onUnmounted(() => {
     </v-navigation-drawer>
 
     <v-main>
-      <v-container max-width="900" class="pa-3">
+      <!-- The document viewer (issue 702) sits beside the run on a wide screen,
+           so the run column drops its 900px cap while one is open. -->
+      <div :class="{ 'with-document': runDocumentSide }">
+      <v-container :max-width="runDocumentSide ? 'none' : 900" class="pa-3 main-column">
         <StaleDaemon />
         <UsageStrip v-if="view === 'fleet'" :now="now" />
         <v-alert v-if="!loading && activeProject && activeProject !== unconfirmedProject && (!workspace || workspace.archived)"
@@ -1593,6 +1609,9 @@ onUnmounted(() => {
 
         </template>
       </v-container>
+      <DocumentViewer v-if="runDocumentSide" place="run" layout="side" :now="now" class="document-side" />
+      </div>
+      <DocumentViewer v-if="runDocumentScreen" place="run" layout="screen" :now="now" />
     </v-main>
 
     <v-dialog v-model="timeEntriesOpen" class="time-entries-dialog" max-width="1100" scrollable :fullscreen="mobile"
@@ -1656,6 +1675,24 @@ onUnmounted(() => {
 <style scoped>
 .uber-pane-slot {
   height: 100%;
+}
+
+/* A document open beside the run (issue 702): the run keeps at least 420px
+   and the document takes the rest, scrolling on its own under the app bar. */
+.with-document {
+  display: flex;
+  align-items: flex-start;
+}
+.with-document .main-column {
+  flex: 1 1 420px;
+  min-width: 420px;
+}
+.document-side {
+  flex: 1 1 55%;
+  min-width: 480px;
+  position: sticky;
+  top: var(--v-layout-top, 64px);
+  height: calc(100vh - var(--v-layout-top, 64px));
 }
 
 /* Vuetify paints a button group in the theme's on-surface color, which on a

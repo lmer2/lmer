@@ -120,41 +120,57 @@ const markdown = new MarkdownIt({
   breaks: true,
 })
 
-// The one markdown construct that fetches something by itself. Disabled at the
-// parser rather than stripped afterwards, so there is no arrangement of layers in
-// which an <img> gets built at all.
-markdown.disable(['image'])
+// A document a run offers (issue 702) is a file, not a chat turn: CommonMark
+// line breaks, and fences highlighted by whatever the viewer passed in. The
+// highlighter is set only for the length of one synchronous render, so the
+// chat's parser and every other render never see it.
+let activeHighlight = null
+const documentMarkdown = new MarkdownIt({
+  html: false,
+  linkify: true,
+  typographer: false,
+  breaks: false,
+  highlight: (code, language) => (activeHighlight ? activeHighlight(code, language) : ''),
+})
 
-markdown.validateLink = LINK_OK
+// Every safety setting goes on both parsers, here, so a document cannot be
+// rendered by a parser that missed one.
+for (const parser of [markdown, documentMarkdown]) {
+  // The one markdown construct that fetches something by itself. Disabled at the
+  // parser rather than stripped afterwards, so there is no arrangement of layers
+  // in which an <img> gets built at all.
+  parser.disable(['image'])
 
-// A bare filename is not a hostname (issue #616). linkify's default fuzzy mode
-// reads any `name.<tld>` as a domain, and a lot of file extensions are country
-// TLDs — `.md`, `.py`, `.sh`, `.rs`, `.ai`, `.io`, `.so` — so an agent's
-// `checklist.md` became a link to a host of that name, which passes the scheme
-// allowlist above and goes nowhere. Off, so a link needs an explicit scheme or an
-// email address. It also stops `www.example.com` auto-linking, which is the same
-// switch: linkify-it has no www-only mode, and agent prose carries full URLs.
-markdown.linkify.set({ fuzzyLink: false })
+  parser.validateLink = LINK_OK
 
-// A link the agent wrote leaves this page and cannot reach back into it:
-// `noopener` is the one that matters (window.opener is a live handle on this
-// document), `noreferrer` keeps the run's URL out of the other end's logs.
-const renderLinkOpen = markdown.renderer.rules.link_open
-  || ((tokens, index, options, env, self) => self.renderToken(tokens, index, options, env, self))
-markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
-  // Not for a run reference: `_blank` on a scheme the browser cannot open is a
-  // blank tab, and the click handler keeps that link on this page anyway.
-  if (!RUN_REF_RE.test((tokens[index].attrGet('href') || '').trim())) {
-    tokens[index].attrSet('target', '_blank')
-    tokens[index].attrSet('rel', 'noopener noreferrer')
+  // A bare filename is not a hostname (issue #616). linkify's default fuzzy mode
+  // reads any `name.<tld>` as a domain, and a lot of file extensions are country
+  // TLDs — `.md`, `.py`, `.sh`, `.rs`, `.ai`, `.io`, `.so` — so an agent's
+  // `checklist.md` became a link to a host of that name, which passes the scheme
+  // allowlist above and goes nowhere. Off, so a link needs an explicit scheme or
+  // an email address. It also stops `www.example.com` auto-linking, which is the
+  // same switch: linkify-it has no www-only mode, and agent prose carries full URLs.
+  parser.linkify.set({ fuzzyLink: false })
+
+  // A link the agent wrote leaves this page and cannot reach back into it:
+  // `noopener` is the one that matters (window.opener is a live handle on this
+  // document), `noreferrer` keeps the run's URL out of the other end's logs.
+  const renderLinkOpen = parser.renderer.rules.link_open
+    || ((tokens, index, options, env, self) => self.renderToken(tokens, index, options, env, self))
+  parser.renderer.rules.link_open = (tokens, index, options, env, self) => {
+    // Not for a run reference: `_blank` on a scheme the browser cannot open is a
+    // blank tab, and the click handler keeps that link on this page anyway.
+    if (!RUN_REF_RE.test((tokens[index].attrGet('href') || '').trim())) {
+      tokens[index].attrSet('target', '_blank')
+      tokens[index].attrSet('rel', 'noopener noreferrer')
+    }
+    return renderLinkOpen(tokens, index, options, env, self)
   }
-  return renderLinkOpen(tokens, index, options, env, self)
 }
 
 // Layer 2, as an allowlist: everything markdown-it is meant to emit and nothing
-// else. `class` is left out on purpose — the language name on a fence buys
-// nothing without a highlighter, and allowing it would let agent output name any
-// class in the app. `style` likewise, which costs table alignment and no more.
+// else. `class` is left out on purpose — allowing it would let agent output name
+// any class in the app. `style` likewise, which costs table alignment and no more.
 const SANITIZE = {
   ALLOWED_TAGS: [
     'p', 'br', 'hr', 'strong', 'em', 'del', 's', 'code', 'pre', 'blockquote',
@@ -171,6 +187,27 @@ const SANITIZE = {
   ADD_URI_SAFE_ATTR: ['target', 'rel'],
   ALLOW_DATA_ATTR: false,
   ALLOW_ARIA_ATTR: false,
+}
+
+// The document shape adds what a highlighter emits and nothing else: <span>, and
+// `class` — whose values the hook below cuts down to highlight.js's own names,
+// on <span> and <code> only. In the other shapes `class` is not allowed at all,
+// so the hook narrows a value that is then dropped anyway.
+const SANITIZE_DOCUMENT = {
+  ...SANITIZE,
+  ADD_TAGS: ['span'],
+  ADD_ATTR: ['class'],
+}
+const HIGHLIGHT_CLASS = /^(?:hljs(?:-[a-z0-9_]+)*|language-[a-z0-9_+-]+|[a-z]+_{1,3})$/
+if (typeof DOMPurify.addHook === 'function') {
+  DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+    if (data.attrName !== 'class') return
+    const kept = ['SPAN', 'CODE'].includes(node.nodeName)
+      ? data.attrValue.split(/\s+/).filter((name) => HIGHLIGHT_CLASS.test(name))
+      : []
+    if (kept.length) data.attrValue = kept.join(' ')
+    else data.keepAttr = false
+  })
 }
 
 // Memoised on the text, across instances. The computed below already covers one
@@ -345,6 +382,28 @@ function renderMarkdownInline(text, files) {
   inlineCache.set(key, html)
   return html
 }
+// A whole file, so a cache of a few: the viewer shows one at a time and toggles
+// between rendered and source.
+const DOCUMENT_CACHE_MAX = 4
+const documentCache = new Map()
+
+function renderDocument(text, highlight) {
+  const key = `${highlight ? 'highlighted' : 'plain'}\u0000${text}`
+  const hit = documentCache.get(key)
+  if (hit !== undefined) return hit
+  let html
+  activeHighlight = highlight || null
+  try {
+    html = DOMPurify.isSupported
+      ? DOMPurify.sanitize(documentMarkdown.render(text), SANITIZE_DOCUMENT)
+      : `<pre>${documentMarkdown.utils.escapeHtml(text)}</pre>`
+  } finally {
+    activeHighlight = null
+  }
+  if (documentCache.size >= DOCUMENT_CACHE_MAX) documentCache.clear()
+  documentCache.set(key, html)
+  return html
+}
 // --- end of render path ------------------------------------------------------
 
 const props = defineProps({
@@ -360,6 +419,11 @@ const props = defineProps({
   // the run view passes this, and only a name in the list becomes a link
   // (issue #616); everything else renders exactly as before.
   files: { type: Array, default: () => [] },
+  // A document a run offers (issue 702), rendered as a file rather than a chat
+  // turn. `highlight(code, language)` returns highlight.js markup for a fence, or
+  // '' to leave it plain; the viewer passes it so the library stays in its chunk.
+  document: { type: Boolean, default: false },
+  highlight: { type: Function, default: null },
 })
 
 const body = ref(null)
@@ -390,9 +454,11 @@ function addCodeButtons() {
 onMounted(addCodeButtons)
 onBeforeUnmount(clearCodeButtons)
 
-const rendered = computed(() => (props.inline
-  ? renderMarkdownInline(props.text, props.files)
-  : renderMarkdown(props.text, props.files)))
+const rendered = computed(() => (props.document
+  ? renderDocument(props.text, props.highlight)
+  : props.inline
+    ? renderMarkdownInline(props.text, props.files)
+    : renderMarkdown(props.text, props.files)))
 
 watch(rendered, addCodeButtons, { flush: 'post' })
 

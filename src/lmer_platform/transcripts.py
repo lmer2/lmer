@@ -387,6 +387,9 @@ DETAIL_LIMIT = 160
 #: pathological, and reaching the cap is reported rather than hidden.
 MAX_MESSAGES_PER_SOURCE = 5000
 
+#: The bus allows any string as an attachment's name; the view needs a short one.
+MAX_ATTACHMENT_NAME_CHARS = 200
+
 #: Ceiling on transcript files read for one run, for the same reason.
 MAX_SOURCES = 64
 
@@ -892,6 +895,10 @@ class Message:
     #: view: dropping it would renumber every later turn, and a live pane polls
     #: by position.
     blip: bool = False
+    #: Files the bus record carried (issue #702): ``{name, stored, bytes,
+    #: media_type, session}``. ``stored`` is the name in the session's upload
+    #: store when the record's path is directly in it, else ``None``.
+    attachments: list = field(default_factory=list)
 
     @property
     def empty(self) -> bool:
@@ -924,6 +931,7 @@ class Message:
             **({"private": self.private} if self.private else {}),
             **({"party": self.party} if self.party else {}),
             **({"blip": True} if self.blip else {}),
+            **({"attachments": self.attachments} if self.attachments else {}),
         }
 
 
@@ -2946,6 +2954,26 @@ def _connector_health_state(meta: dict, text: object) -> tuple:
     return None, None
 
 
+def _attachments_of(record: dict, session_id: str) -> list:
+    items = record.get("attachments")
+    found = []
+    for item in items if isinstance(items, list) else ():
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            continue
+        path = item.get("path") if isinstance(item.get("path"), str) else ""
+        folder, _, base = path.rpartition("/")
+        size = item.get("bytes")
+        media = item.get("media_type")
+        found.append({
+            "name": item["name"][:MAX_ATTACHMENT_NAME_CHARS],
+            "stored": base if folder == uploads.CONTAINER_UPLOADS_DIR and base and not base.startswith(".") else None,
+            "bytes": size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else None,
+            "media_type": media[:100] if isinstance(media, str) and media else None,
+            "session": session_id,
+        })
+    return found
+
+
 def _comms_turns(events: list, session_id: str, assistant_name: Optional[str] = None) -> tuple:
     # deferred: cycle — lmer_platform.assistant_conversation imports this module at top (via lmer_platform.comms)
     from .assistant_conversation import digest_run
@@ -3003,6 +3031,7 @@ def _comms_turns(events: list, session_id: str, assistant_name: Optional[str] = 
                 private=_private_send(kind, source, meta, record.get("text")),
                 party=_party(kind, source, meta),
                 blip=event.cursor in blips,
+                attachments=_attachments_of(record, session_id),
             ))
         if role == "assistant" and spoken:
             # The record's own words, not the rendered ``text``: a ``close``

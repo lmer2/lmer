@@ -1,0 +1,170 @@
+// Issue #702: what the viewer does with each type the daemon serves. The type
+// comes from the response, never from the file name alone.
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { flushPromises } from '@vue/test-utils'
+import DocumentViewer from '../src/components/DocumentViewer.vue'
+import { readFileAt } from '../src/api.js'
+import { closeDocument, openDocument, viewer } from '../src/documentViewer.js'
+import { RENDER, mountPane } from './mount.js'
+
+vi.mock('../src/api.js', () => ({
+  readFileAt: vi.fn(),
+  sessionDocumentUrl: (session, name) => `api/sessions/${session}/documents/${name}`,
+  sessionUploadUrl: (session, name) => `api/sessions/${session}/uploads/${name}`,
+}))
+
+let wrapper
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  closeDocument()
+  URL.createObjectURL = vi.fn(() => 'blob:fixture')
+  URL.revokeObjectURL = vi.fn()
+})
+
+afterEach(() => {
+  wrapper?.unmount()
+  closeDocument()
+  document.body.innerHTML = ''
+})
+
+function served(type, body) {
+  const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body
+  readFileAt.mockResolvedValue({ type, bytes: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) })
+}
+
+function doc(name, extra = {}) {
+  return {
+    session: 's-1', name, bytes: 100, changed: '2026-11-25T17:58:00Z', kind: null,
+    url: `api/sessions/s-1/documents/${name}`, from: 'offer', ...extra,
+  }
+}
+
+async function show(entry, props = {}) {
+  wrapper = mountPane(DocumentViewer, { place: 'run', layout: 'side', ...props })
+  openDocument(entry, 'run')
+  await flushPromises()
+  await vi.dynamicImportSettled()
+  await flushPromises()
+}
+
+function body() {
+  return document.querySelector('.viewer-body')
+}
+
+it('markdown is rendered, and its source is one switch away', async () => {
+  served('text/plain; charset=utf-8', '# Spec\n\n<script>alert(1)</script>\n')
+  await show(doc('spec.md'))
+  await vi.waitFor(() => expect(body().querySelector('h1')?.textContent).toBe('Spec'), RENDER)
+  expect(body().querySelector('script')).toBeNull()
+  expect(document.querySelector('.viewer-meta').textContent).toContain('markdown')
+  const source = [...document.querySelectorAll('.viewer-toggle button')].find((button) => button.textContent.includes('source'))
+  source.click()
+  await flushPromises()
+  expect(body().querySelector('pre.viewer-plain').textContent).toContain('# Spec')
+})
+
+it('code is one highlighted block with line numbers', async () => {
+  served('text/plain; charset=utf-8', 'def f():\n    return 1\n')
+  await show(doc('tool.py'))
+  await vi.waitFor(() => expect(body().querySelector('.hljs-keyword')).not.toBeNull(), RENDER)
+  expect(body().querySelector('.viewer-gutter').textContent).toBe('1\n2')
+  expect(body().querySelectorAll('pre code').length).toBe(1)
+})
+
+it('plain text is shown as text', async () => {
+  served('text/plain; charset=utf-8', 'just <b>notes</b>')
+  await show(doc('notes.txt'))
+  expect(body().querySelector('pre.viewer-plain').textContent).toBe('just <b>notes</b>')
+  expect(body().querySelector('b')).toBeNull()
+})
+
+it('an image is shown from a blob, typed by the daemon', async () => {
+  served('image/png', new Uint8Array([0x89, 0x50, 0x4e, 0x47]))
+  await show(doc('shot.png'))
+  expect(body().querySelector('img.viewer-image').getAttribute('src')).toBe('blob:fixture')
+})
+
+it('a markdown name holding binary is a download, not a render', async () => {
+  served('application/octet-stream', new Uint8Array([0, 1, 2, 3]))
+  await show(doc('spec.md'))
+  expect(body().textContent).toContain('not text or an image')
+  expect(body().querySelector('.markdown')).toBeNull()
+})
+
+it('text the daemon calls plain but which carries control bytes is not shown', async () => {
+  served('text/plain; charset=utf-8', 'abc\u0001def')
+  await show(doc('upload.txt', { from: 'attachment' }))
+  expect(body().textContent).toContain('not text or an image')
+})
+
+it('text over the limit is not drawn', async () => {
+  served('text/plain; charset=utf-8', '#'.repeat(3 * 1024 * 1024))
+  await show(doc('big.md', { bytes: 3 * 1024 * 1024 }))
+  expect(body().textContent).toContain('too large to show')
+  expect(body().querySelector('.markdown')).toBeNull()
+})
+
+it('the text limit does not apply to an image', async () => {
+  served('image/png', new Uint8Array([0x89, 0x50, 0x4e, 0x47]))
+  await show(doc('screenshot.png', { bytes: 3 * 1024 * 1024 }))
+  expect(body().querySelector('img.viewer-image').getAttribute('src')).toBe('blob:fixture')
+})
+
+it('a code file with many short backtick runs still renders', async () => {
+  // More runs than a spread passes as arguments; the fence must still be built.
+  served('text/plain; charset=utf-8', '`x '.repeat(150000))
+  await show(doc('change.diff'))
+  await vi.waitFor(() => expect(body().querySelectorAll('pre code').length).toBe(1), RENDER)
+  expect(body().querySelector('pre code').textContent.length).toBeGreaterThanOrEqual(450000 - 1)
+})
+
+it('a document withdrawn since the listing says so', async () => {
+  readFileAt.mockRejectedValue(Object.assign(new Error('no longer offered'), { status: 404 }))
+  await show(doc('spec.md'))
+  expect(body().textContent).toContain('no longer offered')
+})
+
+it('there is no length cap below the size limit', async () => {
+  const long = `# Long\n\n${'word '.repeat(5000)}\n\nTHE END\n`
+  served('text/plain; charset=utf-8', long)
+  await show(doc('long.md', { bytes: long.length }))
+  await vi.waitFor(() => expect(body().textContent).toContain('THE END'), RENDER)
+})
+
+it('close clears the document; on a phone the back gesture does', async () => {
+  served('text/plain; charset=utf-8', 'x')
+  await show(doc('a.txt'))
+  document.querySelector('[aria-label="close the document"]').click()
+  await flushPromises()
+  expect(viewer.doc).toBeNull()
+
+  wrapper.unmount()
+  const back = vi.spyOn(history, 'back').mockImplementation(() => window.dispatchEvent(new PopStateEvent('popstate')))
+  const push = vi.spyOn(history, 'pushState')
+  await show(doc('a.txt'), { layout: 'screen' })
+  expect(push).toHaveBeenCalledTimes(1)
+  window.dispatchEvent(new PopStateEvent('popstate'))
+  await flushPromises()
+  expect(viewer.doc).toBeNull()
+  back.mockRestore()
+  push.mockRestore()
+})
+
+it('a viewer shows only documents opened for its place', async () => {
+  served('text/plain; charset=utf-8', 'x')
+  wrapper = mountPane(DocumentViewer, { place: 'assistant', layout: 'pane' })
+  openDocument(doc('a.txt'), 'run')
+  await flushPromises()
+  expect(document.querySelector('.document-viewer')).toBeNull()
+})
+
+it('a phone viewer unmounted while open gives its history entry back', async () => {
+  served('text/plain; charset=utf-8', 'x')
+  const back = vi.spyOn(history, 'back').mockImplementation(() => {})
+  await show(doc('a.txt'), { layout: 'screen' })
+  wrapper.unmount()
+  wrapper = null
+  expect(back).toHaveBeenCalledTimes(1)
+  back.mockRestore()
+})
