@@ -538,7 +538,7 @@ test:
 
 | Variant | Tag Suffix | Contents |
 |---------|------------|----------|
-| `base` (default) | *(none, e.g. `lmer:dev-<hash>`)* | Bare-minimum OL9 FIPS, Python 3.14, git, curl, jq, openssl, `uv`, and the `/Agents/global/.venv` runtime |
+| `base` (default) | *(none, e.g. `lmer:dev-<hash>`)* | Bare-minimum OL9 FIPS, Python 3.14, git, curl, jq, openssl, `gh`, `glab`, `uv`, and the `/Agents/global/.venv` runtime |
 | `dev` | `-dev` | Adds compilers (`gcc`, `gcc-c++`, `make`, `python3.14-devel`, `openssl-devel`) and interactive utilities (`vim`, `tmux`, `tree`, `ag`, `wget`, `procps-ng`) |
 | `browser` | `-browser` | Adds X11/Xvfb/GTK/Mesa/NSS shared libraries, `chrome-agent==0.5.8`, and the `/usr/bin/chromium -> /opt/addons/chromium/bin/chromium` shim (auto-attaches the `chromium` + `node` addons) |
 
@@ -556,8 +556,6 @@ Harnesses and large optional runtimes live in `FROM scratch` OCI images built fr
 | `pi` | Session or `--agents` harness is `pi` | `node` | `pi-coding-agent` CLI |
 | `agy` | Session or `--agents` harness is `agy` | *(none)* | Google Antigravity CLI native binary |
 | `chromium` | `--variant browser` (or explicit `--addon chromium`) | `node` | Playwright CLI + Chromium binary |
-| `forges` | Explicit `--addon forges` | *(none)* | `gh`, `glab`, `actionlint` |
-| `mise` | Explicit `--addon mise` | *(none)* | `mise` tool manager CLI |
 | `service` | `--service` or `--service-group` | *(none)* | `podman-remote` client (`podman` symlink) |
 
 Freshness & auto-pull:

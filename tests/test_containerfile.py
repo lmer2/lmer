@@ -293,6 +293,20 @@ class TestContainerfileSizeHygiene:
         base_section = content.split("FROM base AS dev")[0]
         for bloated in ("gcc-c++", "xorg-x11-server-Xvfb", "podman-remote", "playwright"):
             assert bloated not in base_section, f"base stage must stay minimal (found {bloated})"
+        assert "/usr/local/bin/gh" in base_section
+        assert "/usr/local/bin/glab" in base_section
+        # gh/glab bytes are pinned per arch in the Containerfile, not taken from
+        # the release's own checksum file (a re-uploaded asset must fail the build).
+        for arg in ("GH_SHA256_AMD64", "GH_SHA256_ARM64", "GLAB_SHA256_AMD64", "GLAB_SHA256_ARM64"):
+            assert re.search(rf"^ARG {arg}=[0-9a-f]{{64}}$", base_section, re.M), f"missing pinned {arg}"
+        assert "checksums.txt" not in base_section
+
+        addons_content = (project_root / "Containerfile.addons").read_text(encoding="utf-8")
+        for forbidden in ("mise", "actionlint"):
+            # Word-bounded so "promise"/"compromised" in a comment do not trip it.
+            pattern = rf"\b{forbidden}\b"
+            assert not re.search(pattern, content, re.I), f"Containerfile must not reference {forbidden}"
+            assert not re.search(pattern, addons_content, re.I), f"Containerfile.addons must not reference {forbidden}"
 
         gitlab_ci = (project_root / ".gitlab-ci.yml").read_text(encoding="utf-8")
         github_ci = (project_root / ".github" / "workflows" / "container.yml").read_text(encoding="utf-8")
@@ -310,7 +324,7 @@ class TestContainerfileSizeHygiene:
             )
 
     def test_package_managers_clean_build_caches(self, project_root):
-        """npm, mise, and uv steps must not bake package caches into images."""
+        """npm and uv steps must not bake package caches into images, and mise is never invoked."""
         combined = (
             (project_root / "Containerfile").read_text(encoding="utf-8")
             + "\n"
@@ -329,12 +343,7 @@ class TestContainerfileSizeHygiene:
                 f"npm install RUN must clean npm cache: {run}"
             )
 
-        mise_runs = [r for r in runs if "mise install" in r]
-        assert mise_runs
-        for run in mise_runs:
-            assert "rm -rf" in run and "cache/mise" in run, (
-                f"mise install RUN must clean mise cache: {run}"
-            )
+        assert not [r for r in runs if re.search(r"\bmise\b", r)]
 
         uv_cmds = [
             seg.strip()

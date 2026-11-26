@@ -91,7 +91,7 @@ case ":$PATH:" in
     *":/Agents/global/bin:"*) ;;
     *) PATH="/Agents/global/bin:${PATH}" ;;
 esac
-for _extra_bin in /home/developer/.local/bin /home/developer/.local/share/mise/shims; do
+for _extra_bin in /home/developer/.local/bin; do
     case ":$PATH:" in
         *":$_extra_bin:"*) ;;
         *) PATH="$PATH:$_extra_bin" ;;
@@ -99,39 +99,6 @@ for _extra_bin in /home/developer/.local/bin /home/developer/.local/share/mise/s
 done
 unset _extra_bin
 export PATH
-
-# ── mise node pin migration ──
-# The persistent ~/.config/mise/config.toml is mounted over the image's copy
-# and only seeded when missing, so container-homes seeded before node was
-# pinned still say node = "lts" — which a current mise resolves to node 26,
-# not installable on this image. Rewrite exactly that line, leave every other
-# line (an operator's own `mise use -g` entries) alone. Idempotent, a no-op
-# without the file or the line, and never fatal under `set -e`.
-mise_global_config="${HOME:-/home/developer}/.config/mise/config.toml"
-if [ -f "$mise_global_config" ] && grep -qx 'node = "lts"' "$mise_global_config"; then
-    sed -i 's/^node = "lts"$/node = "24"/' "$mise_global_config" || true
-fi
-# ── end mise node pin migration ──
-
-# Ensure mise tools are available only when explicitly opted in via LMER_MISE_AUTO_INSTALL
-if [ -f /Agents/global/.mise.toml ] && command -v mise >/dev/null 2>&1; then
-    mkdir -p /home/developer/.config/mise
-    if [ ! -f /home/developer/.config/mise/config.toml ]; then
-        cp /Agents/global/.mise.toml /home/developer/.config/mise/config.toml
-        mise trust /home/developer/.config/mise/config.toml >/dev/null 2>&1
-    fi
-    case "${LMER_MISE_AUTO_INSTALL,,}" in
-        1|true|yes) _mise_auto_install=1 ;;
-        *) _mise_auto_install=0 ;;
-    esac
-    if [ "$_mise_auto_install" = "1" ] && ! command -v claude-powerline >/dev/null 2>&1; then
-        echo "🔧 Installing mise tools..."
-        mise install --yes >/dev/null 2>&1
-        mise reshim >/dev/null 2>&1
-        echo "✅ Mise tools installed"
-    fi
-    unset _mise_auto_install
-fi
 
 # Set up Python environment
 echo ""

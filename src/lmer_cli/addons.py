@@ -99,16 +99,6 @@ ADDONS: dict[str, AddonSpec] = {
         depends_on=("node",),
         cache_bust_arg="CHROMIUM_CACHE_BUST",
     ),
-    "forges": AddonSpec(
-        name="forges",
-        description="Git forge CLIs and linters (gh, glab, actionlint)",
-        cache_bust_arg="FORGES_CACHE_BUST",
-    ),
-    "mise": AddonSpec(
-        name="mise",
-        description="mise tool manager CLI for interactive tool installation",
-        cache_bust_arg="MISE_CACHE_BUST",
-    ),
     "service": AddonSpec(
         name="service",
         description="podman-remote client for service mode (target-exec / target-logs / target-switch)",

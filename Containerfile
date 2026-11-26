@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ==============================================================================
-# Stage 1: base — bare-minimum OL9 FIPS + Python 3.14 + uv + lmer venv
+# Stage 1: base — bare-minimum OL9 FIPS + Python 3.14 + gh + glab + uv + lmer venv
 # ==============================================================================
 FROM oraclelinux:9-slim-fips AS base
 
@@ -15,6 +15,8 @@ RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
         python3.14 \
         git \
         curl \
+        tar \
+        gzip \
         jq \
         which \
         openssl \
@@ -27,6 +29,41 @@ RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
     alternatives --set python3 /usr/bin/python3.14
 
 ENV CONTAINER_HOST=unix:///run/podman/podman.sock
+
+# Install GitHub (gh) and GitLab (glab) CLIs directly from release tarballs,
+# verified against SHA-256 values pinned here per architecture. The hashes are
+# embedded rather than read from the release's own checksum file, so a
+# re-uploaded release asset fails the build instead of being accepted. Bump
+# the version and both hashes together; because this file is a dev-image build
+# input, the image tag changes exactly when the expected bytes change.
+ARG GH_VERSION=2.105.0
+ARG GH_SHA256_AMD64=79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f
+ARG GH_SHA256_ARM64=b1278c75107423d818f1937fd92cafc9e5e9b606631568f68d7fb816f5885a02
+ARG GLAB_VERSION=1.131.0
+ARG GLAB_SHA256_AMD64=580dbca43835b47267e512476a442f6b2e8785a82b26ccacee22bd7010662b2d
+ARG GLAB_SHA256_ARM64=7c4befd271203745b674caae2a69590ea5f9c6e5dee78bd3b40ba0e2a7c74749
+
+RUN set -eu; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+        x86_64) dl_arch=amd64; gh_sha="${GH_SHA256_AMD64}"; glab_sha="${GLAB_SHA256_AMD64}" ;; \
+        aarch64) dl_arch=arm64; gh_sha="${GH_SHA256_ARM64}"; glab_sha="${GLAB_SHA256_ARM64}" ;; \
+        *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    fetch_verified() { curl -fsSL "$1" -o "$2"; echo "$3  $2" | sha256sum -c -; }; \
+    mkdir -p /tmp/forge-dl/glab-extract; \
+    cd /tmp/forge-dl; \
+    gh_tar="gh_${GH_VERSION}_linux_${dl_arch}.tar.gz"; \
+    fetch_verified "https://github.com/cli/cli/releases/download/v${GH_VERSION}/${gh_tar}" "${gh_tar}" "${gh_sha}"; \
+    tar -xzf "${gh_tar}"; \
+    install -m 0755 "gh_${GH_VERSION}_linux_${dl_arch}/bin/gh" /usr/local/bin/gh; \
+    glab_tar="glab_${GLAB_VERSION}_linux_${dl_arch}.tar.gz"; \
+    fetch_verified "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/${glab_tar}" "${glab_tar}" "${glab_sha}"; \
+    tar -xzf "${glab_tar}" -C glab-extract; \
+    install -m 0755 glab-extract/bin/glab /usr/local/bin/glab; \
+    /usr/local/bin/gh --version; \
+    /usr/local/bin/glab --version; \
+    rm -rf /tmp/forge-dl
 
 # === ROOT: user creation + directory setup ===
 
@@ -83,8 +120,8 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/opt/tools/bin s
     sed -i '/\.local\/bin\/env/d' ~/.bashrc && \
     sed -i '/\.local\/bin\/env/d' ~/.bash_profile 2>/dev/null || true
 
-# Copy dependency-defining files first (cached until pyproject.toml/uv.lock/.mise.toml change)
-COPY --chown=developer:developer pyproject.toml uv.lock .mise.toml ./
+# Copy dependency-defining files first (cached until pyproject.toml/uv.lock change)
+COPY --chown=developer:developer pyproject.toml uv.lock ./
 
 RUN /opt/tools/bin/uv venv --python /usr/bin/python3.14 && \
     source .venv/bin/activate && \

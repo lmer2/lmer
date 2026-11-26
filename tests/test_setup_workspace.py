@@ -19,7 +19,6 @@ from lmer_cli.container.clone_and_exec import (
     _inject_token_into_repo_url,
     _parse_host_project,
     _resolve_clone_url,
-    _trust_mise_config,
     setup_workspace,
 )
 
@@ -178,66 +177,6 @@ class TestDetectAndSyncDeps:
             status = _detect_and_sync_deps(tmp_path)
         assert status.startswith("FAILED")
         assert "1" in status
-
-
-class TestTrustMiseConfig:
-    """_trust_mise_config: trust the workspace .mise.toml only when opted in.
-
-    Regression coverage for the gap where `work setup-workspace` left a cloned
-    repo's .mise.toml untrusted (mise warned on every command) because the
-    trust step only ran on the container-startup path, not the mid-session
-    bootstrap. The helper is now shared by both.
-    """
-
-    def _record_run(self, calls):
-        def fake_run(cmd):
-            calls.append(cmd)
-            return 0
-        return fake_run
-
-    @pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", "Yes"])
-    def test_trusts_when_opted_in(self, tmp_path, value):
-        mise_toml = tmp_path / ".mise.toml"
-        mise_toml.write_text("[tools]\n")
-        calls = []
-        with patch.dict(os.environ, {"LMER_TRUST_MISE": value}, clear=True):
-            with patch.object(clone_and_exec, "run", self._record_run(calls)):
-                _trust_mise_config(tmp_path)
-        assert calls == [["mise", "trust", str(mise_toml)]]
-
-    @pytest.mark.parametrize("value", ["", "0", "false", "no"])
-    def test_warns_and_skips_when_not_opted_in(self, tmp_path, capsys, value):
-        (tmp_path / ".mise.toml").write_text("[tools]\n")
-        calls = []
-        env = {"LMER_TRUST_MISE": value} if value else {}
-        with patch.dict(os.environ, env, clear=True):
-            with patch.object(clone_and_exec, "run", self._record_run(calls)):
-                _trust_mise_config(tmp_path)
-        # Never trusted, and the opt-in hint is surfaced.
-        assert calls == []
-        assert "LMER_TRUST_MISE is not set" in capsys.readouterr().err
-
-    def test_noop_when_no_mise_config(self, tmp_path, capsys):
-        calls = []
-        with patch.dict(os.environ, {"LMER_TRUST_MISE": "1"}, clear=True):
-            with patch.object(clone_and_exec, "run", self._record_run(calls)):
-                _trust_mise_config(tmp_path)
-        # No .mise.toml -> completely silent, nothing trusted.
-        assert calls == []
-        captured = capsys.readouterr()
-        assert captured.out == ""
-        assert captured.err == ""
-
-    def test_trust_failure_is_swallowed(self, tmp_path):
-        (tmp_path / ".mise.toml").write_text("[tools]\n")
-
-        def boom(cmd):
-            raise RuntimeError("mise not installed")
-
-        with patch.dict(os.environ, {"LMER_TRUST_MISE": "1"}, clear=True):
-            with patch.object(clone_and_exec, "run", boom):
-                # Best-effort: a failing `mise trust` must not raise.
-                _trust_mise_config(tmp_path)
 
 
 class TestSetupWorkspaceGuards:
@@ -437,30 +376,6 @@ class TestSetupWorkspaceHappyPath:
                 )
         mock_sync.assert_called_once()
         assert result["deps_status"] == "synced (uv sync)"
-
-    def test_trusts_workspace_mise_config(self, tmp_path):
-        # setup_workspace must run the shared mise-trust step (the fix for the
-        # `.mise.toml` untrusted gap), the same way container startup does.
-        ws = tmp_path / "workspace"
-        work_repo = tmp_path / "work"
-        global_path = tmp_path / "global"
-        work_repo.mkdir()
-        global_path.mkdir()
-
-        holder = {}
-        with patch.dict(os.environ, {"GITLAB_TOKEN_gitlab_example_com": "TESTTOK"}, clear=True):
-            with patch.object(
-                clone_and_exec, "ensure_clone",
-                self._fake_clone_with_git_init(holder),
-            ), patch.object(clone_and_exec, "_trust_mise_config") as mock_trust:
-                setup_workspace(
-                    "https://gitlab.example.com/group/project/-/issues/10",
-                    workspace=ws,
-                    work_repo_path=work_repo,
-                    global_path=global_path,
-                    sync_deps=False,
-                )
-        mock_trust.assert_called_once_with(ws.resolve())
 
 
 class TestCmdSetupWorkspace:

@@ -295,7 +295,7 @@ def build_container_home_mounts(runtime: str, container_home: Path) -> List[str]
 
     # Mount only specific .local subdirectories to preserve image-installed
     # binaries in .local/bin/ and .local/share/claude/ (claude CLI)
-    for subdir in ["share/mise", "state"]:
+    for subdir in ["state"]:
         local_sub = container_home / ".local" / subdir
         if local_sub.exists():
             args += ["-v", f"{local_sub}:/home/developer/.local/{subdir}:rw{se}"]

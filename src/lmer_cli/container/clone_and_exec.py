@@ -3296,32 +3296,6 @@ def _detect_and_sync_deps(workspace: Path) -> str:
     return f"FAILED (uv sync exited {result.returncode})"
 
 
-def _trust_mise_config(ws: Path) -> None:
-    """Trust the workspace's ``.mise.toml`` when ``LMER_TRUST_MISE`` opts in.
-
-    Mirrors what the container entrypoint applies at startup so that a workspace
-    bootstrapped mid-session via :func:`setup_workspace` behaves the same as one
-    a repo-targeted session gets — without this, mise emits a "config not
-    trusted" error on every subsequent shell command and never applies the
-    repo's pinned tool versions / env.
-
-    Gated behind ``LMER_TRUST_MISE`` because auto-trusting a cloned repo's
-    ``.mise.toml`` could let an untrusted repo install arbitrary tools or run
-    hooks. No-op when the workspace has no ``.mise.toml``.
-    """
-    mise_toml = ws / ".mise.toml"
-    if not mise_toml.exists():
-        return
-    if os.environ.get("LMER_TRUST_MISE", "").lower() in ("1", "true", "yes"):
-        try:
-            run(["mise", "trust", str(mise_toml)])
-        except Exception:
-            pass
-    else:
-        print("⚠️  Workspace has .mise.toml but LMER_TRUST_MISE is not set", file=sys.stderr)
-        print("   Set LMER_TRUST_MISE=1 in your .env to auto-trust workspace mise configs", file=sys.stderr)
-
-
 def setup_workspace(
     target: str,
     *,
@@ -3347,12 +3321,10 @@ def setup_workspace(
     4. Clone the repository into ``workspace``.
     5. For a GitLab MR target, fetch and check out the MR source branch (same
        behavior the container entrypoint applies via GITLAB_MR_ID).
-    6. Trust the workspace ``.mise.toml`` (same as the container entrypoint),
-       gated behind ``LMER_TRUST_MISE``.
-    7. Ensure the work-repo directory structure exists for this project/task.
-    8. Provision missing documentation (AGENTS.md, rules/) from the work repo
+    6. Ensure the work-repo directory structure exists for this project/task.
+    7. Provision missing documentation (AGENTS.md, rules/) from the work repo
        or lmer defaults.
-    9. Sync dependencies (``uv sync``) when it's a uv project, unless disabled.
+    8. Sync dependencies (``uv sync``) when it's a uv project, unless disabled.
 
     Args:
         target: Task target — a resource URL or plain repository URL.
@@ -3442,12 +3414,7 @@ def setup_workspace(
                 file=sys.stderr,
             )
 
-    # 6. Trust workspace mise config (mirrors container startup's main()), so
-    #    mise-managed repos don't warn on every command and the pinned toolset
-    #    is applied. Must precede dependency sync, which may use mise tools.
-    _trust_mise_config(ws)
-
-    # 7. Work-repo directory structure.
+    # 6. Work-repo directory structure.
     try:
         ensure_work_repo_directory(work_repo_path, host, project, task, target)
     except OSError as e:
@@ -3809,10 +3776,6 @@ def main(argv: list[str] | None = None) -> int:
             return e.returncode or 1
         repo_url = _scrub_credentials(repo_url)
         os.environ["LMER_REPO_URL"] = repo_url
-
-    # Trust workspace mise config (shared with setup_workspace) so mise-managed
-    # repos don't warn on every command; gated behind LMER_TRUST_MISE.
-    _trust_mise_config(ws)
 
     # For GitLab MRs, checkout the MR source branch if no explicit branch/ref was given.
     # Skip in service mode — the user's checkout is already set up and remote auth

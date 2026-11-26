@@ -1,0 +1,4 @@
+changed:
+  - "Installed `gh` (`2.105.0`) and `glab` (`1.131.0`) directly in the `base` container image (`Containerfile`) from release tarballs verified against SHA-256 values pinned per architecture (`amd64`/`arm64`) in the `Containerfile`."
+removed:
+  - "Removed `mise` from the container image: `node`, `gh`, `glab`, `actionlint` and `claude-powerline` are no longer installed from `.mise.toml` (`node` now comes from `--addon node`; `gh`/`glab` ship directly in `base`; `actionlint` and `claude-powerline` are no longer shipped), tools added with `mise use -g` no longer persist in the container-home or reach sessions, and `LMER_TRUST_MISE` workspace config trust is gone. `__MISE_SESSION` in `gate_cache.py` is kept for host callers."

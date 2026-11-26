@@ -211,8 +211,8 @@ class TestPrewarm:
         assert cmd[-1] == IMAGE_ID
 
     def test_prewarm_does_not_run_the_image_entrypoint(self, state_dir, monkeypatch):
-        """The entrypoint installs mise tools over the network and rewrites the
-        container home; the remap needs none of it."""
+        """The entrypoint rewrites the container home and wires runtime addons;
+        the remap needs none of it."""
         _, calls = self._call(monkeypatch)
         cmd = calls[0][0]
         assert "--entrypoint" in cmd
