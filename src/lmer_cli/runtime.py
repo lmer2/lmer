@@ -25,6 +25,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, List, Optional
 
+import yaml
 from dotenv import dotenv_values, load_dotenv
 
 from .log import warning
@@ -728,6 +729,16 @@ def _resolve_memory(scope: "LaunchScope | None" = None) -> "tuple[str, str]":
 _GPU_RE = re.compile(r"^\d+(,\d+)*$", re.ASCII)
 GPU_HINT = "must be 'all' or a comma-separated list of GPU indexes, e.g. 0 or 0,1"
 _GPU_INFO_TIMEOUT_SECONDS = 10
+CDI_SPEC_DIRS = (Path("/etc/cdi"), Path("/var/run/cdi"))
+_CDI_SPEC_SUFFIXES = (".json", ".yaml")
+_NO_CDI_DEVICE_REASON = "podman info does not report an nvidia.com/gpu CDI device"
+#: What helps when an engine before Podman 6.0 cannot be checked from here:
+#: regenerating a CDI spec cannot, because its spec directories are not on
+#: this machine.
+_REMOTE_ENGINE_REMEDIATION = (
+    "upgrade the engine to Podman 6.0 or newer, or run lmer on the engine's own "
+    "host against a local engine (no CONTAINER_HOST, --remote, or remote connection)"
+)
 
 
 def _valid_gpu(raw: str) -> str | None:
@@ -786,8 +797,108 @@ def gpu_remediation(runtime: str) -> str:
     )
 
 
-def _runtime_gpu_support(runtime: str) -> "tuple[bool, str]":
-    """Read the runtime's structured metadata for configured NVIDIA support."""
+def _valid_nvidia_cdi_device(device: object) -> bool:
+    """A CDI device entry Podman would load: a name and non-empty edits.
+
+    CDI's ``Device.validate`` rejects a device whose ``containerEdits`` are
+    empty ("invalid device, empty device edits"), so a name alone is not
+    enough.
+    """
+    if not isinstance(device, dict) or not device.get("name"):
+        return False
+    edits = device.get("containerEdits")
+    return isinstance(edits, dict) and any(edits.values())
+
+
+def _has_nvidia_cdi_spec() -> bool:
+    """Return True when a CDI spec under :data:`CDI_SPEC_DIRS` defines a valid ``nvidia.com/gpu`` device.
+
+    Podman before 6.0 does not expose ``host.discoveredDevices`` in ``podman
+    info`` even when CDI is configured and working; reading Podman's default
+    CDI spec directories bridges that gap without shelling out to third-party
+    tools. Files are picked the way CDI's own scan picks them: only the exact,
+    case-sensitive ``.json`` and ``.yaml`` suffixes. An unreadable directory
+    or file is skipped. ``cdi_spec_dirs`` in containers.conf is not read.
+    """
+    for directory in CDI_SPEC_DIRS:
+        try:
+            entries = sorted(directory.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.suffix not in _CDI_SPEC_SUFFIXES:
+                continue
+            try:
+                raw = entry.read_text(encoding="utf-8")
+                spec = json.loads(raw) if entry.suffix == ".json" else yaml.safe_load(raw)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError):
+                continue
+            if not isinstance(spec, dict) or spec.get("kind") != "nvidia.com/gpu":
+                continue
+            devices = spec.get("devices")
+            if isinstance(devices, list) and any(
+                _valid_nvidia_cdi_device(device) for device in devices
+            ):
+                return True
+    return False
+
+
+def _podman_reports_devices(metadata: dict, host: dict) -> "bool | None":
+    """Whether this Podman prints ``host.discoveredDevices`` at all.
+
+    True for Podman 6.0 or newer, False for older releases, None when
+    ``podman info`` does not say. Podman 6 declares the key ``omitempty``, so
+    its absence is not a version signal; ``host.cdiSpecDirs`` (6.0+, never
+    omitted) and ``version.Version`` (5.x and 6.x) are.
+    """
+    if "cdiSpecDirs" in host:
+        return True
+    version = metadata.get("version")
+    raw = version.get("Version") if isinstance(version, dict) else None
+    match = re.match(r"(\d+)\.", raw) if isinstance(raw, str) else None
+    if match is None:
+        return None
+    return int(match.group(1)) >= 6
+
+
+def _podman_pre6_cdi_support(host: dict) -> "tuple[bool, str, str | None]":
+    """The file-scan fallback for a Podman older than 6.0, which reports no devices.
+
+    Only a local engine (``serviceIsRemote`` exactly ``false``) is scanned: a
+    remote engine's spec directories are not on this machine, so that case
+    returns :data:`_REMOTE_ENGINE_REMEDIATION` instead of the spec advice.
+    """
+    remote = host.get("serviceIsRemote")
+    if remote is not False:
+        where = "the engine is remote" if remote is True else (
+            "podman info does not say whether the engine is local"
+        )
+        return False, (
+            f"podman before 6.0 does not report CDI devices and {where}, "
+            "so its CDI spec directories cannot be checked"
+        ), _REMOTE_ENGINE_REMEDIATION
+
+    if _has_nvidia_cdi_spec():
+        return True, "", None
+    scanned = " or ".join(str(directory) for directory in CDI_SPEC_DIRS)
+    return False, (
+        "podman before 6.0 does not report CDI devices, and no valid "
+        f"nvidia.com/gpu CDI spec (.json or .yaml) was found in {scanned}"
+    ), None
+
+
+def _runtime_gpu_support(runtime: str) -> "tuple[bool, str, str | None]":
+    """Decide from ``podman info`` (and, before Podman 6, local CDI specs) whether NVIDIA GPUs are available.
+
+    Podman 6.0+ reports resolved CDI devices under ``host.discoveredDevices``,
+    and that report is authoritative whenever the key is present. Older
+    Podman releases do not report devices, so for a local engine lmer reads
+    the CDI spec directories itself (:func:`_has_nvidia_cdi_spec`). A remote
+    engine's directories are not on this machine, so it is never scanned.
+
+    Returns ``(supported, reason, remediation)``; a ``None`` remediation means
+    the default :func:`gpu_remediation` advice applies.
+    """
     command = [runtime, "info", "--format", "json"]
 
     try:
@@ -798,26 +909,37 @@ def _runtime_gpu_support(runtime: str) -> "tuple[bool, str]":
             timeout=_GPU_INFO_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        return False, f"{runtime} info timed out"
+        return False, f"{runtime} info timed out", None
     except (OSError, subprocess.SubprocessError):
-        return False, f"{runtime} info could not be read"
+        return False, f"{runtime} info could not be read", None
     if result.returncode != 0:
-        return False, f"{runtime} info exited {result.returncode}"
+        return False, f"{runtime} info exited {result.returncode}", None
 
     try:
         metadata = json.loads(result.stdout)
     except (json.JSONDecodeError, TypeError):
-        return False, f"{runtime} info returned malformed JSON"
+        return False, f"{runtime} info returned malformed JSON", None
 
-    host = metadata.get("host", {}) if isinstance(metadata, dict) else {}
-    devices = host.get("discoveredDevices", []) if isinstance(host, dict) else []
-    supported = isinstance(devices, list) and any(
-        isinstance(device, dict)
-        and device.get("source") == "cdi"
-        and str(device.get("id", "")).startswith("nvidia.com/gpu=")
-        for device in devices
-    )
-    return supported, "podman info does not report an nvidia.com/gpu CDI device"
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("host"), dict):
+        return False, _NO_CDI_DEVICE_REASON, None
+
+    host = metadata["host"]
+    if "discoveredDevices" in host:
+        devices = host["discoveredDevices"]
+        supported = isinstance(devices, list) and any(
+            isinstance(device, dict)
+            and device.get("source") == "cdi"
+            and str(device.get("id", "")).startswith("nvidia.com/gpu=")
+            for device in devices
+        )
+        return supported, _NO_CDI_DEVICE_REASON, None
+
+    # Podman 6+ omits an empty discoveredDevices: no key means no devices.
+    # An unknown version keeps the metadata-only answer.
+    if _podman_reports_devices(metadata, host) is not False:
+        return False, _NO_CDI_DEVICE_REASON, None
+
+    return _podman_pre6_cdi_support(host)
 
 
 @dataclass(frozen=True)
@@ -835,13 +957,13 @@ def gpu_grant_plan(runtime: str, scope: "LaunchScope | None" = None) -> GPUGrant
     if not value:
         return GPUGrant(None, source)
 
-    supported, reason = _runtime_gpu_support(runtime)
+    supported, reason, remediation = _runtime_gpu_support(runtime)
     if not supported:
         warning(
             f"⚠️  {source} requested GPU access ({value}), but {reason}; "
             "launching without GPU access"
         )
-        warning(f"   To enable it, {gpu_remediation(runtime)}.")
+        warning(f"   To enable it, {remediation or gpu_remediation(runtime)}.")
         return GPUGrant(None, f"{source}; unsupported")
 
     args = tuple(
