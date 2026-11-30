@@ -2,6 +2,7 @@
 """Quiet legacy shim for ``gate-commit`` -> ``lmer gate commit``."""
 
 import os
+import subprocess
 import sys
 
 # Add src directory to path to use source files, not installed package
@@ -32,6 +33,10 @@ except ImportError:  # lock wiring must never break a gate, like receipts
         yield
 
 
+_head_sha = _gate_cli._head_sha
+get_bool_env = _gate_cli.get_bool_env
+
+
 def gate_commit(message: str, verbose: bool = False, bypass: bool = False):
     return _gate_cli.gate_commit(
         message,
@@ -39,6 +44,7 @@ def gate_commit(message: str, verbose: bool = False, bypass: bool = False):
         bypass=bypass,
         gate_system_cls=GateSystem,
         emit_gate_event_fn=emit_gate_event,
+        head_sha_fn=_head_sha,
     )
 
 

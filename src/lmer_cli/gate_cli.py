@@ -139,6 +139,7 @@ def gate_commit(
     *,
     gate_system_cls: type[GateSystem] = GateSystem,
     emit_gate_event_fn: Optional[Callable[..., object]] = None,
+    head_sha_fn: Optional[Callable[[], Optional[str]]] = None,
 ) -> int:
     """Run gate checks and commit if passed.
 
@@ -147,6 +148,7 @@ def gate_commit(
     actually landed (pass or bypass) — the resulting commit sha (#88).
     """
     emit_fn = emit_gate_event if emit_gate_event_fn is None else emit_gate_event_fn
+    sha_fn = _head_sha if head_sha_fn is None else head_sha_fn
     started = time.monotonic()
     gate = None
     outcome = "bypass" if bypass else None
@@ -160,7 +162,7 @@ def gate_commit(
                 duration_s=time.monotonic() - started,
                 summary=gate.receipt_summary() if gate is not None else None,
                 argv=receipt_argv(),
-                commit_sha=_head_sha() if with_sha else None,
+                commit_sha=sha_fn() if with_sha else None,
                 **(gate.receipt_test_fields() if gate is not None else {}),
             )
         except Exception:

@@ -2,6 +2,7 @@
 """Quiet legacy shim for ``gate-push`` -> ``lmer gate push``."""
 
 import os
+import subprocess
 import sys
 
 # Add src directory to path for container compatibility
