@@ -57,16 +57,27 @@ def _host_from_git_url(url: str) -> str | None:
     return host or None
 
 
+def _env_or_host_fallback(name: str) -> str | None:
+    """Read *name* from ``os.environ``, falling back to ``~/.lmer/.env`` only on host."""
+    if name in os.environ:
+        return os.environ.get(name)
+    # deferred: import cost — keeps lmer_cli.tokens stdlib-only until host .env fallback runs
+    from lmer_cli import env_sources
+
+    entry = env_sources.host_env_fallback((name,)).get(name)
+    return entry[0] if entry is not None else None
+
+
 def _gitlab_token_issuing_host() -> str | None:
     """Host the generic ``GITLAB_TOKEN`` was issued for, or None if unknown.
 
     ``LMER_GITLAB_TOKEN_HOST`` names it explicitly; otherwise it defaults to
     the work-repo host, which is where a single-host setup's PAT comes from.
     """
-    explicit = os.environ.get("LMER_GITLAB_TOKEN_HOST", "").strip()
+    explicit = (_env_or_host_fallback("LMER_GITLAB_TOKEN_HOST") or "").strip()
     if explicit:
         return explicit.lower()
-    return _host_from_git_url(os.environ.get("LMER_WORK_REPO", ""))
+    return _host_from_git_url(_env_or_host_fallback("LMER_WORK_REPO") or "")
 
 
 def _sanitize_hostname(host: str) -> str:
@@ -98,11 +109,11 @@ def _per_host_env(prefix: str, host: str) -> str | None:
     closed, naming the variable to rename it to.
     """
     name = prefix + _sanitize_hostname(host)
-    value = os.environ.get(name)
+    value = _env_or_host_fallback(name)
     if value:
         return value
     legacy = prefix + _legacy_sanitize_hostname(host)
-    if legacy != name and os.environ.get(legacy):
+    if legacy != name and _env_or_host_fallback(legacy):
         _warn_once(
             f"⚠️  {legacy} not used for {host}: that name now means "
             f"{host.lower().replace('-', '.')} only — if it holds the token "
@@ -157,15 +168,15 @@ def _get_gitlab_token(
     Returns the token string, or ``None`` if nothing matches.
     """
     if dedicated_env:
-        token = os.environ.get(dedicated_env)
+        token = _env_or_host_fallback(dedicated_env)
         if token:
             return token
 
     if for_work_repo:
-        token = os.environ.get("LMER_WORK_REPO_TOKEN")
+        token = _env_or_host_fallback("LMER_WORK_REPO_TOKEN")
         if token:
             return token
-        token = os.environ.get("GITLAB_TOKEN_worklog")
+        token = _env_or_host_fallback("GITLAB_TOKEN_worklog")
         if token:
             return token
 
@@ -176,11 +187,11 @@ def _get_gitlab_token(
 
     if _is_github_host(host):
         for var in ("GH_TOKEN", "GITHUB_TOKEN"):
-            token = os.environ.get(var)
+            token = _env_or_host_fallback(var)
             if token:
                 return token
 
-    token = os.environ.get("GITLAB_TOKEN")
+    token = _env_or_host_fallback("GITLAB_TOKEN")
     if not token:
         return None
     issuing_host = _gitlab_token_issuing_host()

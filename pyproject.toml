@@ -109,6 +109,7 @@ lmer-ctl = "lmer_platform.ctl:main"
 # rather than a failed install of lmer (see the extra's own note).
 lmer-matrix-bridge = "matrix_bridge.cli:main"
 gitlab-review = "gitlab_reviewer.cli:main"
+gitlab-pipeline = "lmer_cli.gitlab_pipeline:main"
 lmer-slack = "slack_chat.cli:main"
 lmer-slack-listener = "slack_chat.listener:main"
 lmer-slack-connector = "slack_chat.connector:main"

@@ -5,17 +5,19 @@ This module provides a GitLab API client for monitoring pipelines and jobs,
 as well as helper functions for formatting output and watching pipeline status.
 """
 
+import argparse
 import json
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 # The token lookup rule, not a second copy of it — see get_token. Stdlib-only
 # module, so importing it costs nothing and cannot cycle back here.
-from lmer_cli.tokens import _get_gitlab_token, _sanitize_hostname
+from lmer_cli.tokens import _env_or_host_fallback, _get_gitlab_token, _sanitize_hostname
 
 # Pre-compiled regex for stripping ANSI escape codes
 ANSI_PATTERN = re.compile(r"\x1b\[[0-9;]*[mK]|\[0K")
@@ -401,3 +403,73 @@ def resolve_pipeline_id(
         output(f"MR {id_value} -> Pipeline {pipeline_id}")
         return pipeline_id
     return id_value
+
+
+_CLI_EPILOG = """\
+Examples:
+  lmer gitlab pipeline group/project 229 --watch
+  lmer gitlab pipeline group/project 9 --mr --watch
+  lmer gitlab pipeline group/project 921 --trace
+  lmer gitlab pipeline group/project 229 --expect-status success
+
+Environment:
+  GITLAB_HOST: GitLab instance hostname (e.g. gitlab.example.com)
+  GITLAB_TOKEN_<sanitized_host>: Per-host API token
+  GITLAB_TOKEN: Fallback API token scoped to LMER_GITLAB_TOKEN_HOST
+"""
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI entrypoint for ``lmer gitlab pipeline`` and ``gitlab-pipeline``."""
+    parser = argparse.ArgumentParser(
+        description="GitLab Pipeline Monitor",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=_CLI_EPILOG,
+    )
+    parser.add_argument("project", help="Project path (e.g., group/project)")
+    parser.add_argument("id", type=int, help="Pipeline ID, MR ID, or Job ID")
+    parser.add_argument("--mr", action="store_true", help="ID is a merge request ID")
+    parser.add_argument("--watch", "-w", action="store_true", help="Watch until complete")
+    parser.add_argument("--trace", "-t", action="store_true", help="Get job trace (ID is job ID)")
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="GitLab host (default: $GITLAB_HOST)",
+    )
+    parser.add_argument(
+        "--expect-status",
+        metavar="STATUS",
+        help="Exit non-zero unless the (final) pipeline status equals STATUS "
+             "(e.g. success); applies to status and --watch modes",
+    )
+
+    args = parser.parse_args(None if argv is None else list(argv))
+    host = args.host or _env_or_host_fallback("GITLAB_HOST")
+    if not host:
+        parser.error("--host is required (or set GITLAB_HOST)")
+
+    try:
+        token = get_token(host)
+        client = GitLabPipelineClient(host, token)
+
+        project_id = client.get_project_id(args.project)
+        if not project_id:
+            raise ProjectNotFoundError(args.project)
+
+        if args.trace:
+            show_trace(client, project_id, args.id)
+            return 0
+
+        pipeline_id = resolve_pipeline_id(client, project_id, args.id, is_mr=args.mr)
+
+        if args.watch:
+            status = watch_pipeline(client, project_id, pipeline_id)
+        else:
+            pipeline = show_status(client, project_id, pipeline_id)
+            status = pipeline.get("status")
+
+        check_expected_status(status, args.expect_status)
+        return 0
+    except GitLabPipelineError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
