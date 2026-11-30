@@ -104,16 +104,19 @@ line. A host pulls `<repo>:next-release` to run what is about to be released.
   also bake the full commit into `BUILD_INFO`.
 - **Which session image a next-release `lmer` uses.** `+` is not legal in an
   image tag, so an installed `lmer` reporting `<release>+g<sha7>` resolves the
-  session image `lmer:<sha7>`, from `LMER_REGISTRY` (default GHCR). Both
-  registries answer that name: the GitHub workflow that builds the GHCR image
-  for pushes to main, prep-release and release tags
-  (`.github/workflows/container.yml`) tags it `git rev-parse --short=7`, and on
-  a stamped build `build-container` also
+  session image `lmer:<sha7>`, from `LMER_REGISTRY` (default GHCR). Only the
+  GitLab registry carries that tag: on a stamped build `build-container` also
   pushes `${CI_REGISTRY_IMAGE}:<sha7>` beside its usual eight-character
   `:${CI_COMMIT_SHORT_SHA}`, checking that the second push stored the same
-  digest. Seven digits rather than GitLab's eight for exactly this reason. Only
-  stamped builds get the extra tag, so `:<sha7>` on the GitLab registry always
-  names a next-release (or rehearsal) build.
+  digest. Only stamped builds get the extra tag, so `:<sha7>` on the GitLab
+  registry always names a next-release (or rehearsal) build. **A next-release
+  host must therefore set `LMER_REGISTRY` to this project's GitLab registry**
+  (`${CI_REGISTRY_IMAGE}`, the repository `build-container` pushes to);
+  `scripts/platform-container-run.sh` passes it into the platform container.
+  Left at the GHCR default, starting a session fails to pull `lmer:<sha7>`:
+  the GitHub workflow (`.github/workflows/container.yml`) would build
+  prep-release, but the GitHub mirror does not receive the prep-release branch,
+  so GHCR has no prep-release session images.
 - **Pushes only.** A pipeline started by hand on the branch matches none of these
   jobs: it is a rehearsal's (below), and a rehearsal must not move
   `next-release`. To republish, retry the newest pipeline's promote job.
