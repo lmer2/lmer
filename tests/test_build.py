@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 from lmer_cli.build import (
     DEFAULT_IMAGE,
     DEFAULT_VARIANT,
@@ -301,6 +303,32 @@ class TestDevImageInputCoverage:
              patch("lmer_cli.build.importlib.metadata.version", return_value="0.1.0"):
             result = resolve_image_tag(None)
         assert result == f"{DEFAULT_IMAGE}:0.1.0"
+
+    @pytest.mark.parametrize(
+        ("version", "tag"),
+        [
+            ("0.14.0+g1a2b3c4", "1a2b3c4"),
+            ("0.14.0+g0123456", "0123456"),
+            ("0.14.0", "0.14.0"),
+            # Not a label any build writes: passed through, as before.
+            ("0.14.0+1a2b3c4", "0.14.0+1a2b3c4"),
+            ("0.14.0+g12", "0.14.0+g12"),
+            ("0.14.0+", "0.14.0+"),
+        ],
+    )
+    def test_next_release_version_resolves_to_its_commit_tag(self, version, tag):
+        """A next-release image reports <release>+g<short sha> (#758).
+
+        ``+`` is illegal in an image tag, and the session image built from that
+        commit is tagged with the bare seven-digit sha on GHCR and on the GitLab
+        registry, so that sha is the tag.
+        """
+        mock_dist = MagicMock()
+        mock_dist.read_text.return_value = None
+        with patch("lmer_cli.build.importlib.metadata.distribution", return_value=mock_dist), \
+             patch("lmer_cli.build.importlib.metadata.version", return_value=version):
+            assert resolve_image_tag(None) == f"{DEFAULT_IMAGE}:{tag}"
+            assert resolve_image_tag(None, variant="browser") == f"{DEFAULT_IMAGE}:{tag}-browser"
 
     def test_git_install_uses_pep610_commit(self):
         """Git install resolves to lmer:{commit_sha[:7]} from direct_url.json."""

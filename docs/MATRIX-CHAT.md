@@ -397,20 +397,23 @@ was a crash, not a requested stop.
 
 ### Updating the image
 
-CI pushes `lmer-matrix-bridge:<commit-sha>` on the default branch and on tags,
-and **nothing promotes those to a moving tag** — there is no publish job for
-this image, unlike the session and platform images. So updating is deliberate
-rather than automatic:
+CI pushes `lmer-matrix-bridge:<commit-sha>` on the default branch, on tags and
+on the next-release branch. The one moving tag is `next-release`: every push to
+that branch promotes its build to it by digest
+([CI.md](CI.md#the-next-release-tag)). There is no release tag and no `latest`
+for this image, unlike the session and platform images. So updating a deployed
+bridge is deliberate rather than automatic:
 
 ```bash
-podman pull registry.example.org/lmer/lmer-matrix-bridge:<new-commit-sha>
+podman pull registry.example.org/lmer/lmer-matrix-bridge:<new-commit-sha>   # or :next-release
 # edit Image= in the unit to the new tag
 systemctl --user daemon-reload
 systemctl --user restart lmer-matrix-bridge
 ```
 
-That is also why the unit above carries no `AutoUpdate=registry`: it would name
-an update mechanism that has nothing to update from. If the operator approves
+That is also why the unit above carries no `AutoUpdate=registry`: there is no
+released tag for it to follow, and `next-release` moves with every push to an
+unreleased branch, which a deployed bridge should not track unattended. If the operator approves
 the container shape, the follow-up is a `publish-matrix-bridge-container` job
 promoting the built image **by digest** to the release tag and `latest`, exactly
 as `publish-platform-container` does — at which point `AutoUpdate=registry`

@@ -14,6 +14,7 @@
 #
 #   digest <digest-file> <VAR>      print `VAR=sha256:…` as a GitLab dotenv line
 #   promote <repo> <digest> <tag>…  copy <repo>@<digest> to each tag, verify
+#   local-version <commit>          print the next-release version label (#758)
 #
 # The digest comes from the file `buildah push --digestfile` writes: that is
 # buildah reporting what it pushed, rather than a rendering of its output that
@@ -27,6 +28,7 @@ usage() {
     cat >&2 <<'EOF'
 usage: ci-image.sh digest <digest-file> <VAR_NAME>
        ci-image.sh promote <repo> <digest> <tag> [<tag>...]
+       ci-image.sh local-version [<commit-sha>]
 EOF
     exit 2
 }
@@ -102,11 +104,40 @@ cmd_promote() {
     done
 }
 
+# The PEP 440 local label a next-release image's version carries (#758):
+# `g` and the commit's first seven hex digits, so `0.14.0+g1a2b3c4`.
+#
+# Seven, not GitLab's eight-character CI_COMMIT_SHORT_SHA: the GHCR session
+# image an installed lmer pulls by default is tagged `git rev-parse --short=7`
+# (.github/workflows/container.yml), and lmer resolves the session-image tag
+# from this label. The `g` keeps the label from ever being all digits, which
+# PEP 440 would normalise (`+0123456` reads back as `+123456`).
+#
+# An empty or absent commit prints nothing: every build that is not a
+# next-release build passes an empty label to the recipes.
+cmd_local_version() {
+    [ $# -le 1 ] || usage
+    _commit=${1:-}
+    [ -n "$_commit" ] || return 0
+    case "$_commit" in
+        *[!0123456789abcdef]*)
+            echo "ci-image.sh: '$_commit' is not a lowercase hex commit sha" >&2
+            return 1
+            ;;
+    esac
+    if [ "${#_commit}" -lt 7 ]; then
+        echo "ci-image.sh: '$_commit' is shorter than seven hex digits" >&2
+        return 1
+    fi
+    printf 'g%.7s\n' "$_commit"
+}
+
 [ $# -ge 1 ] || usage
 _cmd=$1
 shift
 case "$_cmd" in
     digest) cmd_digest "$@" ;;
     promote) cmd_promote "$@" ;;
+    local-version) cmd_local_version "$@" ;;
     *) usage ;;
 esac

@@ -43,11 +43,13 @@ pinned image `quay.io/buildah/stable:v<version>-immutable`, with
 `BUILDAH_FORMAT=docker` (a docker v2 manifest, as before). The job pushes the
 commit-tagged image with `buildah push --digestfile`, and
 `scripts/ci-image.sh digest` turns that file into a dotenv line
-(`SESSION_IMAGE_DIGEST`, `PLATFORM_IMAGE_DIGEST`) for the publish stage.
+(`SESSION_IMAGE_DIGEST`, `PLATFORM_IMAGE_DIGEST`, `MATRIX_BRIDGE_IMAGE_DIGEST`)
+for the publish stage.
 
-**Publish stage** (tag pipelines only). The publish job never builds. In the
-pinned skopeo image it runs `scripts/ci-image.sh promote`, which for each
-release tag copies `<repo>@<digest>` to `<repo>:<tag>` with
+**Publish stage** (tag pipelines, and the next-release branch — see
+[The next-release tag](#the-next-release-tag)). A publish job never builds. In
+the pinned skopeo image it runs `scripts/ci-image.sh promote`, which for each
+tag copies `<repo>@<digest>` to `<repo>:<tag>` with
 `skopeo copy --preserve-digests`, then asks the registry what the tag resolves
 to (`skopeo inspect`) and fails unless it is the built digest. Each tag logs one
 line, `ci-image.sh: OK <repo>:<tag>  built=<digest>  published=<digest>`. That
@@ -57,7 +59,7 @@ line is how a release shows it published exactly what the build stage built
 Each image job's body (tool image, settings, login, script) lives in a hidden
 job: `.build-session-image`, `.build-platform-image`,
 `.build-matrix-bridge-image`, `.promote-session-image`,
-`.promote-platform-image`. The real job extends it and sets only its stage,
+`.promote-platform-image`, `.promote-matrix-bridge-image`. The real job extends it and sets only its stage,
 rules, `dependencies:`, `environment:` and destination (`LMER_CI_IMAGE_REPO`
 and `LMER_CI_IMAGE_TAG` for a build, `LMER_CI_PROMOTE_REPO` and
 `LMER_CI_PROMOTE_TAGS` for a promotion).
@@ -67,6 +69,70 @@ or instance CI/CD variable outranks a job variable written in this file, so a
 generic name such as `IMAGE_REPO`, defined upstairs for some other project,
 would silently redirect a build or a rehearsal into a real repository. A guard
 test fails if a job sets one of the old bare names again.
+
+## The next-release tag
+
+Every push to the next-release branch (today `prep-release`; a merge is a push)
+runs a pipeline of six jobs: the three build jobs, then
+`promote-next-release-container`, `promote-next-release-platform-container`
+and `promote-next-release-matrix-bridge-container`. Each promote job copies its
+build job's digest to the moving tag `next-release` with
+`scripts/ci-image.sh promote`, exactly as a release publishes `latest`, and logs
+one `ci-image.sh: OK <repo>:next-release  built=<digest>  published=<digest>`
+line. A host pulls `<repo>:next-release` to run what is about to be released.
+
+- **Never a release tag.** The promote jobs write `next-release` only, never
+  `latest` or `<tag>`, and record their deployments in the `next-release`
+  environment, so `container-registry` still lists releases only. The Matrix
+  bridge has no release tag at all; `next-release` is its only moving tag.
+- **No tests in that pipeline.** pytest and pre-commit ran on the merge request
+  before the merge; this pipeline only builds and promotes. A commit pushed to
+  the branch directly, not through a merge request, is published untested.
+  While a merge request *from* the branch is open (the release merge request),
+  each push also starts that merge request's own pipeline beside this one.
+- **The version these images report.** The rule sets `LMER_CI_STAMP_COMMIT` to
+  the commit. Each build body turns it into a label with
+  `scripts/ci-image.sh local-version` — `g` and the first **seven** hex digits —
+  and passes that as the `LMER_LOCAL_VERSION` build argument. Each recipe runs
+  `scripts/stamp-version.sh` on its copy of `pyproject.toml` before installing,
+  then checks the installed version. So the platform footer and the package
+  metadata (`pip show lmer`, `importlib.metadata.version("lmer")`) report
+  `<release>+g<sha7>`, e.g. `0.14.0+g1a2b3c4`. The `g` keeps the label from
+  ever being all digits, which Python's version normalisation would rewrite
+  (`+0123456` reads back as `+123456`). Every other build passes an empty
+  argument and installs the version `pyproject.toml` names. All three images
+  also bake the full commit into `BUILD_INFO`.
+- **Which session image a next-release `lmer` uses.** `+` is not legal in an
+  image tag, so an installed `lmer` reporting `<release>+g<sha7>` resolves the
+  session image `lmer:<sha7>`, from `LMER_REGISTRY` (default GHCR). Both
+  registries answer that name: the GitHub workflow that builds the GHCR image
+  for pushes to main, prep-release and release tags
+  (`.github/workflows/container.yml`) tags it `git rev-parse --short=7`, and on
+  a stamped build `build-container` also
+  pushes `${CI_REGISTRY_IMAGE}:<sha7>` beside its usual eight-character
+  `:${CI_COMMIT_SHORT_SHA}`, checking that the second push stored the same
+  digest. Seven digits rather than GitLab's eight for exactly this reason. Only
+  stamped builds get the extra tag, so `:<sha7>` on the GitLab registry always
+  names a next-release (or rehearsal) build.
+- **Pushes only.** A pipeline started by hand on the branch matches none of these
+  jobs: it is a rehearsal's (below), and a rehearsal must not move
+  `next-release`. To republish, retry the newest pipeline's promote job.
+- **The tag follows the newest pipeline, unless a job is retried by hand.** A
+  newer push cancels the older pipeline's builds (auto-cancel, below), and a
+  promotion already running finishes long before the newer builds do, so the
+  tag cannot move backwards on its own. Retrying an *older* pipeline's promote
+  job, or its cancelled build jobs (which then run its promotes), does move it
+  back to that commit: retry the newest pipeline's jobs instead.
+
+**Renaming the branch.** The branch is named once, in the hidden job
+`.next-release-branch`, whose single rule is a YAML anchor
+(`&next-release-branch`) that every next-release job's `rules:` references.
+Renaming it is a change to that one `if:` line. It is not in the top-level
+`variables:` because that block is under the gate's baseline pin (below). A
+test fails if the name appears anywhere else in the file.
+
+The first real exercise of the rule is the first push to the branch after the
+change merges: check that all six jobs ran and each promote logged its `OK` line.
 
 ### The buildah storage.conf workaround
 
@@ -114,8 +180,8 @@ so a publish job that fails on a release costs a version. The rehearsal jobs
 run the same hidden bodies as the real image jobs against scratch destinations,
 so the build-and-promote path can be exercised before a change merges.
 
-**Rule:** when a change touches a tool pin, `ci/buildah/`, an image job or
-`scripts/ci-image.sh`, run a rehearsal on its branch and link the pipeline in
+**Rule:** when a change touches a tool pin, `ci/buildah/`, an image job,
+`scripts/ci-image.sh` or `scripts/stamp-version.sh`, run a rehearsal on its branch and link the pipeline in
 the merge request. This is a habit, not a gate: nothing forces it, and a
 merge-request pipeline still does not run the session build, a push or a
 promotion.
@@ -130,18 +196,25 @@ rehearsal jobs exist only when all of these hold:
 - the ref is a branch, and not the default branch.
 
 On a tag or the default branch they are never in the pipeline, whatever the
-variable says. No real job's rule matches such a pipeline, so it holds the five
-`rehearse-*` jobs and nothing else: no `pytest`, no `publish-pypi`.
+variable says. No real job's rule matches such a pipeline (the next-release
+jobs run on pushes only), so it holds the six `rehearse-*` jobs and nothing
+else: no `pytest`, no `publish-pypi`, no `next-release` promotion.
 
 **What it writes.** Only under `${CI_REGISTRY_IMAGE}/rehearsal/` (repositories
 `session`, `platform`, `matrix-bridge`): the build jobs push
 `:<short sha>`, and the publish jobs promote to `rehearsal-<short sha>` and
 `rehearsal-latest`. No deployment is recorded. Nothing cleans that path up
-automatically.
+automatically. The rehearsal builds set `LMER_CI_STAMP_COMMIT`, so they also
+exercise the next-release version stamp: each build log shows a
+`stamp-version.sh: … -> <release>+g<sha7>` line and the installed-version
+check after it, and `rehearse-build-container` pushes the extra
+`rehearsal/session:<sha7>` tag with its `OK … digest=` line. The empty-label path, which every other build takes, is then
+first exercised by the default-branch pipeline after the merge — still before
+any release tag.
 
-**How to read the result.** All five jobs green. In each of
-`rehearse-build-*`, the job duration against the 60-minute cap. In
-`rehearse-publish-container` and `rehearse-publish-platform-container`, one
+**How to read the result.** All six jobs green. In each of
+`rehearse-build-*`, the job duration against the 60-minute cap. In each
+`rehearse-publish-*`, one
 `ci-image.sh: OK … built=<digest> published=<digest>` line per tag, with the
 two digests equal.
 
@@ -154,18 +227,23 @@ cancels the first one's build jobs (see auto-cancel below).
 `auto_cancel: on_new_commit: interruptible`. When a new commit starts a
 pipeline on a ref, GitLab cancels the running and waiting interruptible jobs of
 the older pipelines on that ref. The publish jobs (`publish-pypi`,
-`publish-container`, `publish-platform-container` and the two rehearsal publish
-jobs) say `interruptible: false`: a release must not stop halfway.
+`publish-container`, `publish-platform-container`, the three
+`promote-next-release-*` jobs and the three rehearsal publish jobs) say
+`interruptible: false`: a promotion must not stop halfway.
 
 - **Merge requests:** a push to the merge request stops the previous
   pipeline's jobs, `pytest` included. This is what it is for.
 - **Default branch:** the same, so a second push while the first pipeline
   runs stops that pipeline's `pytest` and image builds.
+- **Next-release branch:** the same: a second push stops the first pipeline's
+  image builds, so `next-release` skips to the newer commit.
 - **Tags:** nothing; a tag never gets a new commit.
-- **Rehearsals:** a push to the branch does not cancel a running rehearsal,
-  because no job runs on a plain push to a feature branch. A job added later
-  with such a rule would make every push cancel a running rehearsal's builds.
-  A second rehearsal for a newer commit does cancel the first one's builds.
+- **Rehearsals:** a push to a feature branch does not cancel a running
+  rehearsal, because no job runs on a plain push to a feature branch. A job
+  added later with such a rule would make every push cancel a running
+  rehearsal's builds — which is already true of the next-release branch: a push
+  there cancels a rehearsal running on it. A second rehearsal for a newer
+  commit does cancel the first one's builds.
 
 **What it leaves running.** The publish jobs, and a second pipeline for the
 same commit: GitLab's auto-cancel only cancels pipelines for an older commit,

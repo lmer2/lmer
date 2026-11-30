@@ -114,7 +114,14 @@ RUN groupadd -g "$BUILD_GID" bridge && \
 WORKDIR /opt/lmer
 COPY pyproject.toml README.md LICENSE ./
 COPY src/ ./src/
-RUN pip install --no-cache-dir '.[matrix]'
+# Next-release builds report <release>+<short sha> (#758); empty otherwise,
+# which leaves the install as it was. The check after the install is the
+# evidence the label reached the package metadata.
+COPY scripts/stamp-version.sh /usr/local/bin/stamp-version.sh
+ARG LMER_LOCAL_VERSION=
+RUN stamp-version.sh pyproject.toml "${LMER_LOCAL_VERSION}"
+RUN pip install --no-cache-dir '.[matrix]' && \
+    python -c 'import importlib.metadata as m, sys; v = m.version("lmer"); l = sys.argv[1]; print("lmer", v); sys.exit(0 if not l or v.endswith("+" + l) else "installed version " + v + " lacks +" + l)' "${LMER_LOCAL_VERSION}"
 
 # Provenance, after the heavy layers so a changing commit does not bust them.
 ARG LMER_BUILD_COMMIT=unknown
