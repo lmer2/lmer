@@ -111,10 +111,11 @@ On merge detection:
    "released internally but not publicly" or the reverse.
    The container images that pipeline publishes are the ones its build
    stage built and exercised: each build job pushes the commit-tagged
-   image and records the digest the registry stored it as, and the publish
-   job promotes *that digest* to `:vX.Y.Z` and `:latest` rather than
-   building a second copy. It re-reads each release tag afterwards and
-   fails if the registry does not serve the built digest under it, so
+   image and records the digest buildah reports for that push, and the
+   publish job copies *that digest* to `:vX.Y.Z` and `:latest` with skopeo
+   rather than building a second copy. It re-reads each release tag from
+   the registry afterwards and fails if the tag does not resolve to the
+   built digest, so
    "the released image is the verified image" is checked in the job log
    rather than assumed (#189).
 8. **Open the next cycle's dependency refresh.** `prep-release` now carries

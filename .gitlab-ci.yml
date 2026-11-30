@@ -6,6 +6,17 @@ stages:
 
 default:
   image: python:3.12-slim
+  # A newer commit's pipeline may cancel this one's running jobs (workflow:
+  # below). Jobs that must never stop halfway say interruptible: false.
+  interruptible: true
+
+# When a new commit starts a pipeline on a ref, cancel the older pipelines'
+# interruptible jobs: a superseded merge-request pytest otherwise runs to its
+# end for a result nobody reads. Nothing else belongs in this block: the gate's
+# baseline pins cover it (docs/CI.md).
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
 
 variables:
   UV_SYSTEM_PYTHON: "1"
@@ -20,10 +31,158 @@ variables:
   MATRIX_BRIDGE_IMAGE: "${CI_REGISTRY_IMAGE}/lmer-matrix-bridge"
 
 #──────────────────────────────────────────────────────────────────────────────
+# SHARED JOB BODIES
+#
+# Every job except pytest runs on the rootless runner. pytest stays on the
+# shared Docker-in-Docker runner until its own jobs are redesigned, so the tag
+# is carried by each job through `.rootless` rather than by `default:`: an
+# exception to a default is easier to lose than a tag that is simply absent.
+# tests/test_ci_pipeline.py fails if a job other than pytest lacks the tag.
+#
+# The image jobs keep their whole body (tool image, settings, login, script) in
+# a hidden job. The real job extends it and adds only its stage, rules,
+# dependencies, environment and destination, so a rehearsal job can run the same
+# body against a scratch destination. docs/CI.md explains the setup.
+#──────────────────────────────────────────────────────────────────────────────
+
+.rootless:
+  tags: [rootless]
+
+# The rootless runner cannot run Docker-in-Docker, so images are built with
+# buildah. The image is pinned to a version, never `latest`: moving it is a
+# deliberate change that calls for a rehearsal (docs/CI.md).
+.buildah:
+  extends: .rootless
+  image:
+    name: quay.io/buildah/stable:v1.46.1-immutable
+    entrypoint: [""]
+  variables:
+    # Without this file buildah calls fuse-overlayfs, which the runner cannot
+    # run. See the file for why, and for when it can go.
+    CONTAINERS_STORAGE_CONF: "${CI_PROJECT_DIR}/ci/buildah/storage.conf"
+    # Kernel overlay works on the runner; the file's vfs would copy every layer
+    # in full. This pairing is the one measured on the runner.
+    STORAGE_DRIVER: overlay
+    # The job has no privileges for a nested container runtime.
+    BUILDAH_ISOLATION: chroot
+    # Keeps the published manifest type a docker v2 manifest.
+    BUILDAH_FORMAT: docker
+  before_script:
+    - printf '%s' "${CI_REGISTRY_PASSWORD}" | buildah login --username "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
+
+# Each build body builds to ${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}, which the job that
+# extends it sets. `--layers` keeps one layer per instruction; without it the
+# session image is two layers, one of them nearly the whole image, and every
+# update re-downloads it.
+.build-session-image:
+  extends: .buildah
+  script:
+    # One build, whatever the pipeline is for. A tag pipeline used to build the
+    # image here, throw it away, and build a second, independently resolved copy
+    # in publish-container to push (#189) — so the released image was not the one
+    # anything had exercised. The commit-tagged image this job pushes is the
+    # artifact publish-container promotes to :${CI_COMMIT_TAG} and :latest.
+    - buildah build --layers --target base -t "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" -f Containerfile .
+    - buildah push --digestfile image.digest "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}"
+    - scripts/ci-image.sh digest image.digest SESSION_IMAGE_DIGEST > build.env
+    - cat build.env
+  artifacts:
+    # How the digest reaches the publish job. A dotenv report is the narrowest
+    # carrier for it: it is a variable in the later job rather than a file it has
+    # to find and parse.
+    reports:
+      dotenv: build.env
+    expire_in: 1 week
+
+.build-platform-image:
+  extends: .buildah
+  script:
+    # LMER_BUILD_COMMIT is baked into the image (Dockerfile.platform writes it to
+    # /opt/lmer/BUILD_INFO) because the installed tree has no .git to answer
+    # "what commit is this?" with. The full SHA, not the short one: the tag says
+    # which build this is, the provenance says which commit exactly. BUILD_UID and
+    # BUILD_GID are left at their 1000 defaults, as the session image's build does.
+    # One build, whatever the pipeline is for — see .build-session-image for why
+    # the tag pipeline no longer builds a second copy in the publish stage (#189).
+    - buildah build --layers --build-arg LMER_BUILD_COMMIT=${CI_COMMIT_SHA}
+        -t "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" -f Dockerfile.platform .
+    - |
+      # A merge-request run builds only: it is a check on the Dockerfile, and
+      # nothing consumes a per-branch platform image. Every other run pushes the
+      # commit-tagged image and records the digest the registry stored it as,
+      # which is what the publish job promotes to the release tags.
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        echo "PLATFORM_IMAGE_PUSHED=no" > build.env
+      else
+        buildah push --digestfile image.digest "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}"
+        echo "PLATFORM_IMAGE_PUSHED=yes" > build.env
+        scripts/ci-image.sh digest image.digest PLATFORM_IMAGE_DIGEST >> build.env
+      fi
+      cat build.env
+  artifacts:
+    # See .build-session-image: this is how the digest reaches the publish stage.
+    # The file is written on every path, including the merge-request one that has
+    # no digest to report, because the report is declared unconditionally.
+    reports:
+      dotenv: build.env
+    expire_in: 1 week
+
+.build-matrix-bridge-image:
+  extends: .buildah
+  script:
+    - buildah build --layers --build-arg LMER_BUILD_COMMIT=${CI_COMMIT_SHA}
+        -t "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" -f Dockerfile.matrix-bridge .
+    - |
+      # Merge-request runs build only: the build *is* the check on this file —
+      # no test can tell whether `pip install '.[matrix]'` still resolves a wheel
+      # for python-olm — and nothing consumes a per-branch bridge image. Every
+      # other run pushes the commit-tagged image, which is what a quadlet unit
+      # pulls.
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        echo "MATRIX_BRIDGE_IMAGE_PUSHED=no"
+      else
+        buildah push "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}"
+        echo "MATRIX_BRIDGE_IMAGE_PUSHED=yes"
+      fi
+
+# Publishing copies a built image by digest with skopeo; it never builds. Pinned
+# for the same reason as buildah.
+.skopeo:
+  extends: .rootless
+  # A release must not be cut off halfway: a promotion stopped between two tags
+  # leaves the release tags pointing at different images.
+  interruptible: false
+  image:
+    name: quay.io/skopeo/stable:v1.25.1-immutable
+    entrypoint: [""]
+  before_script:
+    - printf '%s' "${CI_REGISTRY_PASSWORD}" | skopeo login --username "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
+
+# Each publish body promotes to ${LMER_CI_PROMOTE_REPO} under ${LMER_CI_PROMOTE_TAGS}, which the
+# job that extends it sets. The digest is the one its build job recorded in the
+# dotenv report. See scripts/ci-image.sh for why re-building here published an
+# artifact nothing had checked (#189), and for the digest comparison that
+# demonstrates the released tags carry the built bytes.
+.promote-session-image:
+  extends: .skopeo
+  script:
+    - scripts/ci-image.sh promote "${LMER_CI_PROMOTE_REPO}" "${SESSION_IMAGE_DIGEST}" ${LMER_CI_PROMOTE_TAGS}
+
+.promote-platform-image:
+  extends: .skopeo
+  script:
+    # The rebuild this replaced was the sharpest case of #189: the image was the
+    # only check on Dockerfile.platform, and `docker-ce-cli` is deliberately
+    # unpinned while npm optional dependencies resolve per build, so the copy that
+    # shipped could differ from the copy that was exercised.
+    - scripts/ci-image.sh promote "${LMER_CI_PROMOTE_REPO}" "${PLATFORM_IMAGE_DIGEST}" ${LMER_CI_PROMOTE_TAGS}
+
+#──────────────────────────────────────────────────────────────────────────────
 # LINT STAGE
 #──────────────────────────────────────────────────────────────────────────────
 
 pre-commit:
+  extends: .rootless
   stage: lint
   image: python:3.12  # Full image includes git
   before_script:
@@ -106,6 +265,7 @@ pytest:
 #──────────────────────────────────────────────────────────────────────────────
 
 build-package:
+  extends: .rootless
   stage: build
   image: python:3.12  # Full image includes git for building
   before_script:
@@ -134,70 +294,21 @@ build-package:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 build-container:
+  extends: .build-session-image
   stage: build
-  image: docker:24.0
-  services:
-    - docker:24.0-dind
   variables:
-    # TLS disabled: the /certs/client volume is not shared between the dind
-    # service and the build container, so the build container cannot find
-    # ca.pem at docker login. Traffic never leaves the runner host, so
-    # plaintext is acceptable.
-    DOCKER_TLS_CERTDIR: ""
-    # Reach dind by its service alias. Under the docker executor the service
-    # is a separate container, so localhost is not it -- localhost only works
-    # on the Kubernetes executor, where the service shares the build pod's
-    # network namespace. If this project ever builds on a k8s runner, this
-    # value has to follow the executor.
-    DOCKER_HOST: "tcp://docker:2375"
-  before_script:
-    - docker login -u ${CI_REGISTRY_USER} -p ${CI_REGISTRY_PASSWORD} ${CI_REGISTRY}
-  script:
-    # One build, whatever the pipeline is for. A tag pipeline used to build the
-    # image here, throw it away, and build a second, independently resolved copy
-    # in publish-container to push (#189) — so the released image was not the one
-    # anything had exercised. The commit-tagged image this job pushes is now the
-    # artifact publish-container promotes to :${CI_COMMIT_TAG} and :latest.
-    - docker build --target base -t ${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA} -f Containerfile .
-    - docker push ${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}
-    - scripts/ci-image.sh digest "${CI_REGISTRY_IMAGE}" "${CI_COMMIT_SHORT_SHA}" SESSION_IMAGE_DIGEST > build.env
-    - cat build.env
-  artifacts:
-    # How the digest reaches publish-container. A dotenv report is the narrowest
-    # carrier for it: it is a variable in the later job rather than a file it has
-    # to find and parse.
-    reports:
-      dotenv: build.env
-    expire_in: 1 week
+    LMER_CI_IMAGE_REPO: "${CI_REGISTRY_IMAGE}"
+    LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 build-matrix-bridge-container:
+  extends: .build-matrix-bridge-image
   stage: build
-  image: docker:24.0
-  services:
-    - docker:24.0-dind
   variables:
-    DOCKER_TLS_CERTDIR: ""
-    DOCKER_HOST: "tcp://docker:2375"
-  before_script:
-    - docker login -u ${CI_REGISTRY_USER} -p ${CI_REGISTRY_PASSWORD} ${CI_REGISTRY}
-  script:
-    - docker build --build-arg LMER_BUILD_COMMIT=${CI_COMMIT_SHA}
-        -t ${MATRIX_BRIDGE_IMAGE}:${CI_COMMIT_SHORT_SHA} -f Dockerfile.matrix-bridge .
-    - |
-      # Merge-request runs build only: the build *is* the check on this file —
-      # no test can tell whether `pip install '.[matrix]'` still resolves a wheel
-      # for python-olm — and nothing consumes a per-branch bridge image. Every
-      # other run pushes the commit-tagged image, which is what a quadlet unit
-      # pulls.
-      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
-        echo "MATRIX_BRIDGE_IMAGE_PUSHED=no"
-      else
-        docker push ${MATRIX_BRIDGE_IMAGE}:${CI_COMMIT_SHORT_SHA}
-        echo "MATRIX_BRIDGE_IMAGE_PUSHED=yes"
-      fi
+    LMER_CI_IMAGE_REPO: "${MATRIX_BRIDGE_IMAGE}"
+    LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
   rules:
     # Runs on merge requests for build-platform-container's reason: the build is
     # the only check this file has. `Containerfile` deliberately does not, which
@@ -224,51 +335,17 @@ build-matrix-bridge-container:
         # How the job invokes the recipe, not just the recipe — the same
         # argument build-platform-container makes for the same line.
         - .gitlab-ci.yml
+        # buildah's storage configuration is an input to every build.
+        - ci/buildah/storage.conf
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
 
 build-platform-container:
+  extends: .build-platform-image
   stage: build
-  image: docker:24.0
-  services:
-    - docker:24.0-dind
   variables:
-    # See build-container for the rationale on disabling dind TLS and on
-    # addressing the service as `docker` rather than localhost.
-    DOCKER_TLS_CERTDIR: ""
-    DOCKER_HOST: "tcp://docker:2375"
-  before_script:
-    - docker login -u ${CI_REGISTRY_USER} -p ${CI_REGISTRY_PASSWORD} ${CI_REGISTRY}
-  script:
-    # LMER_BUILD_COMMIT is baked into the image (Dockerfile.platform writes it to
-    # /opt/lmer/BUILD_INFO) because the installed tree has no .git to answer
-    # "what commit is this?" with. The full SHA, not the short one: the tag says
-    # which build this is, the provenance says which commit exactly. BUILD_UID and
-    # BUILD_GID are left at their 1000 defaults, as the session image's build does.
-    # One build, whatever the pipeline is for — see build-container for why the
-    # tag pipeline no longer builds a second copy in the publish stage (#189).
-    - docker build --build-arg LMER_BUILD_COMMIT=${CI_COMMIT_SHA}
-        -t ${PLATFORM_IMAGE}:${CI_COMMIT_SHORT_SHA} -f Dockerfile.platform .
-    - |
-      # A merge-request run builds only: it is a check on the Dockerfile, and
-      # nothing consumes a per-branch platform image. Every other run pushes the
-      # commit-tagged image and records the digest the registry stored it as,
-      # which is what publish-platform-container promotes to the release tags.
-      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
-        echo "PLATFORM_IMAGE_PUSHED=no" > build.env
-      else
-        docker push ${PLATFORM_IMAGE}:${CI_COMMIT_SHORT_SHA}
-        echo "PLATFORM_IMAGE_PUSHED=yes" > build.env
-        scripts/ci-image.sh digest "${PLATFORM_IMAGE}" "${CI_COMMIT_SHORT_SHA}" PLATFORM_IMAGE_DIGEST >> build.env
-      fi
-      cat build.env
-  artifacts:
-    # See build-container: this is how the digest reaches the publish stage. The
-    # file is written on every path, including the merge-request one that has no
-    # digest to report, because the report is declared unconditionally.
-    reports:
-      dotenv: build.env
-    expire_in: 1 week
+    LMER_CI_IMAGE_REPO: "${PLATFORM_IMAGE}"
+    LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
   rules:
     # Unlike build-container this also runs on merge requests, because the build
     # *is* the check on Dockerfile.platform — no test can tell whether `npm ci`,
@@ -295,6 +372,8 @@ build-platform-container:
         # odd way to close it.
         - .gitlab-ci.yml
         - scripts/ci-image.sh
+        # buildah's storage configuration is an input to every build.
+        - ci/buildah/storage.conf
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
@@ -303,7 +382,11 @@ build-platform-container:
 #──────────────────────────────────────────────────────────────────────────────
 
 publish-pypi:
+  extends: .rootless
   stage: publish
+  # A release must not be cut off halfway: an upload stopped between the wheel
+  # and the sdist publishes half a version.
+  interruptible: false
   before_script:
     - pip install twine
   script:
@@ -321,57 +404,93 @@ publish-pypi:
     name: pypi
 
 publish-container:
+  extends: .promote-session-image
   stage: publish
-  image: docker:24.0
-  services:
-    - docker:24.0-dind
   variables:
-    # See build-container for the rationale on disabling dind TLS and on
-    # addressing the service as `docker` rather than localhost.
-    DOCKER_TLS_CERTDIR: ""
-    DOCKER_HOST: "tcp://docker:2375"
+    LMER_CI_PROMOTE_REPO: "${CI_REGISTRY_IMAGE}"
+    LMER_CI_PROMOTE_TAGS: "${CI_COMMIT_TAG} latest"
   # Takes the build stage's dotenv (SESSION_IMAGE_DIGEST) and not build-package's
   # wheel. `dependencies:` rather than `needs:`, deliberately: `needs:` would also
   # release this job from waiting on the rest of the pipeline, and a release must
   # not push a container image while pytest is still running.
   dependencies:
     - build-container
-  before_script:
-    - docker login -u ${CI_REGISTRY_USER} -p ${CI_REGISTRY_PASSWORD} ${CI_REGISTRY}
-  script:
-    # Promotes the image build-container built and pushed, by digest — it does
-    # not build one. See scripts/ci-image.sh for why re-building here published
-    # an artifact nothing had checked (#189), and for the digest comparison that
-    # demonstrates the released tags carry the built bytes.
-    - scripts/ci-image.sh promote "${CI_REGISTRY_IMAGE}" "${SESSION_IMAGE_DIGEST}" "${CI_COMMIT_TAG}" latest
   rules:
     - if: $CI_COMMIT_TAG
   environment:
     name: container-registry
 
 publish-platform-container:
+  extends: .promote-platform-image
   stage: publish
-  image: docker:24.0
-  services:
-    - docker:24.0-dind
   variables:
-    # See build-container for the rationale on disabling dind TLS and on
-    # addressing the service as `docker` rather than localhost.
-    DOCKER_TLS_CERTDIR: ""
-    DOCKER_HOST: "tcp://docker:2375"
+    LMER_CI_PROMOTE_REPO: "${PLATFORM_IMAGE}"
+    LMER_CI_PROMOTE_TAGS: "${CI_COMMIT_TAG} latest"
   # See publish-container for why this is `dependencies:` and not `needs:`.
   dependencies:
     - build-platform-container
-  before_script:
-    - docker login -u ${CI_REGISTRY_USER} -p ${CI_REGISTRY_PASSWORD} ${CI_REGISTRY}
-  script:
-    # Promotes build-platform-container's image by digest rather than building a
-    # second one. The rebuild this replaces was the sharpest case of #189: the
-    # image was the only check on Dockerfile.platform, and `docker-ce-cli` is
-    # deliberately unpinned while npm optional dependencies resolve per build, so
-    # the copy that shipped could differ from the copy that was exercised.
-    - scripts/ci-image.sh promote "${PLATFORM_IMAGE}" "${PLATFORM_IMAGE_DIGEST}" "${CI_COMMIT_TAG}" latest
   rules:
     - if: $CI_COMMIT_TAG
   environment:
     name: container-registry
+
+#──────────────────────────────────────────────────────────────────────────────
+# REHEARSAL
+#
+# A tag pipeline cannot be re-run cheaply: this repository never re-points a
+# tag, so a publish job that fails on a release costs a version. These jobs run
+# the same bodies as the real image jobs against a scratch destination, so a
+# change to a tool pin, ci/buildah/, an image job or scripts/ci-image.sh can be
+# exercised before it merges. docs/CI.md says how to start one and read it.
+#
+# They write only under ${CI_REGISTRY_IMAGE}/rehearsal/, with rehearsal- tags,
+# and record no deployment. The real jobs never mention any of this.
+#──────────────────────────────────────────────────────────────────────────────
+
+# Only a pipeline started by hand (web or API) with LMER_CI_IMAGE_REHEARSAL set
+# true, on a branch that is not the default branch. The bare $CI_COMMIT_BRANCH
+# term keeps tag pipelines out whatever the variable says: it is not set in a
+# tag pipeline. None of the real jobs' rules match such a pipeline, so nothing
+# else runs in it.
+.rehearsal:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $LMER_CI_IMAGE_REHEARSAL =~ /^(1|true|yes)$/i && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
+
+rehearse-build-container:
+  extends: [.build-session-image, .rehearsal]
+  stage: build
+  variables:
+    LMER_CI_IMAGE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/session"
+    LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
+
+rehearse-build-platform-container:
+  extends: [.build-platform-image, .rehearsal]
+  stage: build
+  variables:
+    LMER_CI_IMAGE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/platform"
+    LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
+
+rehearse-build-matrix-bridge-container:
+  extends: [.build-matrix-bridge-image, .rehearsal]
+  stage: build
+  variables:
+    LMER_CI_IMAGE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/matrix-bridge"
+    LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
+
+rehearse-publish-container:
+  extends: [.promote-session-image, .rehearsal]
+  stage: publish
+  variables:
+    LMER_CI_PROMOTE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/session"
+    LMER_CI_PROMOTE_TAGS: "rehearsal-${CI_COMMIT_SHORT_SHA} rehearsal-latest"
+  dependencies:
+    - rehearse-build-container
+
+rehearse-publish-platform-container:
+  extends: [.promote-platform-image, .rehearsal]
+  stage: publish
+  variables:
+    LMER_CI_PROMOTE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/platform"
+    LMER_CI_PROMOTE_TAGS: "rehearsal-${CI_COMMIT_SHORT_SHA} rehearsal-latest"
+  dependencies:
+    - rehearse-build-platform-container
