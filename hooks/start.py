@@ -328,7 +328,13 @@ def builtin_taskdef_root():
     elif (sibling_root / "taskdef").is_dir():
         base_path = sibling_root
     else:
-        base_path = Path.cwd()
+        try:
+            # deferred: optional dependency — hook/taskdefs avoid hard lmer_cli import
+            from lmer_cli import resources
+
+            base_path = resources.resources_root()
+        except (ImportError, FileNotFoundError):
+            base_path = Path.cwd()
     return base_path / "taskdef"
 
 

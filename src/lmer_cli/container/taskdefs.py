@@ -245,6 +245,7 @@ def builtin_taskdef_root():
     lmer_global = Path("/home/developer/.lmer")
     resources_override = os.environ.get("LMER_RESOURCES_DIR", "").strip()
     agents_global = Path("/Agents/global")
+    sibling_root = Path(__file__).resolve().parent.parent
 
     if lmer_global.exists():
         base_path = lmer_global
@@ -252,9 +253,11 @@ def builtin_taskdef_root():
         base_path = Path(resources_override)
     elif agents_global.exists():
         base_path = agents_global
+    elif (sibling_root / "taskdef").is_dir():
+        base_path = sibling_root
     else:
         try:
-            # deferred: optional dependency — taskdefs may run standalone in containers
+            # deferred: optional dependency — hook/taskdefs avoid hard lmer_cli import
             from lmer_cli import resources
 
             base_path = resources.resources_root()
