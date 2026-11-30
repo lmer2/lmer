@@ -170,6 +170,19 @@ How `gate-check --baseline` reuses passing CI on the exact starting commit:
 
 ---
 
+### [CI.md](./CI.md)
+**CI: runners, image builds and rehearsals**
+
+How this repository's GitLab pipeline runs and what it needs from a runner:
+- Which jobs run on the rootless runner and why `pytest` is the exception
+- Image builds with buildah and digest promotion with skopeo, the `storage.conf` workaround and when it can go
+- Moving a tool pin, and rehearsing the image jobs on a feature branch before a release
+- Auto-cancel of superseded pipelines, and why the `pytest` entry and top-level `variables:` must not move casually
+
+**Best for**: Changing an image job, a CI tool pin or the runner setup, or reading a cancelled or rehearsal pipeline.
+
+---
+
 ### [LMER-CLI.md](./LMER-CLI.md)
 **LMER Python CLI (lmer)**
 

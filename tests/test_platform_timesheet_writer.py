@@ -36,7 +36,11 @@ WAIT_SECONDS = 60
 def _clean_env(monkeypatch):
     strip_lmer_env(monkeypatch)
     for name in ("LMER_WORK_REPO", "LMER_WORK_REPO_TOKEN", "GITLAB_TOKEN_worklog",
-                 "GITLAB_TOKEN", "GITLAB_TOKEN_git_example_com", "GIT_CONFIG_COUNT"):
+                 "GITLAB_TOKEN", "GITLAB_TOKEN_git_example_com", "GIT_CONFIG_COUNT",
+                 # lmer containers export these, and git ranks them above the
+                 # user.name/user.email the writer configures.
+                 "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+                 "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
         monkeypatch.delenv(name, raising=False)
     yield
     timesheet_writer.register_writer(None)
