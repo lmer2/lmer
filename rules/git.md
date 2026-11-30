@@ -2,13 +2,15 @@
 
 ## 🚨 MANDATORY Gate Commands
 **ONLY use gate commands for git operations:**
-- `gate-check` - Run all checks without committing
-- `gate-commit -m "message"` - Check and commit if passes
-- `gate-push` - Check repository allowlist and push if allowed
+- `lmer gate check` (`gate-check`) - Run all checks without committing
+- `lmer gate commit -m "message"` (`gate-commit`) - Check and commit if passes
+- `lmer gate push` (`gate-push`) - Check repository allowlist and push if allowed
 - **NEVER use direct git commands for commit/push operations**
 
-### Command form: bare `gate-*`, not `bin/gate-*`
-The gate commands are on `$PATH` (installed at `/Agents/global/bin/`). **Always invoke them bare** — `gate-check`, not `bin/gate-check`. The `bin/` prefix is a historical form that only works in **self-development mode** (when `LMER_SELF_DEV=1`, i.e. editing the lmer repo itself), where it resolves to the in-workspace development copy of the gate scripts. Outside of self-dev, `bin/gate-*` will fail because there is no `bin/` directory in arbitrary project repositories.
+### Command form: `lmer gate *` or bare `gate-*`, not `bin/gate-*`
+The gate commands are on `$PATH` (installed at `/Agents/global/bin/`). **Always invoke them via `lmer gate *` or bare `gate-*`** — `gate-check`, not `bin/gate-check`. The `bin/` prefix is a historical form that only works in **self-development mode** (when `LMER_SELF_DEV=1`, i.e. editing the lmer repo itself), where it resolves to the in-workspace development copy of the gate scripts. Outside of self-dev, `bin/gate-*` will fail because there is no `bin/` directory in arbitrary project repositories.
+
+Outside containers (host mode, unless `LMER_ENV_ISOLATED=1`), `lmer gate push` and the `.git/hooks/pre-push` hook also fall back to `~/.lmer/.env` for `LMER_PUSH_ALLOW_LIST` when it is not already exported in the environment.
 
 ### Timeouts: use at least 5 minutes
 Gate commands run the full test suite and pre-commit hooks, and routinely take several minutes. When invoking a gate command through the Bash tool, **always set `timeout` to at least `300000` (5 minutes)**. Do not rely on the default 2-minute timeout — it will kill long-running gate checks partway through and produce misleading failures.

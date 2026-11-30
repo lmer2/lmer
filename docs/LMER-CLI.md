@@ -2,6 +2,10 @@
 
 Python-first CLI for running LMER with a repository target, cloning inside the container, and optional persistent workspaces.
 
+The unified entry point organizes all operator and agent tools under `lmer <group> <verb>`: `lmer run <task> [target...]` (with `lmer <task> [target...]` preserved as a compatibility shorthand), `lmer gate check|commit|push|checkpoint|release-guard`, `lmer work`, `lmer schema`, `lmer gitlab review|pipeline`, `lmer github review`, `lmer doctor`, `lmer reset`, `lmer signal`, `lmer ask`, `lmer session`, `lmer target`, `lmer chrome`, `lmer slack`, and `lmer matrix`.
+
+Legacy `bin/*` and standalone console scripts remain available as quiet shims during the migration window.
+
 ## Table of Contents
 
 - [Prerequisites](#prerequisites)
@@ -87,6 +91,8 @@ LMER automatically loads environment variables from `.env` files and passes them
 3. Current working directory `.env`
 
 All variables from `.env` files are automatically merged into the container environment. Variables already set in the environment take precedence over `.env` values.
+
+Outside containers (unless `LMER_ENV_ISOLATED=1`), `lmer gate push` (and `.git/hooks/pre-push`) as well as `lmer gitlab` and `lmer github` also read only their own scoped keys (`LMER_PUSH_ALLOW_LIST`, `GITLAB_*`, `GITHUB_*`, `GH_TOKEN*`) from `~/.lmer/.env` without modifying process-global `os.environ`; inside containers, `~/.lmer/.env` is never consulted for push grants.
 
 Example `.env` file:
 ```bash

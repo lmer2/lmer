@@ -3305,6 +3305,17 @@ def _detect_and_sync_deps(workspace: Path) -> str:
     return f"FAILED (uv sync exited {result.returncode})"
 
 
+def _default_global_path() -> Path:
+    """Resolve lmer static resources dir, falling back to legacy /Agents/global."""
+    try:
+        # deferred: optional dependency — clone_and_exec may run standalone without package install
+        from lmer_cli import resources
+
+        return resources.resources_root()
+    except (ImportError, FileNotFoundError):
+        return Path("/Agents/global")
+
+
 def setup_workspace(
     target: str,
     *,
@@ -3358,7 +3369,7 @@ def setup_workspace(
         work_repo_path = Path(work_repo_path).resolve()
     else:
         work_repo_path = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work")).resolve()
-    global_path = Path(global_path) if global_path else Path("/Agents/global")
+    global_path = Path(global_path) if global_path else _default_global_path()
 
     # 1. Refuse to clobber an existing checkout — "hard error if already set up".
     if ws.exists():
@@ -3919,7 +3930,7 @@ def main(argv: list[str] | None = None) -> int:
         # Don't fail the entire operation if directory creation fails
 
     # Provision missing documentation (AGENTS.md, rules/) from work repo or lmer
-    global_path = Path("/Agents/global")
+    global_path = _default_global_path()
     if (ws / ".git").exists() and global_path.exists():
         try:
             provision_documentation(ws, work_repo_path, global_path)

@@ -184,21 +184,21 @@ _CONTINUATION_RE = re.compile(r"\\\n\s*")
 # gate-push is deliberately absent: its result records are the evidence (#706).
 _MILESTONE_PATTERNS = (
     ("gitlab-review --create-mr",
-     re.compile(_BOUNDARY + r"gitlab-review\s[^\n]*--create-mr" + _FLAG_TRAIL)),
+     re.compile(_BOUNDARY + r"(?:gitlab-review|lmer\s+gitlab\s+review)\s[^\n]*--create-mr" + _FLAG_TRAIL)),
     # Posting a review is `--review-file` on both reviewer CLIs; there is no
     # --post-review flag. Wrapper scripts are absent on purpose: they signal
     # their own successful post and command-text inference cannot improve on it.
     ("gitlab-review --review-file",
-     re.compile(_BOUNDARY + r"gitlab-review\s[^\n]*--review-file" + _FLAG_TRAIL)),
+     re.compile(_BOUNDARY + r"(?:gitlab-review|lmer\s+gitlab\s+review)\s[^\n]*--review-file" + _FLAG_TRAIL)),
     ("gitlab-review --reply-thread",
-     re.compile(_BOUNDARY + r"gitlab-review\s[^\n]*--reply-thread" + _FLAG_TRAIL)),
+     re.compile(_BOUNDARY + r"(?:gitlab-review|lmer\s+gitlab\s+review)\s[^\n]*--reply-thread" + _FLAG_TRAIL)),
     ("github-review --review-file",
-     re.compile(_BOUNDARY + r"github-review\s[^\n]*--review-file" + _FLAG_TRAIL)),
+     re.compile(_BOUNDARY + r"(?:github-review|lmer\s+github\s+review)\s[^\n]*--review-file" + _FLAG_TRAIL)),
     ("work state set --status=complete",
-     re.compile(_BOUNDARY + r"work\s+state\s+set\s[^\n]*--status(?:=|\s+)complete" + _TRAIL)),
+     re.compile(_BOUNDARY + r"(?:lmer\s+)?work\s+state\s+set\s[^\n]*--status(?:=|\s+)complete" + _TRAIL)),
 )
 
-# A signal invocation: `lmer-signal` in its milestone forms — bare text, or the
+# A signal invocation: `lmer-signal` or `lmer signal` in its milestone forms — bare text, or the
 # explicit `milestone` verb. Since #407 the same command also carries notes,
 # posts and questions, and those are NOT signals: a progress note must not
 # clear a pending milestone. Quote-stripped like the milestone patterns — a
@@ -213,7 +213,7 @@ _MILESTONE_PATTERNS = (
 # `ask_channel.signal_cli`: a hook needing the package on its path fails closed.
 _NON_MILESTONE_VERBS = r"(?:note|post|read|dm|thread|ask|wait|close|list|end-session|offer|withdraw)"
 _SIGNAL_RE = re.compile(
-    _BOUNDARY + r"lmer-signal" + r"(?!\s+" + _NON_MILESTONE_VERBS + _TRAIL + r")" + _TRAIL
+    _BOUNDARY + r"(?:lmer-signal|lmer\s+signal)" + r"(?!\s+" + _NON_MILESTONE_VERBS + _TRAIL + r")" + _TRAIL
 )
 
 # The bus log (issue #407): the supervisor's per-session record, exported to

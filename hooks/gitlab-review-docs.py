@@ -3,45 +3,30 @@
 Hook for gitlab-review-docs command.
 Reads the GitLab review tool documentation.
 """
+import os
 import sys
 from pathlib import Path
 
 
 def find_docs_file():
     """Find the gitlab-review docs file."""
-    # Try mounted lmer-docs directory first
-    lmer_docs = Path("/Agents/global/lmer-docs/GITLAB-REVIEW.md")
-    if lmer_docs.exists():
-        return lmer_docs
+    override = os.environ.get("LMER_RESOURCES_DIR", "").strip()
+    if override:
+        cand = Path(override) / "lmer-docs" / "GITLAB-REVIEW.md"
+        if cand.exists():
+            return cand
 
-    # Try to find docs in order of preference
-    lmer_global = Path("/home/developer/.lmer")
-    agents_global = Path("/Agents/global")
+    sibling_root = Path(__file__).resolve().parent.parent
+    for base in (sibling_root, Path("/Agents/global"), Path("/home/developer/.lmer")):
+        for rel in (("lmer-docs", "GITLAB-REVIEW.md"), ("docs", "GITLAB-REVIEW.md")):
+            cand = base.joinpath(*rel)
+            if cand.exists():
+                return cand
 
-    if lmer_global.exists():
-        base_path = lmer_global
-    elif agents_global.exists():
-        base_path = agents_global
-    else:
-        # Fallback to current directory
-        base_path = Path.cwd()
-
-    docs_file = base_path / "lmer-docs" / "GITLAB-REVIEW.md"
-
-    if docs_file.exists():
-        return docs_file
-
-    # Try alternative locations
-    alt_paths = [
-        base_path / "docs" / "GITLAB-REVIEW.md",
-        base_path / "GITLAB-REVIEW.md",
-        Path("/Agents/global/docs/GITLAB-REVIEW.md"),
-        Path("/home/developer/.lmer/docs/GITLAB-REVIEW.md"),
-    ]
-
-    for alt_path in alt_paths:
-        if alt_path.exists():
-            return alt_path
+    for rel in (("lmer-docs", "GITLAB-REVIEW.md"), ("docs", "GITLAB-REVIEW.md"), ("GITLAB-REVIEW.md",)):
+        cand = Path.cwd().joinpath(*rel)
+        if cand.exists():
+            return cand
 
     return None
 
