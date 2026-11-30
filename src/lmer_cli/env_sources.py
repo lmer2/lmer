@@ -4,11 +4,73 @@ import hashlib
 import json
 import os
 from collections.abc import Iterable, Mapping, MutableMapping
+from pathlib import Path
+from typing import Optional
 
 from dotenv import dotenv_values
 
 
 DEFAULT_SOURCES_ENV = "LMER_PLATFORM_ENV_DEFAULTS"
+CONTAINER_ENV_MARKER = Path("/etc/container-environment")
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def is_in_container(
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    marker: Optional[Path] = None,
+) -> bool:
+    """Return True when executing inside an ``lmer`` container session."""
+    env_map = os.environ if env is None else env
+    if env_map.get("CLAUDE_CONTAINER", "").strip().lower() == "true":
+        return True
+    marker_path = CONTAINER_ENV_MARKER if marker is None else marker
+    return marker_path.exists()
+
+
+def host_env_fallback(
+    keys: Iterable[str],
+    *,
+    state_dir: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    container_marker: Optional[Path] = None,
+) -> dict[str, tuple[str, Path]]:
+    """Read scoped fallback values from ``~/.lmer/.env`` in host mode only.
+
+    Never mutates ``os.environ``, never overrides an already-exported variable
+    (including an explicit empty string), and returns ``{}`` inside containers
+    or when ``LMER_ENV_ISOLATED`` is truthy.
+    """
+    env_map = os.environ if env is None else env
+    if is_in_container(env=env_map, marker=container_marker):
+        return {}
+    if env_map.get("LMER_ENV_ISOLATED", "").strip().lower() in _TRUTHY:
+        return {}
+
+    wanted = [k for k in keys if k not in env_map]
+    if not wanted:
+        return {}
+
+    if state_dir is None:
+        raw_state = env_map.get("LMER_STATE_DIR", "").strip()
+        if raw_state:
+            state_dir = Path(raw_state)
+        else:
+            # deferred: cycle — runtime imports env_sources at module load
+            from lmer_cli import runtime
+
+            state_dir = runtime.lmer_state_dir()
+    env_file = state_dir / ".env"
+    if not env_file.is_file():
+        return {}
+
+    parsed = dotenv_values(dotenv_path=str(env_file))
+    found: dict[str, tuple[str, Path]] = {}
+    for key in wanted:
+        val = parsed.get(key)
+        if val is not None:
+            found[key] = (val, env_file)
+    return found
 
 
 def _digest(value: str) -> str:

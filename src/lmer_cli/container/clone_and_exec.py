@@ -3109,10 +3109,19 @@ def provision_documentation(
             with open(exclude_file, "a") as f:
                 f.write("\n" + "\n".join(additions) + "\n")
 
-        # Write marker file listing provisioned files
+        # Write marker file listing provisioned files (#485: union with prior
+        # entries rather than clobbering across runs).
         marker = workspace / ".lmer-provisioned-docs"
-        with open(marker, "w") as f:
-            for doc_file in provisioned:
+        existing_lines: list[str] = []
+        if marker.is_file():
+            existing_lines = [
+                line.strip()
+                for line in marker.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        merged = list(dict.fromkeys([*existing_lines, *provisioned]))
+        with open(marker, "w", encoding="utf-8") as f:
+            for doc_file in merged:
                 f.write(f"{doc_file}\n")
 
         print(f"📄 Provisioned {len(provisioned)} documentation file(s):", file=sys.stderr)

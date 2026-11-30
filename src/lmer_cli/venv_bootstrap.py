@@ -109,17 +109,34 @@ def _console_script_python(name: str = LMER_CONSOLE_SCRIPT) -> Optional[str]:
     try:
         with open(real, "rb") as handle:
             first = handle.readline(512)
+            second = handle.readline(512)
     except OSError:
         first = b""
+        second = b""
     if first.startswith(b"#!"):
         parts = first[2:].decode("utf-8", "replace").strip().split()
         if parts:
             interp = parts[0]
             if os.path.basename(interp) == "env" and len(parts) > 1:
                 interp = parts[1]
-            resolved = _resolve_interpreter(interp)
-            if resolved:
-                return resolved
+            # (#742) Pip/uv #!/bin/sh trampolines wrap the real interpreter on line 2;
+            # never return /bin/sh itself as a Python interpreter.
+            if os.path.basename(interp) not in {"sh", "bash", "dash", "ash"}:
+                resolved = _resolve_interpreter(interp)
+                if resolved:
+                    return resolved
+            else:
+                line2 = second.decode("utf-8", "replace").strip()
+                if "exec" in line2:
+                    tokens = line2.replace("'''", " ").replace("'", " ").replace('"', " ").split()
+                    for idx, tok in enumerate(tokens[:-1]):
+                        if tok == "exec":
+                            cand = tokens[idx + 1]
+                            if os.path.basename(cand).startswith("python"):
+                                resolved = _resolve_interpreter(cand)
+                                if resolved:
+                                    return resolved
+                            break
     return _usable_venv_python(Path(real).parent.parent)
 
 

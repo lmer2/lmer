@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from enum import Enum
 import hashlib
 import time
+import tomllib
 
 import yaml
 
@@ -28,6 +29,109 @@ from lmer_cli.gitlab_pipeline import GitLabPipelineClient, GitLabPipelineError, 
 from lmer_cli.private_tmp import owned_dir, write_private
 from lmer_cli.util import get_bool_env
 from work_repo.utils import project_info_dir, redact_secrets, task_info_dir
+
+
+def _resolve_project_root() -> Path:
+    """Resolve git work-tree top-level directory, falling back to CWD (#378)."""
+    cwd = Path.cwd()
+    if "GIT_DIR" not in os.environ and "GIT_WORK_TREE" not in os.environ:
+        for candidate in (cwd, *cwd.parents):
+            if (candidate / ".git").exists():
+                return candidate
+        return cwd
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            check=False,
+        )
+    except OSError:
+        return cwd
+    raw = (proc.stdout or "").strip()
+    if proc.returncode == 0 and raw:
+        candidate = Path(raw)
+        if candidate.is_dir():
+            return candidate
+    return cwd
+
+
+def _is_lmer_self_repo(root: Path) -> bool:
+    """Return True when ``root`` is the ``lmer`` repository itself."""
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return False
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    return data.get("project", {}).get("name") == "lmer"
+
+
+def _is_lmer_configured(root: Path) -> bool:
+    """Return True when ``root`` opts into lmer documentation rules (#345)."""
+    return (
+        _is_lmer_self_repo(root)
+        or (root / "AGENTS.md").exists()
+        or (root / ".lmer-provisioned-docs").exists()
+        or (root / ".lmer").is_dir()
+        or (root / "rules").is_dir()
+    )
+
+
+def _has_python_test_project(root: Path) -> bool:
+    """Return True when ``root`` looks like a Python repository/test suite (#178)."""
+    markers = ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini")
+    if any((root / name).is_file() for name in markers):
+        return True
+    for dirname in ("tests", "test"):
+        test_dir = root / dirname
+        if test_dir.is_dir() and any(test_dir.rglob("*.py")):
+            return True
+    return False
+
+
+_SHELL_SIMPLE_REF = re.compile(r'\$(?:[A-Z_][A-Z0-9_]*|\{[A-Z_][A-Z0-9_]*\})')
+_SHELL_PARAM_OP = re.compile(r'^([A-Z_][A-Z0-9_]*)(:?[-+?])(.*)$', re.DOTALL)
+
+
+def _is_command_substitution(value: str) -> bool:
+    if not (value.startswith("$(") and value.endswith(")") and len(value) > 3):
+        return False
+    depth = 1
+    idx = 2
+    n = len(value)
+    while idx < n:
+        ch = value[idx]
+        if ch == "\\" and idx + 1 < n:
+            idx += 2
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx == n - 1 and bool(value[2:-1].strip())
+        idx += 1
+    return False
+
+
+def _is_shell_indirection(value: str) -> bool:
+    """Return True when *value* obtains a secret via shell indirection (#400)."""
+    if _SHELL_SIMPLE_REF.fullmatch(value):
+        return True
+    if _is_command_substitution(value):
+        return True
+    if value.startswith("${") and value.endswith("}"):
+        match = _SHELL_PARAM_OP.match(value[2:-1])
+        if match:
+            _name, op, rhs = match.groups()
+            if op in (":?", "?", ":+", "+"):
+                return True
+            if op in (":-", "-"):
+                return rhs == "" or _is_shell_indirection(rhs)
+    return False
 
 
 class CheckStatus(Enum):
@@ -377,7 +481,7 @@ class GateSystem:
         # Set only by a successful write_log_file: capped lists point at the
         # log only when it exists.
         self.log_path_written: Optional[Path] = None
-        self.project_root = Path.cwd()
+        self.project_root = _resolve_project_root()
         self.timestamp = time.time()
         # Push-gate context for the text-diff fast path (#269). run_push_gate
         # sets these before delegating to run_commit_gate: what a push changes
@@ -960,6 +1064,16 @@ class GateSystem:
                 cache_verdict=cache_verdict,
                 cache_reason=cache_reason,
             )
+        elif code == 5 and not _has_python_test_project(self.project_root):
+            return CheckResult(
+                name="Python Tests",
+                status=CheckStatus.SKIPPED,
+                message="No Python tests in non-Python repository",
+                full_output=combined_output,
+                scope=scope,
+                scope_targets=list(targets),
+                is_critical=False,
+            )
         else:
             # Look for failure patterns in output
             failures = []
@@ -1253,6 +1367,13 @@ class GateSystem:
 
     def check_precommit(self) -> CheckResult:
         """Run pre-commit hooks, optionally reusing an exact recent full pass."""
+        if not (self.project_root / ".pre-commit-config.yaml").is_file():
+            return CheckResult(
+                name="Pre-commit Hooks",
+                status=CheckStatus.SKIPPED,
+                message="No .pre-commit-config.yaml found; skipping pre-commit",
+                is_critical=False,
+            )
         precommit_cmd = self._resolve_precommit_command()
         argv = precommit_cmd + ["run", "--all-files"]
         reuse, _source = self._gate_config_lookup(
@@ -1436,10 +1557,12 @@ class GateSystem:
         r'\s*=\s*["\']([^"\']+)["\']')
     # Upper-case identifiers only, so '$ecretValue' reads as the literal it
     # is; `${VAR:-fallback}` is not a reference, since the fallback is literal.
-    _SHELL_REFERENCE = re.compile(r'\$(?:[A-Z_][A-Z0-9_]*|\{[A-Z_][A-Z0-9_]*\})')
+    _SHELL_REFERENCE = _SHELL_SIMPLE_REF
     _SECRET_FORMATS = [
         (re.compile(r'AKIA[0-9A-Z]{16}'), "AWS Access Key"),
         (re.compile(r'BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY'), "Private Key"),
+        (re.compile(r'\bgh[pousr]_[A-Za-z0-9_]{10,}\b'), "GitHub Token"),
+        (re.compile(r'\bglpat-[A-Za-z0-9_-]{10,}\b'), "GitLab Token"),
     ]
 
     def _secret_findings(self, line: str) -> List[str]:
@@ -1447,7 +1570,7 @@ class GateSystem:
         found = [desc for pattern, desc in self._SECRET_FORMATS
                  if pattern.search(line)]
         if not line.lstrip().startswith(("#", "//")) and any(
-                not self._SHELL_REFERENCE.fullmatch(m.group(1))
+                not _is_shell_indirection(m.group(1))
                 for m in self._SECRET_ASSIGNMENT.finditer(line)):
             found.append("Potential hardcoded secret")
         return found
@@ -1620,19 +1743,31 @@ class GateSystem:
 
     def check_documentation(self) -> CheckResult:
         """Check documentation exists"""
-        required_docs = {
-            'README.md': True,
-            'AGENTS.md': True,
-            'rules/git.md': True,
-            'rules/testing.md': True,
-        }
-
-        # A repo's own AGENTS.md is a standalone agent config and stands in
-        # for rules/ (#484); lmer's provisioned copy links to rules/, so it
-        # waives nothing.
         provisioned = self._read_provisioned_docs()
-        if (self.project_root / 'AGENTS.md').exists() and 'AGENTS.md' not in provisioned:
-            del required_docs['rules/git.md'], required_docs['rules/testing.md']
+        self_repo = _is_lmer_self_repo(self.project_root)
+
+        if not _is_lmer_configured(self.project_root):
+            # Stranger repos without lmer agent config/docs only require README.md (#345).
+            required_docs = {
+                'README.md': True,
+            }
+        else:
+            required_docs = {
+                'README.md': True,
+                'AGENTS.md': True,
+                'rules/git.md': True,
+                'rules/testing.md': True,
+            }
+
+            # A repo's own AGENTS.md is a standalone agent config and stands in
+            # for rules/ (#484); lmer's provisioned copy (and lmer itself) links
+            # to rules/, so it waives nothing.
+            if (
+                not self_repo
+                and (self.project_root / 'AGENTS.md').exists()
+                and 'AGENTS.md' not in provisioned
+            ):
+                del required_docs['rules/git.md'], required_docs['rules/testing.md']
 
         missing = []
         for doc, critical in required_docs.items():
@@ -2701,7 +2836,12 @@ class GateSystem:
                       "git if that is really what you want.)")
         print("Get explicit permission before pushing.")
 
-    def run_push_gate(self, ref: Optional[str] = None, remote: str = "origin") -> bool:
+    def run_push_gate(
+        self,
+        ref: Optional[str] = None,
+        remote: str = "origin",
+        bypass: bool = False,
+    ) -> bool:
         """Run checks for push gate.
 
         ``ref`` is the ref being pushed. ``None`` means the current branch
@@ -2811,9 +2951,9 @@ class GateSystem:
             target_ref = resolved
         self.push_target_ref = target_ref
 
-        env_entries = push_allow.env_allow_list()
+        env_entries, env_source_label = push_allow.env_allow_source()
         taskdef_entries, taskdef_manifest = push_allow.taskdef_allow_source()
-        sources = [(env_entries, "LMER_PUSH_ALLOW_LIST"),
+        sources = [(env_entries, env_source_label),
                    (taskdef_entries, f"task.yaml @ {taskdef_manifest}")]
 
         grants, denied = self._authorize_push_urls(
@@ -2858,7 +2998,13 @@ class GateSystem:
             self.push_diff_base = f"{remote}/{target_ref[len('refs/heads/'):]}"
             self.push_remote = remote
 
-        # Run commit gate checks first
+        # Run commit gate checks first unless --bypass was requested (#560).
+        if bypass:
+            print(
+                f"{Colors.YELLOW}⚠️  --bypass: skipping commit-gate checks "
+                f"(allow-list & refspec safety still enforced){Colors.NC}"
+            )
+            return True
         return self.run_commit_gate()
 
 
@@ -2879,7 +3025,11 @@ def commit_gate(verbose: bool = False, debug: bool = False,
         return 1
 
 
-def push_gate(verbose: bool = False, gate: Optional[GateSystem] = None) -> int:
+def push_gate(
+    verbose: bool = False,
+    gate: Optional[GateSystem] = None,
+    bypass: bool = False,
+) -> int:
     """Entry point for push gate.
 
     Like commit_gate, accepts a caller-owned GateSystem so bin/gate-push can
@@ -2887,7 +3037,7 @@ def push_gate(verbose: bool = False, gate: Optional[GateSystem] = None) -> int:
     """
     if gate is None:
         gate = GateSystem(verbose=verbose)
-    if gate.run_push_gate():
+    if gate.run_push_gate(bypass=bypass):
         print(f"\n{Colors.GREEN}You may proceed with push.{Colors.NC}")
         return 0
     else:

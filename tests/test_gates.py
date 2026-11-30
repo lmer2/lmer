@@ -471,6 +471,7 @@ class TestGateSystem:
         self, mock_run, compute_fingerprint, tmp_path, monkeypatch
     ):
         strip_lmer_env(monkeypatch)
+        (tmp_path / ".pre-commit-config.yaml").write_text("repos: []\n")
         mock_run.return_value = MagicMock(returncode=0, stdout="passed", stderr="")
         self.gate.project_root = tmp_path
 
@@ -486,6 +487,7 @@ class TestGateSystem:
         self, mock_run, compute_fingerprint, tmp_path, monkeypatch
     ):
         strip_lmer_env(monkeypatch)
+        (tmp_path / ".pre-commit-config.yaml").write_text("repos: []\n")
         config_dir = tmp_path / ".lmer"
         config_dir.mkdir()
         config_dir.joinpath("gate-check.yaml").write_text(
@@ -507,6 +509,7 @@ class TestGateSystem:
         self, mock_run, compute_fingerprint, read_pass, tmp_path, monkeypatch
     ):
         enable_precommit_reuse(monkeypatch, tmp_path)
+        (tmp_path / ".pre-commit-config.yaml").write_text("repos: []\n")
         self.gate.project_root = tmp_path
         fingerprint = MagicMock()
         compute_fingerprint.return_value = fingerprint
@@ -528,6 +531,7 @@ class TestGateSystem:
         changed_after, tmp_path, monkeypatch
     ):
         enable_precommit_reuse(monkeypatch, tmp_path)
+        (tmp_path / ".pre-commit-config.yaml").write_text("repos: []\n")
         self.gate.project_root = tmp_path
         before = MagicMock(name="before")
         after = MagicMock(name="after") if changed_after else before
@@ -550,6 +554,7 @@ class TestGateSystem:
         self, mock_run, _compute, _read, record_pass, tmp_path, monkeypatch
     ):
         enable_precommit_reuse(monkeypatch, tmp_path)
+        (tmp_path / ".pre-commit-config.yaml").write_text("repos: []\n")
         self.gate.project_root = tmp_path
         mock_run.return_value = MagicMock(returncode=1, stdout="failed", stderr="")
 
@@ -875,6 +880,10 @@ class TestGateSystem:
         "// TOKEN='abcdef'",
         "client_secret='$APP_CLIENT_SECRET'",
         "PASSWORD=\"${DB_PASSWORD}\"",
+        "token=\"$(cat /run/secrets/token)\"",
+        "API_KEY=\"${API_KEY:-}\"",
+        "API_KEY=\"${API_KEY:?missing API_KEY}\"",
+        "API_KEY=\"${API_KEY:-$FALLBACK_API_KEY}\"",
     ])
     def test_check_secrets_generic_heuristic_non_findings(self, tmp_path, line):
         (tmp_path / "run.sh").write_text(line + "\n")
@@ -885,9 +894,9 @@ class TestGateSystem:
         "PASSWORD=\"prefix$SUFFIX\"",
         "PASSWORD=\"${DB_PASSWORD:-Sup3rS3cret}\"",
         "password = \"${}\"",
-        "token=\"$(cat /run/secrets/token)\"",
         "password = 'hunter22'  # $NOT_A_REFERENCE",
         "# AKIAABCDEFGHIJKLMNOP",
+        "# glpat-abcdefghijklmnopqrst",
         "# -----BEGIN RSA PRIVATE KEY-----",
     ])
     def test_check_secrets_still_flagged(self, tmp_path, line):
@@ -905,13 +914,15 @@ class TestGateSystem:
         ('secret = "${KEY}"', False),
         ('secret = "${key}"', True),
         ('API_KEY = "${KEY:-hunter2}"', True),
+        ('API_KEY = "${KEY:-}"', False),
+        ('API_KEY = "${KEY:?must be set}"', False),
+        ('token = "$(op read op://vault/item/token)"', False),
         ('password = "hunter2"  # set later', True),
     ])
     def test_check_secrets_shell_reference_must_be_the_whole_value(
             self, line, flagged):
-        """Only `$IDENT` or `${IDENT}` (IDENT upper-case) as the entire value
-        is exempt. A lowercase `$word` reads as a literal starting with `$`,
-        and a command substitution's contents are still scanned."""
+        """Shell variable/parameter indirection or ``$(...)`` as the entire
+        value is exempt, while literal fallbacks and known secret formats stay flagged."""
         assert bool(self.gate._secret_findings(line)) is flagged
 
     def _clone_with_new_branch(self, tmp_path):
