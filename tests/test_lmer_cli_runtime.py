@@ -34,6 +34,11 @@ from lmer_cli.runtime import (
     GPUGrant,
     gpu_grant_plan,
     LaunchScope,
+    TmpfsTmpPlan,
+    default_tmpfs_tmp_size,
+    format_tmpfs_size,
+    parse_memory_bytes,
+    resolve_tmpfs_tmp,
     resource_env_names,
     resource_limit_plan,
     _user_cgroup_controllers_path,
@@ -1540,3 +1545,102 @@ class TestGateCiBaselineLadder:
 
     def test_there_is_no_repo_only_tier(self):
         assert self._resolve({"LMER_AGENTS_GLOBAL_GATE_CI_BASELINE": "1"}) == ("0", "default")
+
+
+class TestTmpfsTmpResolution:
+    """Resolution rules for default /tmp tmpfs sizing and toggle ladder."""
+
+    @pytest.mark.parametrize(
+        "memory_value, expected",
+        [
+            ("2g", "1g"),
+            ("6g", "3g"),
+            ("1g", "512m"),
+            ("3g", "1536m"),
+            ("512m", "256m"),
+            ("6m", "3m"),
+            ("invalid", "1g"),
+        ],
+    )
+    def test_default_tmpfs_size_is_half_of_memory(self, memory_value, expected):
+        assert default_tmpfs_tmp_size(memory_value) == expected
+
+    def test_parse_and_format_helpers(self):
+        assert parse_memory_bytes("2gb") == 2 * 1024**3
+        assert parse_memory_bytes("512m") == 512 * 1024**2
+        assert parse_memory_bytes("2.5g") is None
+        assert format_tmpfs_size(1024**3) == "1g"
+        assert format_tmpfs_size(1536 * 1024**2) == "1536m"
+        assert format_tmpfs_size(512 * 1024) == "512k"
+
+    def _resolve(self, env, scope=LaunchScope("develop", "agents/global"), memory_value=None):
+        with patch.dict(os.environ, env, clear=False):
+            for name in [
+                n for n in os.environ
+                if (n.endswith("TMPFS_TMP") or n.endswith("TMPFS_TMP_SIZE")) and n not in env
+            ]:
+                os.environ.pop(name)
+            return resolve_tmpfs_tmp(scope, memory_value=memory_value)
+
+    def test_enabled_by_default_at_half_memory(self):
+        assert self._resolve({}, memory_value="6g") == TmpfsTmpPlan(True, "3g", "default")
+
+    def test_disable_toggle_skips_size_validation(self, capsys):
+        plan = self._resolve({
+            "LMER_DEVELOP_TMPFS_TMP": "0",
+            "LMER_TMPFS_TMP_SIZE": "not-a-size",
+        })
+        assert plan == TmpfsTmpPlan(False, None, "LMER_DEVELOP_TMPFS_TMP")
+        assert capsys.readouterr().out == ""
+
+    def test_scoped_size_override(self):
+        plan = self._resolve({
+            "LMER_TMPFS_TMP_SIZE": "512m",
+            "LMER_DEVELOP__AGENTS_GLOBAL__TMPFS_TMP_SIZE": "2048m",
+        })
+        assert plan == TmpfsTmpPlan(
+            True, "2g", "LMER_DEVELOP__AGENTS_GLOBAL__TMPFS_TMP_SIZE"
+        )
+
+    def test_invalid_size_warns_and_falls_back_to_half_memory(self, capsys):
+        plan = self._resolve({"LMER_TMPFS_TMP_SIZE": "512k"}, memory_value="4g")
+        assert plan == TmpfsTmpPlan(True, "2g", "default")
+        captured = capsys.readouterr()
+        assert "LMER_TMPFS_TMP_SIZE" in captured.out + captured.err
+
+    def test_skips_by_default_when_memory_not_capped(self):
+        with patch.dict(os.environ, {}, clear=False):
+            for name in [
+                n for n in os.environ
+                if n.endswith("TMPFS_TMP") or n.endswith("TMPFS_TMP_SIZE")
+            ]:
+                os.environ.pop(name)
+            plan = resolve_tmpfs_tmp(
+                LaunchScope("develop", "agents/global"),
+                memory_value="2g",
+                memory_capped=False,
+            )
+        assert plan == TmpfsTmpPlan(
+            False,
+            None,
+            "default",
+            memory_capped=False,
+            skipped_reason="container --memory limit is not active",
+        )
+
+    def test_explicit_toggle_or_size_opts_in_when_uncapped(self):
+        with patch.dict(os.environ, {"LMER_TMPFS_TMP": "1"}, clear=False):
+            os.environ.pop("LMER_TMPFS_TMP_SIZE", None)
+            plan = resolve_tmpfs_tmp(None, memory_value="2g", memory_capped=False)
+        assert plan == TmpfsTmpPlan(True, "1g", "LMER_TMPFS_TMP", memory_capped=False)
+
+        with patch.dict(os.environ, {"LMER_TMPFS_TMP_SIZE": "512m"}, clear=False):
+            os.environ.pop("LMER_TMPFS_TMP", None)
+            plan = resolve_tmpfs_tmp(None, memory_value="2g", memory_capped=False)
+        assert plan == TmpfsTmpPlan(True, "512m", "LMER_TMPFS_TMP_SIZE", memory_capped=False)
+
+    def test_warns_when_explicit_tmpfs_size_exceeds_memory_cap(self, capsys):
+        plan = self._resolve({"LMER_TMPFS_TMP_SIZE": "4g"}, memory_value="2g")
+        assert plan == TmpfsTmpPlan(True, "4g", "LMER_TMPFS_TMP_SIZE", memory_capped=True)
+        out = capsys.readouterr()
+        assert "exceeds container --memory" in out.out + out.err

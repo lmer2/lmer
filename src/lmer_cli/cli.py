@@ -53,6 +53,7 @@ from .mounts import (
     CONTAINER_CLONE_CACHE_DIR,
     CONTAINER_GPG_AGENT_SOCKET_PATH,
     CONTAINER_RELEASE_SIGNING_KEY_PATH,
+    CONTAINER_TMP_DIR,
     MOUNT_LINKS_ENV,
     DirMountSpec,
     FileMountSpec,
@@ -71,6 +72,7 @@ from .mounts import (
     build_host_repo_ro_mount,
     build_host_uv_cache_mount,
     build_lmer_docs_mount,
+    build_tmpfs_tmp_mount,
     build_user_harness_mounts,
     build_user_mounts,
     build_workspace_mount,
@@ -191,6 +193,7 @@ from .runtime import (
     MEMORY_HINT,
     repo_root_path,
     resolve_gate_ci_baseline,
+    resolve_tmpfs_tmp,
     resource_limit_plan,
     RUNTIME_ENV,
     _valid_cpus,
@@ -3420,6 +3423,15 @@ def main(argv: list[str] | None = None) -> int:
             if value
         },
     )
+    memory_limit = next(
+        (limit.value for limit in limits if limit.flag == "--memory"),
+        None,
+    )
+    tmpfs_tmp = resolve_tmpfs_tmp(
+        scope,
+        memory_value=memory_limit or ns.memory or None,
+        memory_capped=memory_limit is not None,
+    )
     gpu = gpu_grant_plan(runtime, scope)
     # Resolved on the host for the same scope (#452): the session's gate only
     # ever sees this one value, never the scoped spellings.
@@ -3537,6 +3549,23 @@ def main(argv: list[str] | None = None) -> int:
         run += build_dir_mounts(runtime, dir_mount_specs)
         for spec in dir_mount_specs:
             success(f"✅ Mounting directory: {spec.host} → {spec.container} ({spec.mode})")
+
+    tmp_claimed = any(
+        spec.container.rstrip("/") == CONTAINER_TMP_DIR
+        for spec in (*file_mount_specs, *dir_mount_specs)
+    )
+    if tmpfs_tmp.enabled and tmpfs_tmp.size:
+        if tmp_claimed:
+            info("ℹ️  Skipping default tmpfs on /tmp because an explicit mount claims /tmp")
+        else:
+            run += build_tmpfs_tmp_mount(tmpfs_tmp.size)
+            cap_note = "" if tmpfs_tmp.memory_capped else ", uncapped by --memory"
+            info(f"⚡ Mounting tmpfs on /tmp (size={tmpfs_tmp.size}, {tmpfs_tmp.source}{cap_note})")
+    elif tmpfs_tmp.skipped_reason:
+        info(
+            f"ℹ️  Skipping default tmpfs on /tmp ({tmpfs_tmp.skipped_reason}; "
+            "set LMER_TMPFS_TMP=1 to opt in anyway)"
+        )
 
     # Release credential gate (release-flow spec §4/§5): production release
     # credentials — the fine-grained GitHub PAT and the release SSH signing

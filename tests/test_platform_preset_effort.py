@@ -114,9 +114,15 @@ def test_preset_effort_survives_every_launch_path(tmp_path, monkeypatch, launche
         "LMER_REASONING_EFFORT": "xhigh", "LMER_PRESET_CONTROL": "preset",
     }}
     if path == "slot":
+        from lmer_cli.service import RunningContainer
+
         preset.update(checkout=str(tmp_path), service="web")
         monkeypatch.setattr(slots, "_detected_runtime", lambda: "podman")
-        monkeypatch.setattr(slots, "resolve_container", lambda *a, **kw: "test-container")
+        monkeypatch.setattr(
+            slots,
+            "list_running_containers",
+            lambda runtime: [RunningContainer("test-container", "web", {})],
+        )
         slots.clear_probe_cache()
         cfg.update_stored({"slots": [{"name": "web", "preset": "chosen"}]})
     presets = tmp_path / "presets.json"

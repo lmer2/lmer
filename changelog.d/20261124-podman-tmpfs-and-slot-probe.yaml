@@ -1,0 +1,4 @@
+added:
+- "Mount executable RAM-backed `tmpfs` on container `/tmp` by default when `--memory` is active (50% of container `--memory`, `exec` + `mode=1777`), configurable via `LMER_TMPFS_TMP` and `LMER_TMPFS_TMP_SIZE`"
+changed:
+- "Resolve service containers and platform slot probes from a single running-container snapshot (querying the active engine's local `podman.socket` HTTP API first with single `podman ps --format json` fallback), eliminating repeated CLI spawns and transient systemd scope churn"
