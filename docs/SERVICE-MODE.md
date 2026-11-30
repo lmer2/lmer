@@ -81,14 +81,13 @@ unchanged.
 
 ### Container Resolution
 
-When `--service` is provided, lmer resolves the running container using Podman:
+When `--service` (or `--service-group`) is provided, lmer resolves running containers from a **single running-container snapshot** (`list_running_containers` in `src/lmer_cli/service.py`):
 
-1. Try `podman ps --filter name=<service>` to find a running container
-   matching the service name.
-2. If no match, fail with a clear error listing running containers.
+1. Resolve the local Podman Unix socket matching the active client engine — from `CONTAINER_HOST=unix://...` directly when set without `CONTAINER_CONNECTION`, or otherwise by querying `podman info --format json` once per process environment and using `host.remoteSocket.path` when `host.serviceIsRemote` is false — and query `GET /v4.0.0/libpod/containers/json` over HTTP to avoid spawning a `podman` CLI process or transient systemd scope. Because the socket path comes from Podman itself, `containers.conf` / `podman system connection default` always agree with CLI calls.
+2. Otherwise (or if the socket is unavailable/unreadable), fall back to a single `podman ps --format json` call.
+3. Match `com.docker.compose.service=<service>` first, then exact container name `<service>`. On a miss, format the running container list (or compose projects for `--service-group`) from that same snapshot with no follow-up queries.
 
-The resolved container ID is passed to the lmer container as
-`LMER_SERVICE_CONTAINER`.
+The resolved container ID is passed to the lmer container as `LMER_SERVICE_CONTAINER`.
 
 ### Container Inspection
 
@@ -498,20 +497,24 @@ with the reason on its row. It is not dropped, because it can become true again
 by fixing the presets file, and a slot that silently vanished would explain
 nothing to the operator who typed the name.
 
-The service state comes from a probe that is cached for 30 seconds — the fleet
-view is polled every ten, and a container query per slot per poll is a cost the
-row does not need. A spawn re-probes without the cache, because an action taken
-on the answer cannot afford a stale one.
+The service state comes from a single shared running-container snapshot cached
+for 30 seconds — the fleet view is polled every ten, and running N separate
+container queries per poll would spawn transient systemd scopes on every cycle.
+Every single-service and group slot evaluates against that one snapshot per TTL
+(and group slot polling skips `podman inspect` since container names and
+compose labels are already present in the snapshot). A spawn re-probes without
+the cache, sharing one fresh snapshot across the spawn read, because an action
+taken on the answer cannot afford a stale one.
 
-On the fleet view the probe runs on its own background thread, one per slot
-binding at a time, and a read waits at most 2 seconds in all for the probes it
-needs, however many slots it shows. A runtime that
-cannot answer (podman waiting behind a long container removal, say) then costs
-the row its fresh answer, not the fleet read its response: the row keeps its
-last known state, or, with none yet, reads `unknown` (shown as "not checked
-yet") with the reason "the container runtime did not answer within 2 s; this
-row updates when it does". `unknown` is not an outage, and a spawn picker does
-not offer the slot until the probe answers.
+On the fleet view an uncached/expired snapshot refresh runs on one background
+thread per runtime, and a read waits at most 2 seconds in all for the probe it
+needs, however many slots it shows. A runtime that cannot answer (podman
+waiting behind a long container removal, say) then costs the rows their fresh
+answer, not the fleet read its response: rows keep their last known state, or,
+with none yet, read `unknown` (shown as "not checked yet") with the reason "the
+container runtime did not answer within 2 s; this row updates when it does".
+`unknown` is not an outage, and a spawn picker does not offer the slot until the
+probe answers.
 The spawn path still waits for its own answer.
 
 ### Refusals

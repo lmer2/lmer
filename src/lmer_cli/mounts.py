@@ -35,6 +35,10 @@ CONTAINER_UV_CACHE_DIR = "/home/developer/.cache/uv"
 # LMER_CLONE_CACHE_PATH and keeps one bare mirror per repo under it.
 CONTAINER_CLONE_CACHE_DIR = "/clone-cache"
 
+# Container temp directory, mounted as an executable tmpfs by default so
+# temp-heavy workloads (pytest, git init, sqlite) stay in RAM off overlay/XFS.
+CONTAINER_TMP_DIR = "/tmp"
+
 # The container's home directory (``HOME`` pinned by the container env dict in
 # cli.py). The boundary that decides whether a declared mount destination is
 # staged (_below_container_home) and whether a declared session directory is
@@ -163,6 +167,14 @@ def build_workspace_mount(
     else:
         args += ["--tmpfs", "/workspace"]
     return args
+
+
+def build_tmpfs_tmp_mount(size: str) -> List[str]:
+    """Build ``--tmpfs`` arguments for a RAM-backed, executable ``/tmp``."""
+    return [
+        "--tmpfs",
+        f"{CONTAINER_TMP_DIR}:rw,exec,nosuid,nodev,mode=1777,size={size}",
+    ]
 
 
 def build_global_mount(runtime: str, repo_root: Path) -> List[str]:

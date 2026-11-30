@@ -3969,12 +3969,8 @@ def test_a_slot_whose_service_is_down_is_refused(
     platform_root, fake_lmer, slot_host, monkeypatch
 ):
     from lmer_platform import slots as slots_mod
-    from lmer_cli.service import ServiceError
 
-    def _down(runtime, service_name, *, announce=True):
-        raise ServiceError(f"No running container matched '{service_name}'")
-
-    monkeypatch.setattr(slots_mod, "resolve_container", _down)
+    monkeypatch.setattr(slots_mod, "list_running_containers", lambda runtime: [])
     slots_mod.clear_probe_cache()
 
     with pytest.raises(spawn.SpawnError, match="which is not running") as exc:

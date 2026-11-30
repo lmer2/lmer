@@ -686,6 +686,14 @@ def _resolve_cpus(scope: "LaunchScope | None" = None) -> "tuple[str, str]":
     )
 
 
+def parse_memory_bytes(raw: str) -> int | None:
+    """Parse a byte-size string matching :data:`_MEMORY_RE` into bytes."""
+    match = _MEMORY_RE.match(raw)
+    if not match:
+        return None
+    return int(match.group(1)) * _MEMORY_UNIT_BYTES[(match.group(2) or "").lower()]
+
+
 def _valid_memory(raw: str) -> str | None:
     """Accept ``raw`` as a ``--memory`` value, or None to reject it.
 
@@ -706,11 +714,8 @@ def _valid_memory(raw: str) -> str | None:
     int64 saturation is negative, not the "unset" encoding, so they fail
     loudly at launch.)
     """
-    match = _MEMORY_RE.match(raw)
-    if not match:
-        return None
-    size = int(match.group(1)) * _MEMORY_UNIT_BYTES[(match.group(2) or "").lower()]
-    return raw if size >= _MIN_MEMORY_BYTES else None
+    size = parse_memory_bytes(raw)
+    return raw if size is not None and size >= _MIN_MEMORY_BYTES else None
 
 
 MEMORY_HINT = "must be a size of at least 6m, e.g. 4g or 512m"
@@ -724,6 +729,49 @@ def _resolve_memory(scope: "LaunchScope | None" = None) -> "tuple[str, str]":
         _valid_memory,
         MEMORY_HINT,
     )
+
+
+_MIN_TMPFS_BYTES = 1024**2  # 1m
+TMPFS_TMP_KNOB = "TMPFS_TMP"
+TMPFS_TMP_SIZE_KNOB = "TMPFS_TMP_SIZE"
+TMPFS_TMP_HINT = "must be 1/true/yes or 0/false/no"
+TMPFS_TMP_SIZE_HINT = "must be a size of at least 1m, e.g. 1g or 512m"
+
+
+def format_tmpfs_size(num_bytes: int) -> str:
+    """Format *num_bytes* cleanly for ``--tmpfs size=...`` without a ``b`` suffix."""
+    for divisor, suffix in ((1024**3, "g"), (1024**2, "m"), (1024, "k")):
+        if num_bytes % divisor == 0:
+            return f"{num_bytes // divisor}{suffix}"
+    return str(num_bytes)
+
+
+def default_tmpfs_tmp_size(memory_value: str) -> str:
+    """Default ``/tmp`` tmpfs cap: half of container memory (floored at 1m)."""
+    mem_bytes = parse_memory_bytes(memory_value)
+    if mem_bytes is None:
+        mem_bytes = parse_memory_bytes(DEFAULT_MEMORY)
+    assert mem_bytes is not None
+    return format_tmpfs_size(max(_MIN_TMPFS_BYTES, mem_bytes // 2))
+
+
+def _valid_tmpfs_size(raw: str) -> str | None:
+    """Accept ``raw`` (>= 1m) and normalize it for ``--tmpfs size=...``."""
+    size = parse_memory_bytes(raw)
+    if size is not None and size >= _MIN_TMPFS_BYTES:
+        return format_tmpfs_size(size)
+    return None
+
+
+@dataclass(frozen=True)
+class TmpfsTmpPlan:
+    """Resolved ``/tmp`` tmpfs mount setting and its configuration source."""
+
+    enabled: bool
+    size: "str | None"
+    source: str
+    memory_capped: bool = True
+    skipped_reason: "str | None" = None
 
 
 _GPU_RE = re.compile(r"^\d+(,\d+)*$", re.ASCII)
@@ -786,6 +834,63 @@ def resolve_gate_ci_baseline(scope: "LaunchScope | None" = None) -> "tuple[str, 
         "0",
         _valid_toggle,
         GATE_CI_BASELINE_HINT,
+    )
+
+
+def resolve_tmpfs_tmp(
+    scope: "LaunchScope | None" = None,
+    *,
+    memory_value: "str | None" = None,
+    memory_capped: bool = True,
+) -> TmpfsTmpPlan:
+    """Resolve whether ``/tmp`` gets a RAM-backed tmpfs and its size cap."""
+    enabled_value, enabled_source = _resolve_limit_env(
+        resource_env_names(TMPFS_TMP_KNOB, scope),
+        "1",
+        _valid_toggle,
+        TMPFS_TMP_HINT,
+    )
+    if enabled_value == "0":
+        return TmpfsTmpPlan(
+            enabled=False,
+            size=None,
+            source=enabled_source,
+            memory_capped=memory_capped,
+        )
+
+    effective_memory = memory_value or _resolve_memory(scope)[0]
+    default_size = default_tmpfs_tmp_size(effective_memory)
+    size_value, size_source = _resolve_limit_env(
+        resource_env_names(TMPFS_TMP_SIZE_KNOB, scope),
+        default_size,
+        _valid_tmpfs_size,
+        TMPFS_TMP_SIZE_HINT,
+    )
+    if not memory_capped and enabled_source == "default" and size_source == "default":
+        return TmpfsTmpPlan(
+            enabled=False,
+            size=None,
+            source="default",
+            memory_capped=False,
+            skipped_reason="container --memory limit is not active",
+        )
+
+    if memory_capped:
+        size_bytes = parse_memory_bytes(size_value)
+        mem_bytes = parse_memory_bytes(effective_memory)
+        if size_bytes is not None and mem_bytes is not None and size_bytes > mem_bytes:
+            warning(
+                f"⚠️  {size_source} ({size_value}) exceeds container --memory "
+                f"({effective_memory}); filling /tmp will hit the container "
+                "memory limit before the tmpfs cap"
+            )
+
+    source = size_source if size_source != "default" else enabled_source
+    return TmpfsTmpPlan(
+        enabled=True,
+        size=size_value,
+        source=source,
+        memory_capped=memory_capped,
     )
 
 

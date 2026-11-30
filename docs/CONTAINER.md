@@ -198,6 +198,7 @@ The entrypoint activates the image's own venv at `/Agents/global/.venv`, then th
 
 - **Project Files**: `/home/developer/Agents/global` (live editing)
 - **Workspace**: `/workspace` (current working directory)
+- **Temporary Directory**: `/tmp` mounted as RAM-backed `tmpfs` by default when a container `--memory` cap is active (`rw,exec,nosuid,nodev,mode=1777`, size capped at 50% of container `--memory`; configured via `LMER_TMPFS_TMP` / `LMER_TMPFS_TMP_SIZE`, skipped automatically when `--memory` is dropped, e.g. missing cgroup v2 `memory` delegation, unless explicitly opted in via `LMER_TMPFS_TMP=1` / `LMER_TMPFS_TMP_SIZE`, or when `/tmp` is claimed by `--mount-dir`/`--mount-file`). Keeps `pytest` / build scratch files off disk while counting written pages against the container's `--memory` cgroup limit (or un-capped against host RAM/user slice if explicitly enabled without `--memory`).
 - **Python venv**: Persisted in named volume `claude_venv`
 - **Git Config**: Persisted in named volume `claude_git`
 - **Claude Tracking**: Persisted in named volume `claude_tracking`
@@ -499,6 +500,7 @@ If the wrong runtime is detected:
 ## Performance Considerations
 
 - **Podman**: Rootless by default, running containers safely without a privileged root daemon
+- **RAM-backed `/tmp`**: Default `--tmpfs /tmp` (`rw,exec,nosuid,nodev,mode=1777`, capped at 50% of container `--memory` when `--memory` is active; skipped by default without a `--memory` cap unless explicitly opted in) avoids XFS/overlay `fsync` stalls during test suites and temp-file churn; keep container `--memory` sized for both workloads and `/tmp` usage, or opt out with `LMER_TMPFS_TMP=0`
 - Supports resource limits (CPU, memory, PIDs) via cgroup v2 delegation (`Delegate=cpu cpuset io memory pids`)
 - Automatic layer caching for container builds
 
