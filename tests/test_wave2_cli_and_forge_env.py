@@ -124,8 +124,5 @@ def test_wave2_route_targets_import_cleanly():
             for target in verbs.values()
         ),
     ):
-        if module_name.startswith("lmer_cli.commands."):
-            # Wave 3 bash->Python ports are created in Wave 3.
-            continue
         mod = __import__(module_name, fromlist=[attr_name])
         assert callable(getattr(mod, attr_name)), f"{module_name}:{attr_name} not callable"

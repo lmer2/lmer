@@ -1,49 +1,9 @@
 #!/bin/bash
-# Tail logs from the target service container or another named container.
-#
-# The target follows `target-switch` the same way target-exec does (#312).
-#
-# Usage:
-#   target-logs                    # target service, last 50 lines
-#   target-logs <container>        # specific container
-#   target-logs <container> <N>    # specific container, last N lines
-
-set -e
-
-TARGET_FILE="${LMER_SERVICE_TARGET_FILE:-/home/developer/.lmer-session/service-target}"
-LINES="${2:-50}"
-
-# An explicitly named container settles it: the pointer file is not consulted,
-# so a broken one cannot stand between the agent and the logs it asked for —
-# which is the moment those logs are most likely to be what it needs.
-if [ -n "$1" ]; then
-    exec podman logs --tail "$LINES" -f "$1"
+# Quiet legacy shim for `target-logs` -> `lmer target logs`
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -d "${SCRIPT_DIR}/src" ]; then
+    export PYTHONPATH="${SCRIPT_DIR}/src${PYTHONPATH:+:$PYTHONPATH}"
+elif [ -d "${LMER_RESOURCES_DIR:-/Agents/global}/src" ]; then
+    export PYTHONPATH="${LMER_RESOURCES_DIR:-/Agents/global}/src${PYTHONPATH:+:$PYTHONPATH}"
 fi
-
-SERVICE_CONTAINER="$LMER_SERVICE_CONTAINER"
-
-if [ -f "$TARGET_FILE" ]; then
-    { IFS= read -r FILE_NAME; IFS= read -r FILE_CONTAINER; } < "$TARGET_FILE" || true
-    if [ -z "$FILE_CONTAINER" ]; then
-        echo "❌ target-logs: $TARGET_FILE is malformed" >&2
-        echo "   (expected service name, container id and workdir, one per line)" >&2
-        echo "   Run 'target-switch <service>', or name a container:" >&2
-        echo "   target-logs <container>" >&2
-        exit 1
-    fi
-    SERVICE_CONTAINER="$FILE_CONTAINER"
-fi
-
-if [ -z "$SERVICE_CONTAINER" ]; then
-    if [ -n "$LMER_SERVICE_GROUP" ]; then
-        echo "❌ target-logs: no service selected yet in group '$LMER_SERVICE_GROUP'" >&2
-        echo "   Run 'target-switch' to list the group's members, or pass a" >&2
-        echo "   container name: target-logs <container>" >&2
-    else
-        echo "❌ target-logs: not in service mode (LMER_SERVICE_CONTAINER not set)" >&2
-        echo "   Use --service <name> or --service-group <project> when launching lmer" >&2
-    fi
-    exit 1
-fi
-
-exec podman logs --tail "$LINES" -f "$SERVICE_CONTAINER"
+exec "${LMER_PYTHON:-python3}" -m lmer_cli.main target logs "$@"

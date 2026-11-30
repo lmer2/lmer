@@ -1,11 +1,9 @@
 #!/bin/bash
-# Point target-exec/target-logs at another member of this session's service
-# group (issue #312).
-#
-# Usage:
-#   target-switch              # list the group's members and the current target
-#   target-switch <service>    # retarget to <service>
-#
-# Requires LMER_SERVICE_GROUP (set by `lmer --service-group <compose-project>`).
-
-exec "${LMER_PYTHON:-python3}" -c "from lmer_cli.container.target_switch import main; import sys; sys.exit(main())" "$@"
+# Quiet legacy shim for `target-switch` -> `lmer target switch`
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -d "${SCRIPT_DIR}/src" ]; then
+    export PYTHONPATH="${SCRIPT_DIR}/src${PYTHONPATH:+:$PYTHONPATH}"
+elif [ -d "${LMER_RESOURCES_DIR:-/Agents/global}/src" ]; then
+    export PYTHONPATH="${LMER_RESOURCES_DIR:-/Agents/global}/src${PYTHONPATH:+:$PYTHONPATH}"
+fi
+exec "${LMER_PYTHON:-python3}" -m lmer_cli.main target switch "$@"

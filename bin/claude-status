@@ -1,27 +1,9 @@
 #!/bin/bash
-# Claude Code status line wrapper
-#
-# Delegates to the lmer statusline renderer (hooks/statusline.py, issue
-# #106), which reads the Claude Code JSON payload from stdin and prints
-# repo @ branch | task | ctx N% plus the container/danger-zone indicators.
-# The renderer is stdlib-only python — no network, no external tools — so
-# every lmer session gets a working status line.
-#
-# Fallback: when the renderer is missing (e.g. a trimmed install), print the
-# 📦 (container) / ⚡ (danger zone) indicators only.
-
-SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-STATUSLINE="$SCRIPT_DIR/../hooks/statusline.py"
-
-if [ -f "$STATUSLINE" ]; then
-    exec python3 "$STATUSLINE"
+# Quiet legacy shim for `claude-status` -> `lmer internal statusline`
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+if [ -d "${SCRIPT_DIR}/src" ]; then
+    export PYTHONPATH="${SCRIPT_DIR}/src${PYTHONPATH:+:$PYTHONPATH}"
+elif [ -d "${LMER_RESOURCES_DIR:-/Agents/global}/src" ]; then
+    export PYTHONPATH="${LMER_RESOURCES_DIR:-/Agents/global}/src${PYTHONPATH:+:$PYTHONPATH}"
 fi
-
-# Drain the JSON payload Claude Code pipes on stdin; the fallback does not use it.
-cat >/dev/null
-
-indicators=""
-[ "$CLAUDE_CONTAINER" = "true" ] && indicators="📦"
-[ "$LMER_DANGER_ZONE" = "1" ] && indicators="${indicators}⚡"
-
-echo "$indicators"
+exec "${LMER_PYTHON:-python3}" -m lmer_cli.main internal statusline "$@"
