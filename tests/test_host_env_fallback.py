@@ -161,3 +161,42 @@ def test_pre_push_hook_host_env_fallback_parity(tmp_path):
         check=False,
     )
     assert in_container.returncode != 0
+
+
+def test_ordinary_push_forwards_host_allow_list_to_child_only(tmp_path, monkeypatch):
+    """``ordinary_push`` forwards host ``~/.lmer/.env`` allow-list for older pre-push hooks."""
+    import os
+    from types import SimpleNamespace
+    from lmer_cli import gate_cli
+
+    state = tmp_path / ".lmer"
+    state.mkdir()
+    (state / ".env").write_text("LMER_PUSH_ALLOW_LIST=git.20c.com\n", encoding="utf-8")
+    monkeypatch.delenv("LMER_PUSH_ALLOW_LIST", raising=False)
+    monkeypatch.delenv("LMER_ENV_ISOLATED", raising=False)
+    monkeypatch.delenv("CLAUDE_CONTAINER", raising=False)
+    monkeypatch.setenv("LMER_STATE_DIR", str(state))
+    monkeypatch.setattr(env_sources, "CONTAINER_ENV_MARKER", tmp_path / "no-container")
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if cmd[:2] == ["git", "branch"]:
+            return SimpleNamespace(returncode=0, stdout="feat/test\n")
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr(gate_cli.subprocess, "run", fake_run)
+    rc = gate_cli.ordinary_push(None, "origin").returncode
+    assert rc == 0
+    assert "LMER_PUSH_ALLOW_LIST" not in os.environ
+    push_calls = [k for cmd, k in calls if cmd[:2] == ["git", "push"]]
+    assert len(push_calls) == 1
+    assert push_calls[0]["env"]["LMER_PUSH_ALLOW_LIST"] == "git.20c.com"
+
+    # Explicit empty export or isolated mode must not forward ~/.lmer/.env.
+    monkeypatch.setenv("LMER_ENV_ISOLATED", "1")
+    assert gate_cli._push_child_env() is None
+    base = {"GIT_TERMINAL_PROMPT": "0", "LMER_PUSH_ALLOW_LIST": ""}
+    monkeypatch.delenv("LMER_ENV_ISOLATED", raising=False)
+    assert gate_cli._push_child_env(base) is base

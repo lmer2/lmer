@@ -14,7 +14,7 @@ import time
 import traceback
 from typing import Callable, Optional, Sequence
 
-from lmer_cli import push_result
+from lmer_cli import env_sources, push_result
 from lmer_cli.container.clone_and_exec import _scrub_credentials
 from lmer_cli.gates import (
     BASELINE_FALLBACK,
@@ -290,14 +290,30 @@ def source_oid(target_ref: Optional[str]) -> Optional[str]:
     return oid if result.returncode == 0 and oid else None
 
 
+def _push_child_env(base_env: Optional[dict[str, str]] = None) -> Optional[dict[str, str]]:
+    """Forward host ``~/.lmer/.env`` allow-list to ``git push`` without mutating ``os.environ``."""
+    target = os.environ if base_env is None else base_env
+    if "LMER_PUSH_ALLOW_LIST" in target:
+        return base_env
+    fallback = env_sources.host_env_fallback(("LMER_PUSH_ALLOW_LIST",), env=target)
+    if "LMER_PUSH_ALLOW_LIST" not in fallback:
+        return base_env
+    return {**target, "LMER_PUSH_ALLOW_LIST": fallback["LMER_PUSH_ALLOW_LIST"][0]}
+
+
 def ordinary_push(target_ref: Optional[str], remote: str):
     """Preserve the existing explicit-ref and current-branch push commands."""
+    run_kwargs: dict[str, object] = {"check": False}
+    child_env = _push_child_env()
+    if child_env is not None:
+        run_kwargs["env"] = child_env
+
     if target_ref is not None:
         print(f"{Colors.CYAN}Pushing ref: {target_ref} -> "
               f"{_scrub_credentials(remote)}{Colors.NC}")
         result = subprocess.run(
             ["git", "push", remote, target_ref],
-            check=False,
+            **run_kwargs,
         )
     else:
         branch_result = subprocess.run(
@@ -313,7 +329,7 @@ def ordinary_push(target_ref: Optional[str], remote: str):
         print(f"{Colors.CYAN}Pushing branch: {branch}{Colors.NC}")
         result = subprocess.run(
             ["git", "push", "-u", remote, branch],
-            check=False,
+            **run_kwargs,
         )
 
     return result
@@ -489,7 +505,7 @@ def gate_push(
             )
             sent_sha = source.oid
             push_attempted = True
-            result = subprocess.run(argv_cmd, check=False, env=env)
+            result = subprocess.run(argv_cmd, check=False, env=_push_child_env(env))
         else:
             sent_sha = oid_fn(target_ref)
             push_attempted = True
