@@ -1,0 +1,2 @@
+added:
+- "Every push to prep-release publishes the session, platform and Matrix bridge images under a moving `next-release` tag, reporting version `<release>+g<short sha>`."

@@ -48,6 +48,27 @@ variables:
 .rootless:
   tags: [rootless]
 
+# The next-release branch, named once (#758). Its pipeline builds all three
+# images and promotes each to the moving `next-release` tag. The branch is due to
+# be renamed from prep-release to next-release: that is a change to this one
+# line. Kept out of the top-level `variables:` on purpose, because that block is
+# under the gate's baseline pin (docs/CI.md).
+#
+# Pushes only (a merge is a push). A pipeline started by hand on the branch is
+# a rehearsal's, and no real job may match one: otherwise a rehearsal of
+# prep-release would also move next-release (docs/CI.md).
+#
+# The rule also names the commit the build bodies stamp onto the package
+# version (`ci-image.sh local-version`), so these images report
+# `<release>+g<short sha>` and nothing else does — without a second place that
+# names the branch.
+.next-release-branch:
+  rules:
+    - &next-release-branch
+      if: '$CI_COMMIT_BRANCH == "prep-release" && $CI_PIPELINE_SOURCE == "push"'
+      variables:
+        LMER_CI_STAMP_COMMIT: "${CI_COMMIT_SHA}"
+
 # The rootless runner cannot run Docker-in-Docker, so images are built with
 # buildah. The image is pinned to a version, never `latest`: moving it is a
 # deliberate change that calls for a rehearsal (docs/CI.md).
@@ -82,10 +103,33 @@ variables:
     # in publish-container to push (#189) — so the released image was not the one
     # anything had exercised. The commit-tagged image this job pushes is the
     # artifact publish-container promotes to :${CI_COMMIT_TAG} and :latest.
-    - buildah build --layers --target base -t "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" -f Containerfile .
+    #
+    # LMER_LOCAL_VERSION is empty unless the next-release rule set
+    # LMER_CI_STAMP_COMMIT; LMER_BUILD_COMMIT is what the image's BUILD_INFO
+    # reports, as it is for the other two images.
+    - LMER_LOCAL_VERSION=$(scripts/ci-image.sh local-version "${LMER_CI_STAMP_COMMIT:-}")
+    - buildah build --layers --target base --build-arg LMER_BUILD_COMMIT=${CI_COMMIT_SHA}
+        --build-arg "LMER_LOCAL_VERSION=${LMER_LOCAL_VERSION}"
+        -t "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" -f Containerfile .
     - buildah push --digestfile image.digest "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}"
     - scripts/ci-image.sh digest image.digest SESSION_IMAGE_DIGEST > build.env
     - cat build.env
+    - |
+      # A stamped image is also tagged with its label's seven-digit sha, the tag
+      # an installed lmer of that version resolves (lmer_cli.build). The GHCR
+      # mirror tags `git rev-parse --short=7`; this makes the GitLab registry
+      # answer the same name (#758). Only stamped builds, so `:<7 digits>` always
+      # names the stamped build of that commit. The second push must store
+      # the same manifest: compared, not assumed.
+      if [ -n "${LMER_LOCAL_VERSION}" ]; then
+        buildah push --digestfile image7.digest "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" \
+          "docker://${LMER_CI_IMAGE_REPO}:${LMER_LOCAL_VERSION#g}"
+        if [ "$(cat image7.digest)" != "$(cat image.digest)" ]; then
+          echo "FAIL ${LMER_CI_IMAGE_REPO}:${LMER_LOCAL_VERSION#g} stored as $(cat image7.digest), built $(cat image.digest)" >&2
+          exit 1
+        fi
+        echo "OK ${LMER_CI_IMAGE_REPO}:${LMER_LOCAL_VERSION#g}  digest=$(cat image.digest)"
+      fi
   artifacts:
     # How the digest reaches the publish job. A dotenv report is the narrowest
     # carrier for it: it is a variable in the later job rather than a file it has
@@ -104,7 +148,9 @@ variables:
     # BUILD_GID are left at their 1000 defaults, as the session image's build does.
     # One build, whatever the pipeline is for — see .build-session-image for why
     # the tag pipeline no longer builds a second copy in the publish stage (#189).
+    - LMER_LOCAL_VERSION=$(scripts/ci-image.sh local-version "${LMER_CI_STAMP_COMMIT:-}")
     - buildah build --layers --build-arg LMER_BUILD_COMMIT=${CI_COMMIT_SHA}
+        --build-arg "LMER_LOCAL_VERSION=${LMER_LOCAL_VERSION}"
         -t "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" -f Dockerfile.platform .
     - |
       # A merge-request run builds only: it is a check on the Dockerfile, and
@@ -130,20 +176,30 @@ variables:
 .build-matrix-bridge-image:
   extends: .buildah
   script:
+    - LMER_LOCAL_VERSION=$(scripts/ci-image.sh local-version "${LMER_CI_STAMP_COMMIT:-}")
     - buildah build --layers --build-arg LMER_BUILD_COMMIT=${CI_COMMIT_SHA}
+        --build-arg "LMER_LOCAL_VERSION=${LMER_LOCAL_VERSION}"
         -t "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" -f Dockerfile.matrix-bridge .
     - |
       # Merge-request runs build only: the build *is* the check on this file —
       # no test can tell whether `pip install '.[matrix]'` still resolves a wheel
       # for python-olm — and nothing consumes a per-branch bridge image. Every
       # other run pushes the commit-tagged image, which is what a quadlet unit
-      # pulls.
+      # pulls, and records its digest for the publish stage to promote (#758).
       if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
-        echo "MATRIX_BRIDGE_IMAGE_PUSHED=no"
+        echo "MATRIX_BRIDGE_IMAGE_PUSHED=no" > build.env
       else
-        buildah push "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}"
-        echo "MATRIX_BRIDGE_IMAGE_PUSHED=yes"
+        buildah push --digestfile image.digest "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}"
+        echo "MATRIX_BRIDGE_IMAGE_PUSHED=yes" > build.env
+        scripts/ci-image.sh digest image.digest MATRIX_BRIDGE_IMAGE_DIGEST >> build.env
       fi
+      cat build.env
+  artifacts:
+    # See .build-platform-image: written on every path because it is declared
+    # unconditionally.
+    reports:
+      dotenv: build.env
+    expire_in: 1 week
 
 # Publishing copies a built image by digest with skopeo; it never builds. Pinned
 # for the same reason as buildah.
@@ -176,6 +232,13 @@ variables:
     # unpinned while npm optional dependencies resolve per build, so the copy that
     # shipped could differ from the copy that was exercised.
     - scripts/ci-image.sh promote "${LMER_CI_PROMOTE_REPO}" "${PLATFORM_IMAGE_DIGEST}" ${LMER_CI_PROMOTE_TAGS}
+
+# Promoted to next-release only: the bridge has no release or `latest` tag
+# (docs/MATRIX-CHAT.md, "Updating the image").
+.promote-matrix-bridge-image:
+  extends: .skopeo
+  script:
+    - scripts/ci-image.sh promote "${LMER_CI_PROMOTE_REPO}" "${MATRIX_BRIDGE_IMAGE_DIGEST}" ${LMER_CI_PROMOTE_TAGS}
 
 #──────────────────────────────────────────────────────────────────────────────
 # LINT STAGE
@@ -302,6 +365,7 @@ build-container:
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - *next-release-branch
 
 build-matrix-bridge-container:
   extends: .build-matrix-bridge-image
@@ -335,10 +399,14 @@ build-matrix-bridge-container:
         # How the job invokes the recipe, not just the recipe — the same
         # argument build-platform-container makes for the same line.
         - .gitlab-ci.yml
+        # The digest the job records and the version stamp the recipe runs.
+        - scripts/ci-image.sh
+        - scripts/stamp-version.sh
         # buildah's storage configuration is an input to every build.
         - ci/buildah/storage.conf
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
+    - *next-release-branch
 
 build-platform-container:
   extends: .build-platform-image
@@ -372,10 +440,13 @@ build-platform-container:
         # odd way to close it.
         - .gitlab-ci.yml
         - scripts/ci-image.sh
+        # A COPY source: the version stamp next-release builds run (#758).
+        - scripts/stamp-version.sh
         # buildah's storage configuration is an input to every build.
         - ci/buildah/storage.conf
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - *next-release-branch
 
 #──────────────────────────────────────────────────────────────────────────────
 # PUBLISH STAGE
@@ -434,13 +505,57 @@ publish-platform-container:
   environment:
     name: container-registry
 
+# The moving next-release tag (#758): each image the next-release branch's
+# pipeline built, copied by digest to `next-release`, the way `latest` is for a
+# release. Never a release tag or `latest`, and a deployment environment of its
+# own, so the release history in container-registry stays the releases.
+promote-next-release-container:
+  extends: .promote-session-image
+  stage: publish
+  variables:
+    LMER_CI_PROMOTE_REPO: "${CI_REGISTRY_IMAGE}"
+    LMER_CI_PROMOTE_TAGS: "next-release"
+  dependencies:
+    - build-container
+  rules:
+    - *next-release-branch
+  environment:
+    name: next-release
+
+promote-next-release-platform-container:
+  extends: .promote-platform-image
+  stage: publish
+  variables:
+    LMER_CI_PROMOTE_REPO: "${PLATFORM_IMAGE}"
+    LMER_CI_PROMOTE_TAGS: "next-release"
+  dependencies:
+    - build-platform-container
+  rules:
+    - *next-release-branch
+  environment:
+    name: next-release
+
+promote-next-release-matrix-bridge-container:
+  extends: .promote-matrix-bridge-image
+  stage: publish
+  variables:
+    LMER_CI_PROMOTE_REPO: "${MATRIX_BRIDGE_IMAGE}"
+    LMER_CI_PROMOTE_TAGS: "next-release"
+  dependencies:
+    - build-matrix-bridge-container
+  rules:
+    - *next-release-branch
+  environment:
+    name: next-release
+
 #──────────────────────────────────────────────────────────────────────────────
 # REHEARSAL
 #
 # A tag pipeline cannot be re-run cheaply: this repository never re-points a
 # tag, so a publish job that fails on a release costs a version. These jobs run
 # the same bodies as the real image jobs against a scratch destination, so a
-# change to a tool pin, ci/buildah/, an image job or scripts/ci-image.sh can be
+# change to a tool pin, ci/buildah/, an image job, scripts/ci-image.sh or
+# scripts/stamp-version.sh can be
 # exercised before it merges. docs/CI.md says how to start one and read it.
 #
 # They write only under ${CI_REGISTRY_IMAGE}/rehearsal/, with rehearsal- tags,
@@ -462,6 +577,8 @@ rehearse-build-container:
   variables:
     LMER_CI_IMAGE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/session"
     LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
+    # Exercise the next-release version stamp, which no other branch build runs.
+    LMER_CI_STAMP_COMMIT: "${CI_COMMIT_SHA}"
 
 rehearse-build-platform-container:
   extends: [.build-platform-image, .rehearsal]
@@ -469,6 +586,8 @@ rehearse-build-platform-container:
   variables:
     LMER_CI_IMAGE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/platform"
     LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
+    # Exercise the next-release version stamp, which no other branch build runs.
+    LMER_CI_STAMP_COMMIT: "${CI_COMMIT_SHA}"
 
 rehearse-build-matrix-bridge-container:
   extends: [.build-matrix-bridge-image, .rehearsal]
@@ -476,6 +595,8 @@ rehearse-build-matrix-bridge-container:
   variables:
     LMER_CI_IMAGE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/matrix-bridge"
     LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
+    # Exercise the next-release version stamp, which no other branch build runs.
+    LMER_CI_STAMP_COMMIT: "${CI_COMMIT_SHA}"
 
 rehearse-publish-container:
   extends: [.promote-session-image, .rehearsal]
@@ -494,3 +615,12 @@ rehearse-publish-platform-container:
     LMER_CI_PROMOTE_TAGS: "rehearsal-${CI_COMMIT_SHORT_SHA} rehearsal-latest"
   dependencies:
     - rehearse-build-platform-container
+
+rehearse-publish-matrix-bridge-container:
+  extends: [.promote-matrix-bridge-image, .rehearsal]
+  stage: publish
+  variables:
+    LMER_CI_PROMOTE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/matrix-bridge"
+    LMER_CI_PROMOTE_TAGS: "rehearsal-${CI_COMMIT_SHORT_SHA} rehearsal-latest"
+  dependencies:
+    - rehearse-build-matrix-bridge-container

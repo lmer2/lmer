@@ -403,6 +403,15 @@ otherwise, so a platform image built from a newer commit will start looking
 for a session image tag the host may not have. It will try to pull it. Pin
 `LMER_IMAGE` if you want that decision to be yours.
 
+To run what is about to be released, use `<tag>` `next-release`: every push to
+the next-release branch moves it ([CI.md](CI.md#the-next-release-tag)). Such an
+image reports version `<release>+g<sha7>`, and its `lmer` then looks for the
+session image `lmer:<sha7>` — the session image built from the same commit —
+because `+` cannot appear in an image tag. Only the GitLab registry carries
+that tag (GHCR has no prep-release session images), so set `LMER_REGISTRY` to
+the project's GitLab registry on a next-release host; left at the GHCR
+default, starting a session fails to pull it.
+
 The upgrade to a daemon that keys schema-2 runs by uid (`host/project/<uid>`)
 re-keys tracked runs in place, without an operator step. Its first state
 build — and every `POST /api/rescan` — looks at each tracked entry that still

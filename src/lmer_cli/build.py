@@ -9,6 +9,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -204,6 +205,22 @@ def build_image_local(
     return subprocess.call(cmd, cwd=str(repo_root))
 
 
+_NEXT_RELEASE_LABEL = re.compile(r"g([0-9a-f]{7,})")
+
+
+def _image_tag_for_version(version: str) -> str:
+    """The session-image tag an installed package version names.
+
+    A next-release build reports ``<release>+g<short sha>`` (#758). ``+`` is not
+    legal in an image tag, and the session image built from that commit is
+    tagged with the bare seven-digit sha on both GHCR and the GitLab registry,
+    so that sha is the tag. Any other version is its own tag, as before.
+    """
+    _, plus, local = version.partition("+")
+    match = _NEXT_RELEASE_LABEL.fullmatch(local) if plus else None
+    return match.group(1) if match else version
+
+
 def resolve_image_tag(repo_root: Path | None, variant: str = DEFAULT_VARIANT) -> str | None:
     """Derive a versioned image name based on install method and variant.
 
@@ -214,7 +231,8 @@ def resolve_image_tag(repo_root: Path | None, variant: str = DEFAULT_VARIANT) ->
        keep-id layer (issue #351)
     2. Developer mode without a Containerfile: git short SHA (legacy)
     3. Git install (PEP 610 direct_url.json): use commit SHA
-    4. PyPI/registry install: use package version
+    4. PyPI/registry install: use package version (the bare sha for a
+       ``<release>+g<sha>`` next-release build)
     5. Returns None if version cannot be determined
 
     Non-default variants append ``-<variant>`` (e.g. ``lmer:dev-<hash>-browser``),
@@ -263,7 +281,7 @@ def resolve_image_tag(repo_root: Path | None, variant: str = DEFAULT_VARIANT) ->
     # 4. Version from package metadata (PyPI install)
     try:
         version = importlib.metadata.version("lmer")
-        return f"{DEFAULT_IMAGE}:{version}{suffix}"
+        return f"{DEFAULT_IMAGE}:{_image_tag_for_version(version)}{suffix}"
     except Exception:
         pass
 
