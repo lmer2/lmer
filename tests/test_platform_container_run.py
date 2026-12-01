@@ -465,3 +465,47 @@ def test_rootless_socket_keeps_host_path_for_service_sessions(host, tmp_path):
         srv.close()
     assert f"{sock}:{sock}:rw" in run.volumes, run.argv
     assert f"CONTAINER_HOST=unix://{sock}" in run.argv, run.argv
+
+
+def test_agy_credential_dirs_are_mounted_read_only_when_present(host):
+    """``agy`` credentials live in .gemini, .config/antigravity, and .config/gcloud."""
+    absent = host.run()
+    for rel in (".gemini", ".config/antigravity", ".config/gcloud"):
+        path = host.home / rel
+        assert f"{path}:{path}:ro" not in absent.volumes
+
+    for rel in (
+        ".gemini/antigravity-cli",
+        ".config/antigravity",
+        ".config/gcloud",
+    ):
+        (host.home / rel).mkdir(parents=True, exist_ok=True)
+    present = host.run()
+    for rel in (".gemini", ".config/antigravity", ".config/gcloud"):
+        path = host.home / rel
+        assert f"{path}:{path}:ro" in present.volumes, present.argv
+
+
+def test_agy_and_addon_env_vars_are_forwarded_by_name(host):
+    """Exported agy credentials, GCP vars, and modular addon knobs reach the daemon without leaking values."""
+    values = {
+        "GEMINI_API_KEY": "sentinel-gemini-key",
+        "GOOGLE_API_KEY": "sentinel-google-key",
+        "AGY_ADC_AUTH": "true",
+        "GOOGLE_CLOUD_PROJECT": "proj-123",
+        "GOOGLE_CLOUD_QUOTA_PROJECT": "quota-123",
+        "GOOGLE_CLOUD_LOCATION": "us-central1",
+        "GOOGLE_GEMINI_BASE_URL": "https://gemini.example.test",
+        "LMER_IMAGE_VARIANT": "dev",
+        "LMER_ADDONS": "agy,node",
+        "LMER_NO_ADDONS": "chromium",
+        "LMER_ADDON_PULL": "missing",
+        "LMER_ADDON_SOURCE": "local",
+        "LMER_ADDON_REGISTRY": "ghcr.io/example/addons",
+    }
+    run = host.run(env=values)
+    for name in values:
+        assert name in run.env_names, f"{name} is not forwarded: {run.argv}"
+    for secret in ("sentinel-gemini-key", "sentinel-google-key"):
+        assert secret not in run.completed.stdout
+        assert secret not in run.notes

@@ -493,6 +493,197 @@ def prepare_pi_registry(parent_harness: str, child_env: Dict[str, str]) -> None:
         raise _fail(f"pi model registry could not be prepared: {exc}") from None
 
 
+_AGY_HOST_SEEDS = (
+    (
+        ".gemini/antigravity-cli/antigravity-oauth-token.host",
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        0o600,
+    ),
+    (
+        ".gemini/antigravity-cli/settings.host.json",
+        ".gemini/antigravity-cli/settings.json",
+        0o600,
+    ),
+    (
+        ".gemini/antigravity-cli/jetski_state.host.pbtxt",
+        ".gemini/antigravity-cli/jetski_state.pbtxt",
+        0o600,
+    ),
+    (
+        ".gemini/antigravity-cli/onboarding.host.json",
+        ".gemini/antigravity-cli/cache/onboarding.json",
+        0o600,
+    ),
+    (
+        ".gemini/antigravity-cli/installation_id.host",
+        ".gemini/antigravity-cli/installation_id",
+        0o644,
+    ),
+    (
+        ".gemini/config/config.host.json",
+        ".gemini/config/config.json",
+        0o600,
+    ),
+    (
+        ".gemini/config/mcp_config.host.json",
+        ".gemini/config/mcp_config.json",
+        0o644,
+    ),
+)
+
+# Host-owned files whose writable copy lives in ``~/.config`` — the persistent
+# ``container-home/.config`` bind shared by every session on the host. A
+# seed-once copy there would freeze the first session's value for all later
+# ones, so these are overwritten from the ``.host`` mount on every launch
+# (mirrors ``_refresh_agy_host_file`` in ``agy-runner.sh``).
+_AGY_HOST_REFRESHES = (
+    (
+        ".gemini/antigravity-cli/credential-user-scope.host",
+        ".config/antigravity/credential-user-scope",
+        0o600,
+    ),
+    (
+        ".gemini/antigravity-cli/plugin-secrets.host.json",
+        ".config/antigravity/plugin-secrets.json",
+        0o600,
+    ),
+)
+
+
+def _update_agy_json_file(
+    path: Path, updater, label: str
+) -> None:
+    """Read, merge, and atomically rewrite a writable ``agy`` JSON config file."""
+    data: dict = {}
+    if path.is_file() or path.is_symlink():
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"⚠️  spawn-harness: failed to read {label} at {path}: {exc}", file=sys.stderr)
+            return
+        if raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except ValueError as exc:
+                print(
+                    f"⚠️  spawn-harness: invalid JSON in {label} at {path} ({exc}) — leaving untouched",
+                    file=sys.stderr,
+                )
+                return
+            if not isinstance(parsed, dict):
+                print(
+                    f"⚠️  spawn-harness: expected JSON object in {label} at {path} — leaving untouched",
+                    file=sys.stderr,
+                )
+                return
+            data = parsed
+    updated = updater(dict(data))
+    if updated == data and path.is_file():
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp.", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(updated, handle, indent=2)
+                handle.write("\n")
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    except OSError as exc:
+        print(f"⚠️  spawn-harness: failed to update {label} at {path}: {exc}", file=sys.stderr)
+
+
+def prepare_agy_config(parent_harness: str, child_env: Dict[str, str]) -> None:
+    """Seed writable ``agy`` config/state/token files for non-``agy`` parents.
+
+    Host files are mounted read-only at ``.host`` side paths because ``agy``
+    saves settings via write-temp + atomic ``rename()`` (which raises EBUSY on
+    single-file bind mounts). When the session parent is not ``agy``,
+    ``agy-runner.sh`` never ran, so fan-out children need these writable copies
+    created (plus onboarding/pre-trust state completed) before ``execv``.
+    """
+    if parent_harness.strip().lower() == "agy":
+        return
+    home = Path(
+        child_env.get("HOME") or os.environ.get("HOME") or str(Path.home())
+    )
+    for src_rel, dst_rel, mode in _AGY_HOST_SEEDS:
+        src = home / src_rel
+        dst = home / dst_rel
+        if not src.is_file() or dst.exists() or dst.is_symlink():
+            continue
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+            os.chmod(dst, mode)
+        except OSError as exc:
+            print(
+                f"⚠️  spawn-harness: failed to seed {dst} from {src}: {exc}",
+                file=sys.stderr,
+            )
+    for src_rel, dst_rel, mode in _AGY_HOST_REFRESHES:
+        src = home / src_rel
+        dst = home / dst_rel
+        if not src.is_file():
+            continue
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".tmp.", dir=str(dst.parent))
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                shutil.copyfile(src, tmp_path)
+                os.chmod(tmp_path, mode)
+                os.replace(tmp_path, dst)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        except OSError as exc:
+            print(
+                f"⚠️  spawn-harness: failed to refresh {dst} from {src}: {exc}",
+                file=sys.stderr,
+            )
+
+    def _complete_onboarding(data: dict) -> dict:
+        data["consumerOnboardingComplete"] = True
+        data["enterpriseOnboardingComplete"] = True
+        data["onboardingComplete"] = True
+        return data
+
+    workspace = os.path.realpath(os.getcwd())
+
+    def _prepare_settings(data: dict) -> dict:
+        raw_trusted = data.get("trustedWorkspaces")
+        trusted = list(raw_trusted) if isinstance(raw_trusted, list) else []
+        if workspace not in trusted:
+            trusted.append(workspace)
+        data["trustedWorkspaces"] = trusted
+        data["enableTerminalSandbox"] = False
+        # Unconditional, unlike agy-runner.sh (which sets these only when unset
+        # or under LMER_DANGER_ZONE=1): a fan-out child is always unattended and
+        # always gets --dangerously-skip-permissions via
+        # build_exec_argv(unattended=True), so nobody is there to answer a prompt.
+        data["allowNonWorkspaceAccess"] = True
+        data["toolPermission"] = "always-proceed"
+        data.setdefault("colorScheme", "terminal")
+        return data
+
+    _update_agy_json_file(
+        home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json",
+        _complete_onboarding,
+        "agy onboarding state",
+    )
+    _update_agy_json_file(
+        home / ".gemini" / "antigravity-cli" / "settings.json",
+        _prepare_settings,
+        "agy settings",
+    )
+
+
 def warn_missing_credentials(
     agent_name: str, harness: Harness, parent_env: Dict[str, str]
 ) -> None:
@@ -1589,6 +1780,10 @@ def main(argv: Optional[list] = None) -> None:
     prepend_user_harness_path(child_env, harness)
     if harness.name == "pi":
         prepare_pi_registry(
+            (os.environ.get(HARNESS_ENV) or ""), child_env
+        )
+    if harness.name == "agy":
+        prepare_agy_config(
             (os.environ.get(HARNESS_ENV) or ""), child_env
         )
 

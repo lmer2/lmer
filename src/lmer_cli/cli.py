@@ -78,6 +78,7 @@ from .mounts import (
     build_workspace_mount,
     container_gpg_pubring_path,
     plan_credential_mounts,
+    resolve_host_credential_file,
     resolve_gpg_extra_socket,
     resolve_gpg_pubring,
     build_service_mode_mounts,
@@ -2319,8 +2320,13 @@ def _agents_child_harnesses(
         if name == session_harness.name:
             continue
         child = registry[name]
+        child_is_user = child.source_dir is not None
         missing = missing_credential_mounts(
-            child, lambda cred: (home / cred.host_path).exists()
+            child,
+            lambda cred, _child=child, _is_user=child_is_user: resolve_host_credential_file(
+                _child.name, cred.host_path, home=home, is_user=_is_user
+            )[0]
+            is not None,
         )
         if missing:
             paths = " / ".join(f"~/{cred.host_path}" for cred in missing)
@@ -3880,7 +3886,7 @@ def main(argv: list[str] | None = None) -> int:
         # inherit host Gemini/Google API keys.
         **{
             k: os.environ[k]
-            for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH")
+            for k in HARNESSES["agy"].credential_env
             if (harness.name == "agy" or "agy" in active_addons) and os.environ.get(k)
         },
         # Harness-specific fixed environment (registry defaults; a host-

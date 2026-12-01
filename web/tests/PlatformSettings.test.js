@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import PlatformSettings from '../src/components/PlatformSettings.vue'
-import { fetchPlatformSettings, setPlatformSettings, fetchConversationRequests } from '../src/api.js'
+import { fetchPlatformSettings, setPlatformSettings, fetchConversationRequests, fetchHarnessAuth } from '../src/api.js'
 import { dockKeepLastNotes } from '../src/operatorChat.js'
 import { mountPane, deferred } from './mount.js'
 
 vi.mock('../src/api.js', async (original) => ({
   ...await original(), fetchPlatformSettings: vi.fn(), setPlatformSettings: vi.fn(), fetchConversationRequests: vi.fn(),
+  fetchHarnessAuth: vi.fn(),
 }))
 const settings = { max_live_assistants: 4, max_concurrent_sessions: 8, fleet_groups: [], fleet_groups_problem: null }
 // Each form records its own groups on save and reset, so a test can tell the three apart.
@@ -20,6 +21,7 @@ beforeEach(() => {
   formCalls.length = 0
   fetchPlatformSettings.mockResolvedValue(settings)
   fetchConversationRequests.mockResolvedValue({ requests: [] })
+  fetchHarnessAuth.mockResolvedValue({ harnesses: [] })
   setPlatformSettings.mockImplementation(async changes => ({ ...settings, ...changes }))
 })
 afterEach(() => { wrapper?.unmount(); wrapper = null })
@@ -167,9 +169,9 @@ describe('sections, dirty state and leaving', () => {
   it('reaches every section from the nav in one click and shows only that one', async () => {
     await open()
     expect(nav().map(node => node.text())).toEqual(
-      ['Fleet', 'Assistants', 'Chat and display', 'Time tracking', 'Graph', 'Service slots', 'Projects', 'Inbound chat'])
+      ['Fleet', 'Assistants', 'Accounts', 'Chat and display', 'Time tracking', 'Graph', 'Service slots', 'Projects', 'Inbound chat'])
     expect(wrapper.get('.settings-picker').exists()).toBe(true)
-    for (const [title, id] of [['Graph', 'graph'], ['Chat and display', 'chat'], ['Inbound chat', 'inbound'], ['Fleet', 'fleet']]) {
+    for (const [title, id] of [['Accounts', 'accounts'], ['Graph', 'graph'], ['Chat and display', 'chat'], ['Inbound chat', 'inbound'], ['Fleet', 'fleet']]) {
       await navButton(title).trigger('click')
       await flushPromises()
       expect(panel(id).isVisible()).toBe(true)

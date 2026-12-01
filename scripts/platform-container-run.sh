@@ -60,8 +60,21 @@ FORWARD_EXTRA=(
     LMER_GITLAB_TOKEN_HOST
     GH_TOKEN
     GITHUB_TOKEN
+    GEMINI_API_KEY
+    GOOGLE_API_KEY
+    AGY_ADC_AUTH
+    GOOGLE_CLOUD_PROJECT
+    GOOGLE_CLOUD_QUOTA_PROJECT
+    GOOGLE_CLOUD_LOCATION
+    GOOGLE_GEMINI_BASE_URL
     LMER_IMAGE
     LMER_REGISTRY
+    LMER_IMAGE_VARIANT
+    LMER_ADDONS
+    LMER_NO_ADDONS
+    LMER_ADDON_PULL
+    LMER_ADDON_SOURCE
+    LMER_ADDON_REGISTRY
     LMER_CLONE_CACHE
     LMER_CLONE_CACHE_DIR
     LMER_MOUNT_UV_CACHE
@@ -392,7 +405,7 @@ cmd+=("--security-opt" "no-new-privileges")
 # own mount of these files is created by the host daemon from the host path,
 # and directories rather than files so an atomically-rewritten credential is
 # not pinned to a stale inode.
-for rel in .claude .claude.json .codex .pi .ssh .gitconfig; do
+for rel in .claude .claude.json .codex .pi .gemini .config/antigravity .config/gcloud .ssh .gitconfig; do
     if [ -e "$HOST_HOME/$rel" ]; then
         add_mount "$HOST_HOME/$rel" "$HOST_HOME/$rel" "ro"
     fi

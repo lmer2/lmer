@@ -102,6 +102,12 @@ class TestRegistryShape:
             assert HARNESSES[name].supervisor.start_command == GENERIC_START_COMMAND
         assert "/Agents/global/hooks/start.sh" in GENERIC_START_COMMAND
 
+    def test_agy_supervisor_profile_waits_for_composer_ready_marker(self):
+        h = HARNESSES["agy"]
+        assert h.supervisor.ready_marker == b"? for shortcuts"
+        assert h.supervisor.ready_timeout == 60.0
+        assert h.supervisor.quit_sequence == (b"/quit\r",)
+
 
 class TestResolution:
     def test_default_when_nothing_configured(self, monkeypatch):
@@ -349,6 +355,108 @@ class TestCredentialMounts:
             ".pi/agent/auth.json:/home/developer/.pi/agent/auth.json:rw" in a
             for a in args
         )
+
+    def test_agy_mounts_config_state_and_auth_at_side_paths(self, tmp_path, monkeypatch):
+        files = [
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity-cli/jetski_state.pbtxt",
+            ".gemini/antigravity-cli/cache/onboarding.json",
+            ".gemini/antigravity-cli/installation_id",
+            ".gemini/config/config.json",
+            ".gemini/config/mcp_config.json",
+            ".config/antigravity/credential-user-scope",
+            ".config/antigravity/plugin-secrets.json",
+            ".config/gcloud/application_default_credentials.json",
+        ]
+        self._fake_home(tmp_path, monkeypatch, files)
+        agy = get_harness("agy")
+        args, _ = build_user_mounts("podman", agy)
+        expected = [
+            ".gemini/antigravity-cli/antigravity-oauth-token:/home/developer/.gemini/antigravity-cli/antigravity-oauth-token.host:ro",
+            ".gemini/antigravity-cli/settings.json:/home/developer/.gemini/antigravity-cli/settings.host.json:ro",
+            ".gemini/antigravity-cli/jetski_state.pbtxt:/home/developer/.gemini/antigravity-cli/jetski_state.host.pbtxt:ro",
+            ".gemini/antigravity-cli/cache/onboarding.json:/home/developer/.gemini/antigravity-cli/onboarding.host.json:ro",
+            ".gemini/antigravity-cli/installation_id:/home/developer/.gemini/antigravity-cli/installation_id.host:ro",
+            ".gemini/config/config.json:/home/developer/.gemini/config/config.host.json:ro",
+            ".gemini/config/mcp_config.json:/home/developer/.gemini/config/mcp_config.host.json:ro",
+            ".config/antigravity/credential-user-scope:/home/developer/.gemini/antigravity-cli/credential-user-scope.host:ro",
+            ".config/antigravity/plugin-secrets.json:/home/developer/.gemini/antigravity-cli/plugin-secrets.host.json:ro",
+            ".config/gcloud/application_default_credentials.json:/home/developer/.config/gcloud/application_default_credentials.json:ro",
+        ]
+        for target in expected:
+            assert any(target in a for a in args), f"missing mount {target!r} in {args}"
+        # settings.json must NOT bind-mount directly so atomic rename() never hits EBUSY.
+        assert not any(
+            ".gemini/antigravity-cli/settings.json:/home/developer/.gemini/antigravity-cli/settings.json:" in a
+            for a in args
+        )
+        # No mount may target cache/ directly or Podman will auto-create it root-owned.
+        assert not any(
+            "/home/developer/.gemini/antigravity-cli/cache/" in a
+            for a in args
+        )
+        # Every agy mount destination parent must be pre-created developer-owned in Containerfile.
+        precreated_parents = {
+            "/home/developer/.gemini/antigravity-cli",
+            "/home/developer/.gemini/config",
+            "/home/developer/.config/gcloud",
+        }
+        for cred in agy.credential_mounts:
+            assert str(Path(cred.container_path).parent) in precreated_parents
+        assert dict(agy.extra_env) == {
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+        }
+
+    def test_agy_prefers_platform_managed_token_over_host_file(self, tmp_path, monkeypatch):
+        self._fake_home(
+            tmp_path,
+            monkeypatch,
+            [
+                ".gemini/antigravity-cli/antigravity-oauth-token",
+                ".lmer/harness-auth/agy/.gemini/antigravity-cli/antigravity-oauth-token",
+            ],
+        )
+        args, _ = build_user_mounts("podman", get_harness("agy"))
+        token_mounts = [
+            a
+            for a in args
+            if "/home/developer/.gemini/antigravity-cli/antigravity-oauth-token.host:" in a
+        ]
+        assert len(token_mounts) == 1
+        assert ".lmer/harness-auth/agy/.gemini/antigravity-cli/antigravity-oauth-token:" in token_mounts[0]
+
+    def test_claude_and_codex_prefer_platform_managed_credentials_over_host_files(
+        self, tmp_path, monkeypatch
+    ):
+        self._fake_home(
+            tmp_path,
+            monkeypatch,
+            [
+                ".claude/.credentials.json",
+                ".claude.json",
+                ".codex/auth.json",
+                ".lmer/harness-auth/claude/.claude/.credentials.json",
+                ".lmer/harness-auth/claude/.claude.json",
+                ".lmer/harness-auth/codex/.codex/auth.json",
+            ],
+        )
+        claude_args, _ = build_user_mounts("podman", get_harness("claude"))
+        claude_creds = [a for a in claude_args if "/home/developer/.claude/.credentials.json:" in a]
+        claude_state = [a for a in claude_args if "/home/developer/.claude.json:" in a]
+        assert len(claude_creds) == 1
+        assert ".lmer/harness-auth/claude/.claude/.credentials.json:" in claude_creds[0]
+        assert claude_creds[0].split(":")[-1].split(",")[0] == "rw"
+        assert len(claude_state) == 1
+        assert ".lmer/harness-auth/claude/.claude.json:" in claude_state[0]
+        assert claude_state[0].split(":")[-1].split(",")[0] == "rw"
+
+        codex_args, _ = build_user_mounts("podman", get_harness("codex"))
+        codex_creds = [a for a in codex_args if "/home/developer/.codex/auth.json:" in a]
+        assert len(codex_creds) == 1
+        assert ".lmer/harness-auth/codex/.codex/auth.json:" in codex_creds[0]
+        assert codex_creds[0].split(":")[-1].split(",")[0] == "rw"
 
     def test_extra_harnesses_union_credential_mounts(self, tmp_path, monkeypatch):
         # --agents fan-out (issue #131): a codex-routed child from a claude
