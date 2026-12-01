@@ -1,0 +1,2 @@
+fixed:
+- "Timesheet commits are always authored by the timesheet writer, never by an operator identity from the environment or global git config"

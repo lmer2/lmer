@@ -758,8 +758,13 @@ The writer is the only platform code that writes the work repo.
   checks the outgoing commits the same way. A `timesheet.d/` that is a symlink,
   or a target path that resolves outside it, is refused as well.
 - **Identity.** Commits are made as `lmer timesheet <timesheet@lmer.invalid>`,
-  set with `git config` in the clone. It never depends on a global git
-  identity. The person is already in the entry and its path. Set
+  both author and committer, including commits rebased onto a moved upstream.
+  The writer passes that identity to git as `GIT_AUTHOR_*` /
+  `GIT_COMMITTER_*`, so nothing the daemon inherits can replace it: not those
+  variables (lmer containers export them when `LMER_GIT_USER_NAME` /
+  `LMER_GIT_USER_EMAIL` is set), not `author.*` / `committer.*` in a global
+  gitconfig, and not a `-c user.name`. The person is already in the entry and
+  its path. Set
   `time_writer_name` / `time_writer_email` (or `LMER_PLATFORM_TIME_WRITER_NAME`
   / `LMER_PLATFORM_TIME_WRITER_EMAIL`) when the forge's push rules reject that
   author. The daemon reads both when it starts.
