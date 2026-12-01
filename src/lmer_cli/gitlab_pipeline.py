@@ -17,7 +17,12 @@ from typing import Any, Callable, Optional, Sequence
 
 # The token lookup rule, not a second copy of it — see get_token. Stdlib-only
 # module, so importing it costs nothing and cannot cycle back here.
-from lmer_cli.tokens import _env_or_host_fallback, _get_gitlab_token, _sanitize_hostname
+from lmer_cli.tokens import (
+    _env_or_host_fallback,
+    _get_gitlab_token,
+    _sanitize_hostname,
+    enable_host_env_fallback,
+)
 
 # Pre-compiled regex for stripping ANSI escape codes
 ANSI_PATTERN = re.compile(r"\x1b\[[0-9;]*[mK]|\[0K")
@@ -444,6 +449,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     args = parser.parse_args(None if argv is None else list(argv))
+    # CLI boundary: scoped host ~/.lmer/.env forge keys (D5).
+    enable_host_env_fallback()
     host = args.host or _env_or_host_fallback("GITLAB_HOST")
     if not host:
         parser.error("--host is required (or set GITLAB_HOST)")

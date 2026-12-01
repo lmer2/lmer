@@ -9,10 +9,11 @@ from typing import Optional
 
 from dotenv import dotenv_values
 
+from lmer_cli.util import get_bool_env
+
 
 DEFAULT_SOURCES_ENV = "LMER_PLATFORM_ENV_DEFAULTS"
 CONTAINER_ENV_MARKER = Path("/etc/container-environment")
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
 def is_in_container(
@@ -44,7 +45,8 @@ def host_env_fallback(
     env_map = os.environ if env is None else env
     if is_in_container(env=env_map, marker=container_marker):
         return {}
-    if env_map.get("LMER_ENV_ISOLATED", "").strip().lower() in _TRUTHY:
+    # Same parser as the launcher, so LMER_ENV_ISOLATED means one thing everywhere.
+    if get_bool_env("LMER_ENV_ISOLATED", False, env=env_map):
         return {}
 
     wanted = [k for k in keys if k not in env_map]
@@ -52,14 +54,13 @@ def host_env_fallback(
         return {}
 
     if state_dir is None:
-        raw_state = env_map.get("LMER_STATE_DIR", "").strip()
-        if raw_state:
-            state_dir = Path(raw_state)
-        else:
-            # deferred: cycle — runtime imports env_sources at module load
-            from lmer_cli import runtime
+        # Deliberately no environment override: the state dir is runtime's
+        # (see docs/PLATFORM-CONTAINER.md, "Why there is no state-dir
+        # environment variable"). Tests pass ``state_dir=``.
+        # deferred: cycle — runtime imports env_sources at module load
+        from lmer_cli import runtime
 
-            state_dir = runtime.lmer_state_dir()
+        state_dir = runtime.lmer_state_dir()
     env_file = state_dir / ".env"
     if not env_file.is_file():
         return {}
@@ -71,6 +72,36 @@ def host_env_fallback(
         if val is not None:
             found[key] = (val, env_file)
     return found
+
+
+def host_env_fallback_prefixed(
+    prefixes: Iterable[str],
+    *,
+    state_dir: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    container_marker: Optional[Path] = None,
+) -> dict[str, tuple[str, Path]]:
+    """Like :func:`host_env_fallback`, for every file key starting with one of
+    *prefixes* (the forge CLIs' ``GITLAB_*`` / ``GITHUB_*`` / ``GH_TOKEN*``)."""
+    prefixes = tuple(prefixes)
+    env_map = os.environ if env is None else env
+    if state_dir is None:
+        # deferred: cycle — runtime imports env_sources at module load
+        from lmer_cli import runtime
+
+        state_dir = runtime.lmer_state_dir()
+    env_file = state_dir / ".env"
+    if not env_file.is_file():
+        return {}
+    try:
+        names = [k for k in dotenv_values(dotenv_path=str(env_file)) if k.startswith(prefixes)]
+    except OSError:
+        return {}
+    if not names:
+        return {}
+    return host_env_fallback(
+        names, state_dir=state_dir, env=env_map, container_marker=container_marker
+    )
 
 
 def _digest(value: str) -> str:

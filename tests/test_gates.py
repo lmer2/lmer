@@ -916,6 +916,12 @@ class TestGateSystem:
         ('API_KEY = "${KEY:-hunter2}"', True),
         ('API_KEY = "${KEY:-}"', False),
         ('API_KEY = "${KEY:?must be set}"', False),
+        # ``:+``/``+`` substitute their word when VAR is set: a literal word
+        # is the value, so it stays flagged (MR !522 review).
+        ('PASSWORD="${UNSET_OK:+hunter2-real-secret}"', True),
+        ('PASSWORD="${UNSET_OK+hunter2-real-secret}"', True),
+        ('PASSWORD="${UNSET_OK:+$OTHER_PASSWORD}"', False),
+        ('PASSWORD="${UNSET_OK+}"', False),
         ('token = "$(op read op://vault/item/token)"', False),
         ('password = "hunter2"  # set later', True),
     ])

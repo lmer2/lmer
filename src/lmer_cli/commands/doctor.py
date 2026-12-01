@@ -14,6 +14,8 @@ from typing import Optional, Sequence
 
 from lmer_cli import resources
 
+#: Baked into the session image; its presence means container mode.
+CONTAINER_ENV_MARKER = Path("/etc/container-environment")
 _SOURCES_ENV_OVERRIDE_VARS = ("LMER_TASKDEF_REPO", "LMER_NAPKIN_REPO")
 _SOURCES_PRECEDENCE_RULE = "env override > _lmer.yaml sources: > legacy sources.yaml"
 _BASH_QUOTE_UNSAFE = re.compile(r"([^A-Za-z0-9_./-])")
@@ -204,7 +206,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     in_container = (
         os.environ.get("CLAUDE_CONTAINER", "").strip().lower() == "true"
-        or Path("/etc/container-environment").exists()
+        or CONTAINER_ENV_MARKER.exists()
     )
     global_dir = _resolve_global_dir()
     res_root = _resolve_resources_root()

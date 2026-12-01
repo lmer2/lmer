@@ -95,12 +95,12 @@ def test_unknown_task_name_falls_back_to_run_compat(monkeypatch):
         lambda mod, attr: fake_cli_main if (mod, attr) == ("lmer_cli.cli", "main") else None,
     )
 
-    assert lmer_main.main(["develop", "agents/global"]) == 7
-    assert lmer_main.main(["run", "develop", "agents/global"]) == 7
+    assert lmer_main.main(["develop", "group/project"]) == 7
+    assert lmer_main.main(["run", "develop", "group/project"]) == 7
     assert lmer_main.main(["build", "--dry-run"]) == 7
     assert calls == [
-        ["develop", "agents/global"],
-        ["develop", "agents/global"],
+        ["develop", "group/project"],
+        ["develop", "group/project"],
         ["build", "--dry-run"],
     ]
 

@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 # The per-host naming rule, not a second copy of it. lmer_cli.tokens is
 # stdlib-only and bin/github-review puts src/ on PYTHONPATH, as for
 # gitlab_reviewer, so the import costs nothing and always resolves.
-from lmer_cli.tokens import _env_or_host_fallback, _per_host_env
+from lmer_cli.tokens import _env_or_host_fallback, _per_host_env, enable_host_env_fallback
 
 
 class GitHubError(Exception):
@@ -1220,6 +1220,8 @@ this tool intentionally does not duplicate those commands.
 
 
 def main() -> int:
+    # CLI boundary: scoped host ~/.lmer/.env forge keys (D5).
+    enable_host_env_fallback()
     parser = create_parser()
     args = parser.parse_args()
 

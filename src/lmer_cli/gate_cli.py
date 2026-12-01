@@ -355,7 +355,7 @@ def parse_push_args(argv: Optional[Sequence[str]] = None, *, prog: Optional[str]
     parser.add_argument(
         "--bypass",
         action="store_true",
-        help="Skip commit-gate checks while keeping allow-list and refspec safety checks",
+        help="Skip commit-gate checks except the secret and permission scans; allow-list and refspec safety still apply",
     )
     target = parser.add_mutually_exclusive_group()
     target.add_argument(

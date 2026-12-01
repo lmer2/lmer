@@ -31,6 +31,8 @@ def test_doctor_host_mode_and_help(monkeypatch, capsys):
 
     # Clean host run without container errors when running in repo checkout
     monkeypatch.delenv("CLAUDE_CONTAINER", raising=False)
+    # Host mode even when the suite itself runs inside a session container.
+    monkeypatch.setattr(doctor, "CONTAINER_ENV_MARKER", REPO_ROOT / "tests" / "no-such-marker")
     monkeypatch.setenv("LMER_WORK_REPO_PATH", str(REPO_ROOT / "tests" / "no-such-work"))
     monkeypatch.setenv("LMER_DOCTOR_TASKDEF_DIR", str(REPO_ROOT / "tests" / "no-such-taskdef"))
     rc = lmer_main.main(["doctor", "-q"])

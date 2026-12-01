@@ -1,9 +1,9 @@
 # Spec & Rollout Plan — `#656`: Unified `lmer` CLI, Standalone Packaging & Gate Fixes
 
-- **Tracking issue**: [#656](https://git.20c.com/agents/global/-/work_items/656)
+- **Tracking issue**: #656
 - **Wave 1 bundled issues**: `#345`, `#378`, `#485`, `#178`, `#330`, `#411`, `#560` (Part 1), `#400`, `#742`
 - **Audiences**: `lmer` contributors, host operators (`pip install lmer` / `uv tool install lmer`), and agent sessions running inside containers or on the host.
-- **Status**: Approved by grizz (2026-11-30)
+- **Status**: Approved by the operator (2026-11-30)
 
 ---
 
@@ -13,7 +13,7 @@
 - **Container mode**: `lmer` running inside an `lmer` session container (`CLAUDE_CONTAINER=true` or `/etc/container-environment` exists).
 - **Developer mode**: Running from an editable `lmer` git checkout where `repo_root_path()` finds `pyproject.toml`.
 - **Installed mode**: Running from a built wheel (`pip install lmer` / `uv tool install lmer`) with no `/Agents/global` checkout.
-- **Lmer-configured repo** vs. **Stranger repo**: An `lmer`-configured repo is either `agents/global` itself or a repo carrying its own non-provisioned `AGENTS.md` / lmer config; a stranger repo is an external repo lacking lmer's `AGENTS.md`/`rules/` or `.pre-commit-config.yaml`.
+- **Lmer-configured repo** vs. **Stranger repo**: An `lmer`-configured repo is either the `lmer` repository itself or a repo carrying its own non-provisioned `AGENTS.md` / lmer config (`AGENTS.md`, `.lmer/`, `.lmer-provisioned-docs`; a bare `rules/` directory is not lmer config); a stranger repo is an external repo lacking lmer's `AGENTS.md`/`rules/` or `.pre-commit-config.yaml`.
 - **Quiet shim**: A thin legacy entry point (`[project.scripts]` or `bin/*`) forwarding to `lmer <group> <verb>` with zero stderr warning noise during the migration window.
 
 ---
@@ -22,14 +22,14 @@
 
 | ID | Topic | Decision | Source |
 | --- | --- | --- | --- |
-| **D1** | Session launch vs. subcommands | `lmer run <task> [target...]` is the canonical session launcher; `lmer <task> [target...]` stays as a fallback/compat shim for non-reserved task names during transition. | grizz (2026-11-30 Q1) |
-| **D2** | Command tree | Unified 32-command `lmer <group> <verb>` tree across `Core`, `Gate`, `Work & Schema`, `Forge`, `Session`, `Chat`, and hidden `Internal`. | grizz (2026-11-30 Q2) |
-| **D3** | Resource packaging | Keep top-level repo layout in git (`AGENTS.md`, `rules/`, `taskdef/`, `prompts/`, `agent-files/`, `hooks/`, `libexec/`, `lmer-docs/`), bundle into the wheel at build time, and resolve via one `lmer_cli.resources` helper (`LMER_RESOURCES_DIR` → dev checkout → installed wheel `importlib.resources`). | grizz (2026-11-30 Q3) |
-| **D4** | Shell scripts in `bin/` | Port all 7 shell tools (`target-{switch,exec,logs}`, `claude-status`, `chrome-agent-launch`, `lmer-reset`, `doctor`) to Python under `lmer`; keep only the 15-line `#!/bin/sh` `lmer-git-askpass` helper (resolved via `lmer_cli.resources` because `GIT_ASKPASS` takes no args). | grizz (2026-11-30 Q4) |
-| **D5** | Host vs. container & `.env` | One uniform `lmer` CLI everywhere. Outside containers, verbs needing operator config read only their scoped keys from `~/.lmer/.env` (`LMER_PUSH_ALLOW_LIST` for `lmer gate push` & `.git/hooks/pre-push`; `GITLAB_*`/`GITHUB_*` for `lmer gitlab`/`github`), exports win, `LMER_ENV_ISOLATED=1` honored. Inside containers, `~/.lmer/.env` is never consulted for push grants. | grizz (2026-11-30 Q5) |
-| **D6** | Shims & deprecation | Quiet shims through migration → stderr deprecation warnings in a follow-up release (never on `--json`, `statusline`, or `git-askpass`) → remove after a deprecation window. | grizz (2026-11-30 Q6) |
-| **D7** | Startup latency | Thin stdlib-only lazy dispatcher (`lmer_cli.main:main`) + import-isolation guard test; keep `ask_channel.bus`'s `requests` as-is (clean subcommand boundaries keep future Rust hot-path rewrites straightforward). | grizz (2026-11-30 Q7) |
-| **D8** | Scope & closures | Fold the 8 remaining gate-bypass fixes (`#345`, `#378`, `#485`, `#178`, `#330`, `#411`, `#560` Part 1, `#400`) + `#742` into Wave 1; verify & close the 6 already-landed issues (`#107`, `#165`, `#188`, `#196`, `#484`, `#568`) in Wave 0. | grizz (2026-11-30 Q8) |
+| **D1** | Session launch vs. subcommands | `lmer run <task> [target...]` is the canonical session launcher; `lmer <task> [target...]` stays as a fallback/compat shim for non-reserved task names during transition. | operator (2026-11-30 Q1) |
+| **D2** | Command tree | Unified 32-command `lmer <group> <verb>` tree across `Core`, `Gate`, `Work & Schema`, `Forge`, `Session`, `Chat`, and hidden `Internal`. | operator (2026-11-30 Q2) |
+| **D3** | Resource packaging | Keep top-level repo layout in git (`AGENTS.md`, `rules/`, `taskdef/`, `prompts/`, `agent-files/`, `hooks/`, `libexec/`, `lmer-docs/`), bundle into the wheel at build time, and resolve via one `lmer_cli.resources` helper (`LMER_RESOURCES_DIR` → dev checkout → installed wheel `importlib.resources`). | operator (2026-11-30 Q3) |
+| **D4** | Shell scripts in `bin/` | Port all 7 shell tools (`target-{switch,exec,logs}`, `claude-status`, `chrome-agent-launch`, `lmer-reset`, `doctor`) to Python under `lmer`; keep only the 15-line `#!/bin/sh` `lmer-git-askpass` helper (resolved via `lmer_cli.resources` because `GIT_ASKPASS` takes no args). | operator (2026-11-30 Q4) |
+| **D5** | Host vs. container & `.env` | One uniform `lmer` CLI everywhere. Outside containers, verbs needing operator config read only their scoped keys from `~/.lmer/.env` (`LMER_PUSH_ALLOW_LIST` for `lmer gate push` & `.git/hooks/pre-push`; `GITLAB_*`/`GITHUB_*` for `lmer gitlab`/`github`), exports win, `LMER_ENV_ISOLATED=1` honored. Inside containers, `~/.lmer/.env` is never consulted for push grants. | operator (2026-11-30 Q5) |
+| **D6** | Shims & deprecation | Quiet shims through migration → stderr deprecation warnings in a follow-up release (never on `--json`, `statusline`, or `git-askpass`) → remove after a deprecation window. | operator (2026-11-30 Q6) |
+| **D7** | Startup latency | Thin stdlib-only lazy dispatcher (`lmer_cli.main:main`) + import-isolation guard test; keep `ask_channel.bus`'s `requests` as-is (clean subcommand boundaries keep future Rust hot-path rewrites straightforward). | operator (2026-11-30 Q7) |
+| **D8** | Scope & closures | Fold the 8 remaining gate-bypass fixes (`#345`, `#378`, `#485`, `#178`, `#330`, `#411`, `#560` Part 1, `#400`) + `#742` into Wave 1; verify & close the 6 already-landed issues (`#107`, `#165`, `#188`, `#196`, `#484`, `#568`) in Wave 0. | operator (2026-11-30 Q8) |
 
 ---
 
@@ -95,15 +95,17 @@
 ### 4.3 Host vs. Container Split & Scoped `~/.lmer/.env` Fallback (**D5**)
 - `is_in_container()` detects `CLAUDE_CONTAINER == "true"` or `/etc/container-environment`.
 - `host_env_fallback(keys)` reads ONLY the caller's requested keys from `lmer_state_dir() / ".env"` when NOT in container and `LMER_ENV_ISOLATED` is unset/falsy, without overriding already-exported env vars or polluting `os.environ`.
-- Consumed by `lmer gate push` + `hooks/install.sh` `pre-push` (`LMER_PUSH_ALLOW_LIST`), and by `lmer gitlab` / `lmer github` (`GITLAB_*` / `GITHUB_*`).
+- Consumed by `lmer gate push` + `hooks/install.sh` `pre-push` (`LMER_PUSH_ALLOW_LIST`), and by `lmer gitlab` (`review`, `pipeline`) / `lmer github` (`GITLAB_*` / `GITHUB_*` / `GH_TOKEN*`).
+- The forge fallback is opted into at those CLI entry points only (`lmer_cli.tokens.enable_host_env_fallback()`). Other users of the shared token helpers (the platform daemon's MR-activity poller, the CI baseline) read the exported environment alone, so the daemon's `.env` model (#467) is unchanged. `LMER_*` keys are never taken from the file by the forge CLIs.
+- The state directory has no environment override (`host_env_fallback(state_dir=...)` is the test seam), and `LMER_ENV_ISOLATED` is parsed with the launcher's `get_bool_env`.
 
 ### 4.4 Wave 1 Gate-Bypass Fixes (`#345`, `#378`, `#485`, `#178`, `#330`, `#411`, `#560` Part 1, `#400`, `#742`)
 1. `#378`: `GateSystem.__init__` resolves `project_root` via `git rev-parse --show-toplevel` (falling back to `Path.cwd()` outside git repos).
 2. `#345` + `#485`: `check_documentation` enforces `AGENTS.md`/`rules/*` only for `lmer`-configured repos (`AGENTS.md` waiver respected), and `provision_documentation` unions `.lmer-provisioned-docs` instead of overwriting.
 3. `#178`: `check_tests` maps `pytest` exit `5` (`NO_TESTS_COLLECTED`) to `SKIPPED` when no Python project markers or `tests/**/*.py` exist.
 4. `#330` + `#411`: `check_precommit` returns `SKIPPED` when `.pre-commit-config.yaml` is absent (covers `gate check`, `gate commit`, and `gate push`).
-5. `#560` Part 1: `lmer gate push --bypass` skips commit-gate checks with a warning while strictly preserving `LMER_PUSH_ALLOW_LIST`, refspec safety, and `--force-with-lease` explicit operator approval.
-6. `#400`: `_SHELL_REFERENCE` recognizes parameter expansions (`${VAR:-...}`, etc.) and `$(...)` command substitutions without skipping literal secret format scans.
+5. `#560` Part 1: `lmer gate push --bypass` skips the working-tree commit-gate checks with a warning, but still runs the secret and permission scans (the last scan before data leaves the machine), and strictly preserves `LMER_PUSH_ALLOW_LIST`, refspec safety, and `--force-with-lease` explicit operator approval.
+6. `#400` (partial): the secret heuristic exempts whole-value parameter expansions whose substituted word is empty or itself an indirection (`${VAR}`, `${VAR:-}`, `${VAR:-$OTHER}`, `${VAR:+$OTHER}`, `${VAR:?msg}`) and `$(...)` command substitutions, without skipping literal secret format scans. A literal word (`${VAR:-SETME}`, `${VAR:+literal}`) stays flagged, and positional parameters (`$1`…`$9`) are not handled; those remain open on #400.
 7. `#742`: `venv_bootstrap._console_script_python` falls back past `#!/bin/sh` trampoline launchers to the owning venv's `python3`.
 
 ### 4.5 Shims & Deprecation Lifecycle (**D6**)
@@ -119,3 +121,4 @@
 - **Wave 2**: Wire remaining Python commands (`work`, `schema`, `gitlab`, `github`, `ctl`, `signal`, `ask`, `session`, `slack`, `matrix`, `internal supervisor|pipe`) + host `.env` forge tokens.
 - **Wave 3**: Port all 7 bash tools (`target-*`, `claude-status`, `chrome-agent-launch`, `lmer-reset`, `doctor`) + bundled `lmer-git-askpass`.
 - **Wave 4**: Migrate internal `/Agents/global` and legacy command references across `src/`, `hooks/`, `libexec/`, `taskdef/`, `agent-files/`, `rules/`, `AGENTS.md`, `Containerfile`, `docs/`, and tests; build standalone wheel & verify inside a clean venv without `/Agents/global`; push via `lmer gate push` and open single MR targeting `prep-release`.
+  - **Status in the first MR**: `src/`, `hooks/`, `rules/`, `AGENTS.md` and docs are migrated and the standalone wheel is verified. The `/Agents/global` and legacy command references in `taskdef/`, `agent-files/`, `libexec/` and `Containerfile` are deferred (the shims keep the old names working); they stay tracked on #656.

@@ -57,15 +57,48 @@ def _host_from_git_url(url: str) -> str | None:
     return host or None
 
 
-def _env_or_host_fallback(name: str) -> str | None:
-    """Read *name* from ``os.environ``, falling back to ``~/.lmer/.env`` only on host."""
-    if name in os.environ:
-        return os.environ.get(name)
-    # deferred: import cost — keeps lmer_cli.tokens stdlib-only until host .env fallback runs
+#: Key prefixes a forge CLI may read from ``~/.lmer/.env`` on the host (D5):
+#: ``GITLAB_*``, ``GITHUB_*`` and ``GH_TOKEN*``. Nothing else (``LMER_*``
+#: included) is ever taken from the file by these helpers.
+HOST_ENV_FALLBACK_PREFIXES = ("GITLAB_", "GITHUB_", "GH_TOKEN")
+
+#: ``None`` until a CLI boundary opts in with :func:`enable_host_env_fallback`;
+#: then the scoped values parsed from the file, read once per process. Library
+#: callers (the platform daemon's ``mr_activity``, the CI baseline) never opt
+#: in, so for them every lookup is ``os.environ`` only (#467 model unchanged).
+_host_env_fallback: dict[str, str] | None = None
+
+
+def enable_host_env_fallback() -> None:
+    """Opt this process into the scoped host ``~/.lmer/.env`` fallback (D5).
+
+    Called only at the CLI boundary of ``lmer gitlab`` / ``lmer github``
+    (``gitlab-review``, ``github-review``, ``gitlab pipeline``). Reads the file
+    once; exported variables still win at lookup time, and containers or
+    ``LMER_ENV_ISOLATED`` yield nothing. Calling it again re-reads the file.
+    """
+    global _host_env_fallback
+    # deferred: import cost — keeps lmer_cli.tokens stdlib-only for library callers
     from lmer_cli import env_sources
 
-    entry = env_sources.host_env_fallback((name,)).get(name)
-    return entry[0] if entry is not None else None
+    found = env_sources.host_env_fallback_prefixed(HOST_ENV_FALLBACK_PREFIXES)
+    _host_env_fallback = {key: value for key, (value, _src) in found.items()}
+
+
+def disable_host_env_fallback() -> None:
+    """Undo :func:`enable_host_env_fallback` (tests, long-lived embedders)."""
+    global _host_env_fallback
+    _host_env_fallback = None
+
+
+def _env_or_host_fallback(name: str) -> str | None:
+    """Read *name* from ``os.environ``; on a forge CLI that opted in, fall back
+    to its scoped ``~/.lmer/.env`` value (D5)."""
+    if name in os.environ:
+        return os.environ.get(name)
+    if _host_env_fallback is None:
+        return None
+    return _host_env_fallback.get(name)
 
 
 def _gitlab_token_issuing_host() -> str | None:

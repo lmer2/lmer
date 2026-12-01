@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 from lmer_cli import venv_bootstrap
 from lmer_cli.container.clone_and_exec import provision_documentation
-from lmer_cli.gates import CheckStatus, GateSystem
+from lmer_cli.gates import CheckResult, CheckStatus, GateSystem
 
 
 def test_issue_378_project_root_resolves_git_toplevel_from_subdirectory(tmp_path, monkeypatch):
@@ -24,6 +24,18 @@ def test_issue_378_project_root_resolves_git_toplevel_from_subdirectory(tmp_path
 
 def test_issue_345_stranger_repo_skips_agents_and_rules_requirement(tmp_path):
     (tmp_path / "README.md").write_text("# External project\n")
+    gate = GateSystem()
+    gate.project_root = tmp_path
+
+    result = gate.check_documentation()
+    assert result.status == CheckStatus.PASSED
+
+
+def test_issue_345_stranger_repo_with_non_lmer_rules_dir_is_not_opted_in(tmp_path):
+    """A ``rules/`` directory (alert rules, semgrep, firewall) is not lmer config."""
+    (tmp_path / "README.md").write_text("# External project\n")
+    (tmp_path / "rules").mkdir()
+    (tmp_path / "rules" / "alerts.yml").write_text("groups: []\n")
     gate = GateSystem()
     gate.project_root = tmp_path
 
@@ -96,6 +108,48 @@ def test_issue_330_411_missing_precommit_config_skips(tmp_path):
 
     result = gate.check_precommit()
     assert result.status == CheckStatus.SKIPPED
+
+
+def _bypass_gate(tmp_path, monkeypatch, secrets_status):
+    monkeypatch.setenv("LMER_PUSH_ALLOW_LIST", "git.example.com/group/proj|refs/heads/main")
+    gate = GateSystem()
+    gate.project_root = tmp_path
+    ran: list[str] = []
+
+    def fake_check(name, status):
+        def _check():
+            ran.append(name)
+            return CheckResult(name=name, status=status)
+        _check.__name__ = f"check_{name}"
+        return _check
+
+    monkeypatch.setattr(gate, "check_secrets", fake_check("secrets", secrets_status))
+    monkeypatch.setattr(gate, "check_permissions", fake_check("permissions", CheckStatus.PASSED))
+    monkeypatch.setattr(gate, "check_tests", fake_check("tests", CheckStatus.FAILED))
+    monkeypatch.setattr(gate, "check_documentation", fake_check("documentation", CheckStatus.FAILED))
+    monkeypatch.setattr(gate, "write_log_file", lambda path=None: None)
+
+    def fake_run_cmd(cmd, check=False):
+        if cmd[:3] == ["git", "remote", "get-url"]:
+            return 0, "git@git.example.com:group/proj.git\n", ""
+        return 1, "", ""
+
+    monkeypatch.setattr(gate, "run_command", fake_run_cmd)
+    return gate, ran
+
+
+def test_issue_560_push_bypass_still_runs_secret_and_permission_scans(tmp_path, monkeypatch):
+    gate, ran = _bypass_gate(tmp_path, monkeypatch, CheckStatus.PASSED)
+
+    assert gate.run_push_gate(ref="refs/heads/main", remote="origin", bypass=True) is True
+    assert ran == ["secrets", "permissions"]
+
+
+def test_issue_560_push_bypass_blocks_on_secret_finding(tmp_path, monkeypatch):
+    gate, ran = _bypass_gate(tmp_path, monkeypatch, CheckStatus.FAILED)
+
+    assert gate.run_push_gate(ref="refs/heads/main", remote="origin", bypass=True) is False
+    assert ran == ["secrets", "permissions"]
 
 
 def test_issue_560_push_bypass_skips_commit_gate_only(tmp_path, monkeypatch, capsys):

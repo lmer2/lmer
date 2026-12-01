@@ -5,6 +5,18 @@ then pushes. Without a target option it keeps the current-branch push and
 upstream tracking behavior. `--tag NAME`, `--ref REFSPEC`, and
 `--remote NAME` retain their existing meanings.
 
+## Skipping the commit-gate checks with `--bypass`
+
+`gate-push --bypass` (or `lmer gate push --bypass`) skips the working-tree
+commit-gate checks, such as staged files, documentation, code quality,
+pre-commit and the test suite, which describe the checkout rather than the
+commits being pushed. Two checks still run and still block the push: the
+secret scan and the file-permission scan. The push is the last scan before
+data leaves the machine, so a bypassed commit or a red suite cannot publish a
+credential. Allow-list and refspec safety are enforced exactly as without the
+flag. `--bypass` is an operator's escape hatch, not a way past a failing gate:
+an agent uses it only when the operator asked for it.
+
 ## A rebased branch
 
 First obtain explicit human operator permission for the scoped history rewrite.

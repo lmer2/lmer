@@ -247,10 +247,12 @@ def builtin_taskdef_root():
     agents_global = Path("/Agents/global")
     sibling_root = Path(__file__).resolve().parent.parent
 
-    if lmer_global.exists():
-        base_path = lmer_global
-    elif resources_override and Path(resources_override).is_dir():
+    # LMER_RESOURCES_DIR is an explicit override and wins everywhere it is
+    # read (lmer_cli.resources, the rgr hooks), so it comes first here too.
+    if resources_override and Path(resources_override).is_dir():
         base_path = Path(resources_override)
+    elif lmer_global.exists():
+        base_path = lmer_global
     elif agents_global.exists():
         base_path = agents_global
     elif (sibling_root / "taskdef").is_dir():

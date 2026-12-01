@@ -76,7 +76,6 @@ def _is_lmer_configured(root: Path) -> bool:
         or (root / "AGENTS.md").exists()
         or (root / ".lmer-provisioned-docs").exists()
         or (root / ".lmer").is_dir()
-        or (root / "rules").is_dir()
     )
 
 
@@ -127,10 +126,13 @@ def _is_shell_indirection(value: str) -> bool:
         match = _SHELL_PARAM_OP.match(value[2:-1])
         if match:
             _name, op, rhs = match.groups()
-            if op in (":?", "?", ":+", "+"):
+            if op in (":?", "?"):
+                # The word is an error message, never the assigned value.
                 return True
-            if op in (":-", "-"):
-                return rhs == "" or _is_shell_indirection(rhs)
+            # ``:-``/``-`` substitute the word when VAR is unset and
+            # ``:+``/``+`` when it is set: either way the word can become the
+            # value, so it must itself be empty or an indirection.
+            return rhs == "" or _is_shell_indirection(rhs)
     return False
 
 
@@ -3000,12 +3002,30 @@ class GateSystem:
 
         # Run commit gate checks first unless --bypass was requested (#560).
         if bypass:
-            print(
-                f"{Colors.YELLOW}⚠️  --bypass: skipping commit-gate checks "
-                f"(allow-list & refspec safety still enforced){Colors.NC}"
-            )
-            return True
+            return self._run_bypass_push_checks()
         return self.run_commit_gate()
+
+    def _run_bypass_push_checks(self) -> bool:
+        """The checks ``gate push --bypass`` still runs (#560, MR !522 review).
+
+        ``--bypass`` skips the working-tree commit-gate checks (staged files,
+        documentation, code quality, tests, ...), but this is the last scan
+        before data leaves the machine, so the secret and permission scans
+        always run and still block the push.
+        """
+        print(
+            f"{Colors.YELLOW}⚠️  --bypass: skipping commit-gate checks except the "
+            f"secret and permission scans (allow-list & refspec safety still "
+            f"enforced){Colors.NC}"
+        )
+        for check in (self.check_secrets, self.check_permissions):
+            print(f"Running {check.__name__.replace('check_', '').replace('_', ' ').title()}...")
+            self.results.append(check())
+        log_path = self.write_log_file()
+        passed = self.print_results()
+        if log_path is not None:
+            print(f"\n{Colors.CYAN}📝 Full check log written to: {log_path}{Colors.NC}")
+        return passed
 
 
 def commit_gate(verbose: bool = False, debug: bool = False,

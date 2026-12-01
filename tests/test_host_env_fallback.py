@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import subprocess
 
-from lmer_cli import env_sources, push_allow
+from lmer_cli import env_sources, push_allow, runtime
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -29,7 +29,7 @@ def test_host_env_fallback_reads_only_requested_keys_without_mutating_environ(tm
     monkeypatch.delenv("LMER_PUSH_ALLOW_LIST", raising=False)
     monkeypatch.delenv("LMER_ENV_ISOLATED", raising=False)
     monkeypatch.delenv("CLAUDE_CONTAINER", raising=False)
-    monkeypatch.setenv("LMER_STATE_DIR", str(state))
+    monkeypatch.setattr(runtime, "_LMER_STATE_DIR", state)
     monkeypatch.setattr(env_sources, "CONTAINER_ENV_MARKER", tmp_path / "no-container")
 
     found = env_sources.host_env_fallback(("LMER_PUSH_ALLOW_LIST", "MISSING_KEY"))
@@ -45,7 +45,7 @@ def test_exported_empty_string_prevents_host_env_fallback(tmp_path, monkeypatch)
     state.mkdir()
     (state / ".env").write_text("LMER_PUSH_ALLOW_LIST=group/proj\n", encoding="utf-8")
     monkeypatch.setenv("LMER_PUSH_ALLOW_LIST", "")
-    monkeypatch.setenv("LMER_STATE_DIR", str(state))
+    monkeypatch.setattr(runtime, "_LMER_STATE_DIR", state)
     monkeypatch.delenv("LMER_ENV_ISOLATED", raising=False)
     monkeypatch.delenv("CLAUDE_CONTAINER", raising=False)
     monkeypatch.setattr(env_sources, "CONTAINER_ENV_MARKER", tmp_path / "no-container")
@@ -61,7 +61,7 @@ def test_container_and_isolated_block_host_env_fallback(tmp_path, monkeypatch):
     state.mkdir()
     (state / ".env").write_text("LMER_PUSH_ALLOW_LIST=group/proj\n", encoding="utf-8")
     monkeypatch.delenv("LMER_PUSH_ALLOW_LIST", raising=False)
-    monkeypatch.setenv("LMER_STATE_DIR", str(state))
+    monkeypatch.setattr(runtime, "_LMER_STATE_DIR", state)
 
     # Isolated
     monkeypatch.setenv("LMER_ENV_ISOLATED", "1")
@@ -86,17 +86,17 @@ def test_push_allow_source_uses_host_env_file_with_attribution(tmp_path, monkeyp
     state = tmp_path / ".lmer"
     state.mkdir()
     (state / ".env").write_text(
-        'LMER_PUSH_ALLOW_LIST="git.20c.com/agents/global|refs/heads/feat/*"\n',
+        'LMER_PUSH_ALLOW_LIST="gitlab.example.com/group/project|refs/heads/feat/*"\n',
         encoding="utf-8",
     )
     monkeypatch.delenv("LMER_PUSH_ALLOW_LIST", raising=False)
     monkeypatch.delenv("LMER_ENV_ISOLATED", raising=False)
     monkeypatch.delenv("CLAUDE_CONTAINER", raising=False)
-    monkeypatch.setenv("LMER_STATE_DIR", str(state))
+    monkeypatch.setattr(runtime, "_LMER_STATE_DIR", state)
     monkeypatch.setattr(env_sources, "CONTAINER_ENV_MARKER", tmp_path / "no-container")
 
     entries, source = push_allow.env_allow_source()
-    assert entries == ["git.20c.com/agents/global|refs/heads/feat/*"]
+    assert entries == ["gitlab.example.com/group/project|refs/heads/feat/*"]
     assert source == f"{state / '.env'} (LMER_PUSH_ALLOW_LIST)"
 
 
@@ -108,19 +108,19 @@ def test_pre_push_hook_host_env_fallback_parity(tmp_path):
     hook = tmp_path / "pre-push"
     hook.write_text(_extract_pre_push_hook(), encoding="utf-8")
     hook.chmod(0o755)
-    state = tmp_path / "state"
+    state = tmp_path / ".lmer"
     state.mkdir()
     (state / ".env").write_text(
-        'export LMER_PUSH_ALLOW_LIST="git.20c.com/agents/global|refs/heads/feat/*"\n',
+        'export LMER_PUSH_ALLOW_LIST="gitlab.example.com/group/project|refs/heads/feat/*"\n',
         encoding="utf-8",
     )
 
-    base_env = {"PATH": "/usr/bin:/bin", "LMER_STATE_DIR": str(state), "HOME": str(tmp_path)}
+    base_env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
     stdin_payload = "refs/heads/feat/x abcdef1 refs/heads/feat/x 0000000\n"
 
     # Host mode: allowed from ~/.lmer/.env
     ok = subprocess.run(
-        ["sh", str(hook), "origin", "git@git.20c.com:agents/global.git"],
+        ["sh", str(hook), "origin", "git@gitlab.example.com:group/project.git"],
         input=stdin_payload,
         text=True,
         capture_output=True,
@@ -129,9 +129,33 @@ def test_pre_push_hook_host_env_fallback_parity(tmp_path):
     )
     assert ok.returncode == 0, ok.stderr
 
+    # A state-dir environment variable is not honoured: the file is ~/.lmer/.env.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    redirected = subprocess.run(
+        ["sh", str(hook), "origin", "git@gitlab.example.com:group/project.git"],
+        input=stdin_payload,
+        text=True,
+        capture_output=True,
+        env={**base_env, "HOME": str(elsewhere), "LMER_STATE_DIR": str(state)},
+        check=False,
+    )
+    assert redirected.returncode != 0
+
+    # "on" is not a truthy spelling for LMER_ENV_ISOLATED (matches get_bool_env).
+    not_isolated = subprocess.run(
+        ["sh", str(hook), "origin", "git@gitlab.example.com:group/project.git"],
+        input=stdin_payload,
+        text=True,
+        capture_output=True,
+        env={**base_env, "LMER_ENV_ISOLATED": "on"},
+        check=False,
+    )
+    assert not_isolated.returncode == 0, not_isolated.stderr
+
     # Isolated mode: blocked
     isolated = subprocess.run(
-        ["sh", str(hook), "origin", "git@git.20c.com:agents/global.git"],
+        ["sh", str(hook), "origin", "git@gitlab.example.com:group/project.git"],
         input=stdin_payload,
         text=True,
         capture_output=True,
@@ -142,7 +166,7 @@ def test_pre_push_hook_host_env_fallback_parity(tmp_path):
 
     # Explicit empty export wins: blocked
     empty_export = subprocess.run(
-        ["sh", str(hook), "origin", "git@git.20c.com:agents/global.git"],
+        ["sh", str(hook), "origin", "git@gitlab.example.com:group/project.git"],
         input=stdin_payload,
         text=True,
         capture_output=True,
@@ -153,7 +177,7 @@ def test_pre_push_hook_host_env_fallback_parity(tmp_path):
 
     # Container env blocks host fallback
     in_container = subprocess.run(
-        ["sh", str(hook), "origin", "git@git.20c.com:agents/global.git"],
+        ["sh", str(hook), "origin", "git@gitlab.example.com:group/project.git"],
         input=stdin_payload,
         text=True,
         capture_output=True,
@@ -171,11 +195,11 @@ def test_ordinary_push_forwards_host_allow_list_to_child_only(tmp_path, monkeypa
 
     state = tmp_path / ".lmer"
     state.mkdir()
-    (state / ".env").write_text("LMER_PUSH_ALLOW_LIST=git.20c.com\n", encoding="utf-8")
+    (state / ".env").write_text("LMER_PUSH_ALLOW_LIST=gitlab.example.com\n", encoding="utf-8")
     monkeypatch.delenv("LMER_PUSH_ALLOW_LIST", raising=False)
     monkeypatch.delenv("LMER_ENV_ISOLATED", raising=False)
     monkeypatch.delenv("CLAUDE_CONTAINER", raising=False)
-    monkeypatch.setenv("LMER_STATE_DIR", str(state))
+    monkeypatch.setattr(runtime, "_LMER_STATE_DIR", state)
     monkeypatch.setattr(env_sources, "CONTAINER_ENV_MARKER", tmp_path / "no-container")
 
     calls = []
@@ -192,7 +216,7 @@ def test_ordinary_push_forwards_host_allow_list_to_child_only(tmp_path, monkeypa
     assert "LMER_PUSH_ALLOW_LIST" not in os.environ
     push_calls = [k for cmd, k in calls if cmd[:2] == ["git", "push"]]
     assert len(push_calls) == 1
-    assert push_calls[0]["env"]["LMER_PUSH_ALLOW_LIST"] == "git.20c.com"
+    assert push_calls[0]["env"]["LMER_PUSH_ALLOW_LIST"] == "gitlab.example.com"
 
     # Explicit empty export or isolated mode must not forward ~/.lmer/.env.
     monkeypatch.setenv("LMER_ENV_ISOLATED", "1")
@@ -200,3 +224,40 @@ def test_ordinary_push_forwards_host_allow_list_to_child_only(tmp_path, monkeypa
     base = {"GIT_TERMINAL_PROMPT": "0", "LMER_PUSH_ALLOW_LIST": ""}
     monkeypatch.delenv("LMER_ENV_ISOLATED", raising=False)
     assert gate_cli._push_child_env(base) is base
+
+
+def test_state_dir_environment_variable_is_not_honoured(tmp_path, monkeypatch):
+    """``LMER_STATE_DIR`` is not a user knob: the fallback reads runtime's state dir."""
+    real = tmp_path / ".lmer"
+    real.mkdir()
+    (real / ".env").write_text("LMER_PUSH_ALLOW_LIST=from-runtime\n", encoding="utf-8")
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    (decoy / ".env").write_text("LMER_PUSH_ALLOW_LIST=from-decoy\n", encoding="utf-8")
+    monkeypatch.delenv("LMER_PUSH_ALLOW_LIST", raising=False)
+    monkeypatch.delenv("LMER_ENV_ISOLATED", raising=False)
+    monkeypatch.delenv("CLAUDE_CONTAINER", raising=False)
+    monkeypatch.setenv("LMER_STATE_DIR", str(decoy))
+    monkeypatch.setattr(runtime, "_LMER_STATE_DIR", real)
+    monkeypatch.setattr(env_sources, "CONTAINER_ENV_MARKER", tmp_path / "no-container")
+
+    found = env_sources.host_env_fallback(("LMER_PUSH_ALLOW_LIST",))
+    assert found["LMER_PUSH_ALLOW_LIST"][0] == "from-runtime"
+
+
+def test_env_isolated_uses_launcher_boolean_parsing(tmp_path, monkeypatch):
+    """``LMER_ENV_ISOLATED`` parses like ``get_bool_env``: ``on`` is not truthy."""
+    state = tmp_path / ".lmer"
+    state.mkdir()
+    (state / ".env").write_text("LMER_PUSH_ALLOW_LIST=group/proj\n", encoding="utf-8")
+    monkeypatch.delenv("LMER_PUSH_ALLOW_LIST", raising=False)
+    monkeypatch.delenv("CLAUDE_CONTAINER", raising=False)
+    monkeypatch.setattr(runtime, "_LMER_STATE_DIR", state)
+    monkeypatch.setattr(env_sources, "CONTAINER_ENV_MARKER", tmp_path / "no-container")
+
+    for value in ("on", "0", "false", "no"):
+        monkeypatch.setenv("LMER_ENV_ISOLATED", value)
+        assert "LMER_PUSH_ALLOW_LIST" in env_sources.host_env_fallback(("LMER_PUSH_ALLOW_LIST",)), value
+    for value in ("1", "TRUE", "yes"):
+        monkeypatch.setenv("LMER_ENV_ISOLATED", value)
+        assert env_sources.host_env_fallback(("LMER_PUSH_ALLOW_LIST",)) == {}, value

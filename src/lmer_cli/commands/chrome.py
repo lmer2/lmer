@@ -93,10 +93,14 @@ def _instance_pid(registry_path: Path, name: str) -> Optional[int]:
 def launch_main(argv: Optional[Sequence[str]] = None) -> int:
     """Launch ``chrome-agent`` and record its identity in the session ledger (#410)."""
     args = list(sys.argv[1:] if argv is None else argv)
+    # Capture stdout only, as the bash wrapper's ``out="$(chrome-agent launch)"``
+    # did. stderr stays inherited and live: a browser that inherits a piped
+    # stderr and stays up would hold the pipe open, and run() would block
+    # until that browser exited (MR !522 review).
     try:
         proc = subprocess.run(
             ["chrome-agent", "launch", *args],
-            capture_output=True,
+            stdout=subprocess.PIPE,
             text=True,
             check=False,
         )
@@ -106,8 +110,6 @@ def launch_main(argv: Optional[Sequence[str]] = None) -> int:
 
     if proc.stdout:
         print(proc.stdout.rstrip("\n"))
-    if proc.stderr:
-        sys.stderr.write(proc.stderr)
     if proc.returncode != 0:
         return proc.returncode
 

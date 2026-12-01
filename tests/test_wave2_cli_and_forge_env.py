@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 from github_reviewer import cli as gh_cli
 from gitlab_reviewer.client import GitLabClient
-from lmer_cli import env_sources, gitlab_pipeline, main as lmer_main, tokens
+from lmer_cli import env_sources, gitlab_pipeline, main as lmer_main, runtime, tokens
 
 
 def _configure_host_env_file(tmp_path: Path, monkeypatch, content: str) -> Path:
@@ -16,7 +16,7 @@ def _configure_host_env_file(tmp_path: Path, monkeypatch, content: str) -> Path:
     state.mkdir()
     env_file = state / ".env"
     env_file.write_text(content, encoding="utf-8")
-    monkeypatch.setenv("LMER_STATE_DIR", str(state))
+    monkeypatch.setattr(runtime, "_LMER_STATE_DIR", state)
     monkeypatch.delenv("LMER_ENV_ISOLATED", raising=False)
     monkeypatch.delenv("CLAUDE_CONTAINER", raising=False)
     monkeypatch.setattr(env_sources, "CONTAINER_ENV_MARKER", tmp_path / "no-container")
@@ -35,6 +35,12 @@ def test_gitlab_client_and_tokens_use_host_env_fallback_without_mutating_environ
     for var in ("GITLAB_HOST", "GITLAB_TOKEN_git_example_com", "GITLAB_TOKEN", "LMER_GITLAB_TOKEN_HOST"):
         monkeypatch.delenv(var, raising=False)
 
+    # Library use (the platform daemon, the CI baseline) never reads the file.
+    assert tokens._env_or_host_fallback("GITLAB_HOST") is None
+    assert tokens._get_gitlab_token("git.example.com") is None
+
+    # The forge CLI boundary opts in (D5).
+    tokens.enable_host_env_fallback()
     client = GitLabClient()
     assert client.host == "git.example.com"
     assert client.token == "glpat-host-specific"
@@ -48,11 +54,18 @@ def test_tokens_scoping_preserved_across_host_env_fallback(tmp_path, monkeypatch
         monkeypatch,
         "GITLAB_TOKEN=glpat-generic-only\n"
         "LMER_GITLAB_TOKEN_HOST=git.allowed.com\n"
+        "LMER_WORK_REPO=https://git.allowed.com/group/work.git\n"
         "GH_TOKEN_github_com=ghp-host-token\n",
     )
     for var in ("GITLAB_TOKEN", "LMER_GITLAB_TOKEN_HOST", "LMER_WORK_REPO", "GH_TOKEN_github_com", "GH_TOKEN", "GITHUB_TOKEN"):
         monkeypatch.delenv(var, raising=False)
+    tokens.enable_host_env_fallback()
 
+    # LMER_* keys are outside D5's scope: the file's issuing host is not read,
+    # so the generic token stays refused for every host.
+    assert tokens._get_gitlab_token("git.allowed.com") is None
+
+    monkeypatch.setenv("LMER_GITLAB_TOKEN_HOST", "git.allowed.com")
     assert tokens._get_gitlab_token("git.allowed.com") == "glpat-generic-only"
     assert tokens._get_gitlab_token("git.other.com") is None
     assert gh_cli._resolve_token("github.com") == "ghp-host-token"
@@ -70,6 +83,7 @@ def test_github_and_pipeline_respect_container_isolation_and_empty_export(tmp_pa
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GITLAB_HOST", raising=False)
+    tokens.enable_host_env_fallback()
 
     assert gh_cli._resolve_token("github.com") == "ghp-fallback-primary"
 
@@ -83,12 +97,14 @@ def test_github_and_pipeline_respect_container_isolation_and_empty_export(tmp_pa
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.setenv("LMER_ENV_ISOLATED", "1")
+    tokens.enable_host_env_fallback()
     assert gh_cli._resolve_token("github.com") is None
     assert tokens._env_or_host_fallback("GITLAB_HOST") is None
 
     # Container blocks host fallback
     monkeypatch.delenv("LMER_ENV_ISOLATED", raising=False)
     monkeypatch.setenv("CLAUDE_CONTAINER", "true")
+    tokens.enable_host_env_fallback()
     assert gh_cli._resolve_token("github.com") is None
     assert tokens._get_gitlab_token("git.example.com") is None
 
@@ -109,7 +125,7 @@ def test_gitlab_pipeline_main_uses_host_env_fallback(tmp_path, monkeypatch, caps
     mock_client.get_jobs.return_value = []
 
     with patch.object(gitlab_pipeline, "GitLabPipelineClient", return_value=mock_client) as cls:
-        rc = lmer_main.main(["gitlab", "pipeline", "agents/global", "42", "--expect-status", "success"])
+        rc = lmer_main.main(["gitlab", "pipeline", "group/project", "42", "--expect-status", "success"])
     assert rc == 0
     cls.assert_called_once_with("git.example.com", "glpat-pipeline-test")
     assert "Pipeline 42: success" in capsys.readouterr().out

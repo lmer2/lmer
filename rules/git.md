@@ -112,6 +112,13 @@ gate-push --tag v1.2.3                  # refs/tags/v1.2.3 -> origin
 gate-push --tag v1.2.3 --remote github  # same tag -> the GitHub mirror remote
 ```
 
+**Skipping commit-gate checks on push (`--bypass`)**:
+`gate-push --bypass` skips the working-tree commit-gate checks (tests,
+documentation, code quality, staged files) but still runs the secret and
+permission scans, and the allow-list and refspec checks, before anything is
+pushed. Use it only when the operator asked for it; it is never a way past a
+failing gate. See [docs/GATE-PUSH.md](../docs/GATE-PUSH.md).
+
 **Publishing an authorized rebased branch**:
 First obtain explicit human operator permission for the specific history
 rewrite. Only then set the approval variable for that command and use an

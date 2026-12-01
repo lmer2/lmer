@@ -572,10 +572,10 @@ ref_allowed() {
         fi
         _isolated=0
         case "${LMER_ENV_ISOLATED:-}" in
-            1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) _isolated=1 ;;
+            1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]) _isolated=1 ;;
         esac
         if [ "$_in_container" = "0" ] && [ "$_isolated" = "0" ]; then
-            _env_file="${LMER_STATE_DIR:-${HOME:-}/.lmer}/.env"
+            _env_file="${HOME:-}/.lmer/.env"
             if [ -r "$_env_file" ]; then
                 while IFS= read -r _line || [ -n "$_line" ]; do
                     case "$_line" in
