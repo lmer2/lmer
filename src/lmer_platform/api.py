@@ -103,6 +103,7 @@ from . import authority
 from . import checkin
 from . import comms
 from . import connectors
+from . import harness_auth
 from . import lifecycle
 from . import load
 from . import state_flight
@@ -2828,6 +2829,7 @@ def create_app(
     *,
     state_builder: Optional[Callable[..., dict]] = None,
     ingress: Optional[Ingress] = None,
+    harness_auth_manager: Optional[harness_auth.HarnessAuthManager] = None,
 ):
     """Build the FastAPI app.
 
@@ -2865,6 +2867,7 @@ def create_app(
     in_flight = load.InFlight()
     monitor = load.LoopMonitor(in_flight)
     flights = state_flight.StateFlights()
+    auth_manager = harness_auth_manager or harness_auth.HarnessAuthManager()
 
     if builder is build_state:
         # Pulled per request by the route, never inside a shared build: the
@@ -2899,6 +2902,7 @@ def create_app(
             else:
                 yield
         finally:
+            auth_manager.shutdown()
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
@@ -2950,6 +2954,13 @@ def create_app(
     @app.exception_handler(TimeRefusal)
     async def time_refusal(_request, exc):
         return JSONResponse(status_code=exc.status, content={"detail": exc.detail})
+
+    @app.exception_handler(harness_auth.HarnessAuthError)
+    async def harness_auth_error(_request, exc):
+        return JSONResponse(
+            status_code=exc.status,
+            content={"detail": {"code": exc.code, "message": str(exc)}},
+        )
     mention_settings = ingress.settings if ingress else MentionSettings.from_env()
     ingress_status = ingress or Ingress(mention_settings)
 
@@ -3426,6 +3437,12 @@ def create_app(
             "  PUT  /api/projects/{workspace_id}/channel-routes  replace its {channels}\n"
             "  DELETE /api/channel-routes?channel=  drop one route, archived holders included\n"
             "  GET|POST /api/settings      fleet assistant capacity\n"
+            "  GET  /api/harness-auth      per-harness login status (no tokens)\n"
+            "  POST /api/harness-auth/{harness}/start  begin interactive login flow\n"
+            "  GET  /api/harness-auth/{harness}/flows/{flow_id}  poll login flow state\n"
+            "  POST /api/harness-auth/{harness}/flows/{flow_id}/code  submit OOB code\n"
+            "  DELETE /api/harness-auth/{harness}/flows/{flow_id}  cancel login flow\n"
+            "  POST /api/harness-auth/{harness}/logout  clear platform-managed login\n"
             "  POST /api/runs/move         inactive run: assign/transfer to destination_id,\n"
             "                               with workspace_id and home_revision\n"
             "  GET  /api/project-context   explicit source_workspace_id excerpt\n"
@@ -4151,6 +4168,73 @@ def create_app(
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
             _write_assistant_settings({key: value for key, value in body.items() if key != "fleet_groups"}, changes)
             return platform_settings()
+
+    def _harness_auth_operator_only(caller: Caller) -> None:
+        # In the handler, not only in project_api.resolve_binding: that refusal
+        # runs only in projects mode, and a login saved here becomes the
+        # credential every session on the host runs under — so an assistant
+        # (prompt-injectable) or connector credential must never reach it.
+        if caller.kind != CALLER_OPERATOR:
+            raise harness_auth.HarnessAuthError(
+                403,
+                "operator_only",
+                "Managing harness accounts is for the operator; this credential cannot use it.",
+            )
+
+    @app.get("/api/harness-auth", dependencies=guard)
+    def list_harness_auth(caller: Caller = Depends(require_secret)) -> dict:
+        _harness_auth_operator_only(caller)
+        return {"harnesses": auth_manager.list_statuses()}
+
+    @app.post("/api/harness-auth/{harness}/start", dependencies=guard)
+    def start_harness_auth(
+        harness: str,
+        body: Optional[dict] = Body(default=None),
+        caller: Caller = Depends(require_secret),
+    ) -> dict:
+        _harness_auth_operator_only(caller)
+        payload = body if isinstance(body, dict) else {}
+        mode = payload.get("mode", "auto")
+        if not isinstance(mode, str):
+            raise harness_auth.HarnessAuthError(
+                400, "invalid_mode", "mode must be a string."
+            )
+        return auth_manager.start_flow(harness, mode=mode)
+
+    @app.get("/api/harness-auth/{harness}/flows/{flow_id}", dependencies=guard)
+    def get_harness_auth_flow(
+        harness: str, flow_id: str, caller: Caller = Depends(require_secret)
+    ) -> dict:
+        _harness_auth_operator_only(caller)
+        return auth_manager.get_flow(harness, flow_id)
+
+    @app.post("/api/harness-auth/{harness}/flows/{flow_id}/code", dependencies=guard)
+    def submit_harness_auth_code(
+        harness: str,
+        flow_id: str,
+        body: dict = Body(...),
+        caller: Caller = Depends(require_secret),
+    ) -> dict:
+        _harness_auth_operator_only(caller)
+        if not isinstance(body, dict):
+            raise harness_auth.HarnessAuthError(
+                400, "invalid_code", "Request body must be a JSON object."
+            )
+        return auth_manager.submit_code(harness, flow_id, body.get("code"))
+
+    @app.delete("/api/harness-auth/{harness}/flows/{flow_id}", dependencies=guard)
+    def cancel_harness_auth_flow(
+        harness: str, flow_id: str, caller: Caller = Depends(require_secret)
+    ) -> dict:
+        _harness_auth_operator_only(caller)
+        return auth_manager.cancel_flow(harness, flow_id)
+
+    @app.post("/api/harness-auth/{harness}/logout", dependencies=guard)
+    def logout_harness_auth(
+        harness: str, caller: Caller = Depends(require_secret)
+    ) -> dict:
+        _harness_auth_operator_only(caller)
+        return auth_manager.logout(harness)
 
     async def _request_state(request: Request):
         # async so it costs no pool thread: /api/health must not need one.

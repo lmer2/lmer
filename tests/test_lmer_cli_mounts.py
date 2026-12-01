@@ -626,6 +626,37 @@ class TestStagedCredentialMounts:
         assert "🔑 User harness acme: mounting ~/.acme/auth.json (rw)" in out
         assert CONTAINER_MOUNT_STAGING_DIR not in out
 
+    def test_built_in_platform_auth_takes_precedence_and_falls_back(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        host_token = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        host_token.parent.mkdir(parents=True)
+        host_token.write_text('{"token":"host"}')
+        platform_token = (
+            home / ".lmer" / "harness-auth" / "agy" / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        )
+        platform_token.parent.mkdir(parents=True)
+        platform_token.write_text('{"token":"platform"}')
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+        to_mount, skipped = plan_credential_mounts(HARNESSES["agy"])
+        assert skipped == []
+        matched = [
+            m for m in to_mount if m.host_path == ".gemini/antigravity-cli/antigravity-oauth-token"
+        ]
+        assert len(matched) == 1
+        assert matched[0].host_file == platform_token
+        assert matched[0].container_path == "/home/developer/.gemini/antigravity-cli/antigravity-oauth-token.host"
+
+        platform_token.unlink()
+        to_mount_fallback, _ = plan_credential_mounts(HARNESSES["agy"])
+        matched_fallback = [
+            m
+            for m in to_mount_fallback
+            if m.host_path == ".gemini/antigravity-cli/antigravity-oauth-token"
+        ]
+        assert len(matched_fallback) == 1
+        assert matched_fallback[0].host_file == host_token
+
 
 class TestMountLinkFormatting:
     """The LMER_MOUNT_LINKS value: what the entrypoint linker parses."""

@@ -41,6 +41,7 @@ SUITES = [
     "tests/DocumentViewer.test.js",
     "tests/FleetOrder.test.js",
     "tests/ForgetCompleted.test.js",
+    "tests/HarnessAuthSettings.test.js",
     "tests/OperatorChat.test.js",
     "tests/OperatorTasks.test.js",
     "tests/PrivateSend.test.js",

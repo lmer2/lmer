@@ -179,6 +179,42 @@ export function setPlatformSettings(changes) {
   return request('api/settings', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(changes) })
 }
 
+export function fetchHarnessAuth() {
+  return request('api/harness-auth')
+}
+
+export function startHarnessAuth(harness, { mode } = {}) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/start`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(mode ? { mode } : {}),
+  })
+}
+
+export function fetchHarnessAuthFlow(harness, flowId) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/flows/${encodeURIComponent(flowId)}`)
+}
+
+export function submitHarnessAuthCode(harness, flowId, code) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/flows/${encodeURIComponent(flowId)}/code`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ code }),
+  })
+}
+
+export function cancelHarnessAuthFlow(harness, flowId) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/flows/${encodeURIComponent(flowId)}`, {
+    method: 'DELETE',
+  })
+}
+
+export function logoutHarnessAuth(harness) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/logout`, {
+    method: 'POST',
+  })
+}
+
 export function fetchConversationRequests(workspaceId) {
   return request(workspacePath('api/assistant/requests', workspaceId))
 }

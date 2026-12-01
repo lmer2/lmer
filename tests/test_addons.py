@@ -404,6 +404,10 @@ class TestCliVariantAndAddonFlags:
             {
                 "LMER_IMAGE": "lmer-test-image:latest",
                 "LMER_WORK_REPO": "https://github.com/owner/work.git",
+                "GOOGLE_CLOUD_PROJECT": "proj-123",
+                "GOOGLE_CLOUD_QUOTA_PROJECT": "quota-123",
+                "GOOGLE_CLOUD_LOCATION": "us-central1",
+                "GOOGLE_GEMINI_BASE_URL": "https://gemini.example.test",
             },
         ):
             for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"):
@@ -420,6 +424,12 @@ class TestCliVariantAndAddonFlags:
 
         assert rc == 0
         assert captured_env["GEMINI_API_KEY"] == "from-dotenv-secret"
+        assert captured_env["GOOGLE_CLOUD_PROJECT"] == "proj-123"
+        assert captured_env["GOOGLE_CLOUD_QUOTA_PROJECT"] == "quota-123"
+        assert captured_env["GOOGLE_CLOUD_LOCATION"] == "us-central1"
+        assert captured_env["GOOGLE_GEMINI_BASE_URL"] == "https://gemini.example.test"
+        assert captured_env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+        assert captured_env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
         assert captured_env["LMER_HARNESS"] == "agy"
         assert captured_env["LMER_ACTIVE_ADDONS"] == "agy"
         assert captured_env["LMER_IMAGE_VARIANT"] == "base"
@@ -459,6 +469,10 @@ class TestCliVariantAndAddonFlags:
                 "GEMINI_API_KEY": "host-gemini-secret",
                 "GOOGLE_API_KEY": "host-google-secret",
                 "AGY_ADC_AUTH": "true",
+                "GOOGLE_CLOUD_PROJECT": "proj-123",
+                "GOOGLE_CLOUD_QUOTA_PROJECT": "quota-123",
+                "GOOGLE_CLOUD_LOCATION": "us-central1",
+                "GOOGLE_GEMINI_BASE_URL": "https://gemini.example.test",
                 "LMER_MISE_AUTO_INSTALL": "true",
             },
         ):
@@ -476,6 +490,12 @@ class TestCliVariantAndAddonFlags:
         assert "GEMINI_API_KEY" not in captured_env
         assert "GOOGLE_API_KEY" not in captured_env
         assert "AGY_ADC_AUTH" not in captured_env
+        assert "GOOGLE_CLOUD_PROJECT" not in captured_env
+        assert "GOOGLE_CLOUD_QUOTA_PROJECT" not in captured_env
+        assert "GOOGLE_CLOUD_LOCATION" not in captured_env
+        assert "GOOGLE_GEMINI_BASE_URL" not in captured_env
+        assert "AGY_CLI_DISABLE_AUTO_UPDATE" not in captured_env
+        assert "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" not in captured_env
         assert "LMER_MISE_AUTO_INSTALL" not in captured_env
 
     def test_entrypoint_has_no_mise_and_avoids_duplicate_path(self):

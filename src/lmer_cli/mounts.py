@@ -338,17 +338,74 @@ class PlannedCredentialMount(NamedTuple):
     staged: Optional[str] = None
 
 
+def harness_auth_root(home: Optional[Path] = None) -> Path:
+    """Return the platform-managed harness credential root under *home*.
+
+    Derives from *home* (defaulting to ``Path.home()``) rather than
+    :func:`lmer_state_dir` so callers and tests overriding ``Path.home()``
+    isolate credential lookups cleanly.
+    """
+    base = home if home is not None else Path.home()
+    return base / ".lmer" / "harness-auth"
+
+
+def resolve_host_credential_file(
+    harness_name: str,
+    host_path: str,
+    *,
+    home: Optional[Path] = None,
+    is_user: bool = False,
+) -> Tuple[Optional[Path], bool]:
+    """Resolve a host credential file, preferring platform-managed storage.
+
+    Returns ``(resolved_path, rejected_by_guard)``.
+
+    Built-in harnesses (``not is_user``) check
+    ``~/.lmer/harness-auth/<harness>/<host_path>`` first so credentials saved
+    through the platform UI take precedence over host desktop/home files (and
+    survive inside containerized platform deployments where ``~/.gemini`` or
+    similar paths are absent). Both fall back to ``~/<host_path>``.
+
+    User-installed harnesses (``is_user``) resolve against ``~/<host_path>``
+    with the regular-file-under-home guard (rejecting directories and symlinks
+    escaping ``$HOME``).
+    """
+    base_home = home if home is not None else Path.home()
+    home_resolved = base_home.resolve()
+    if not is_user:
+        if harness_name and harness_name not in (".", "..") and "/" not in harness_name and "\\" not in harness_name:
+            platform_file = harness_auth_root(base_home) / harness_name / host_path
+            if platform_file.exists():
+                try:
+                    if platform_file.is_file() and platform_file.resolve().is_relative_to(home_resolved):
+                        return platform_file, False
+                except OSError:
+                    pass
+        host_file = base_home / host_path
+        if host_file.exists():
+            return host_file, False
+        return None, False
+
+    host_file = base_home / host_path
+    if not host_file.exists():
+        return None, False
+    if not host_file.is_file() or not host_file.resolve().is_relative_to(home_resolved):
+        return None, True
+    return host_file, False
+
+
 def plan_credential_mounts(
     harness, extra_harnesses=()
 ) -> Tuple[List[PlannedCredentialMount], List[Tuple[str, str]]]:
     """Decide which harness credential files to bind — the single predicate.
 
     Returns ``(to_mount, skipped)``: ``to_mount`` is the deduplicated list of
-    credentials that exist on the host and (for user harnesses) pass the
-    regular-file-under-home guard; ``skipped`` is the ``(harness_name,
-    host_path)`` pairs a user-harness guard rejected, for the caller to warn
-    about. **Pure** (filesystem reads only, no printing) so both the mounter
-    (:func:`build_user_mounts`) and the launch-time announce
+    credentials that exist on the host (in ``~/.lmer/harness-auth/<harness>/``
+    for platform-managed logins or directly under ``$HOME``) and (for user
+    harnesses) pass the regular-file-under-home guard; ``skipped`` is the
+    ``(harness_name, host_path)`` pairs a user-harness guard rejected, for the
+    caller to warn about. **Pure** (filesystem reads only, no printing) so both
+    the mounter (:func:`build_user_mounts`) and the launch-time announce
     (``cli.py``) can call it without double-warning or drifting on the rule.
 
     User-harness credential mounts must be a **regular file whose resolved
@@ -372,31 +429,27 @@ def plan_credential_mounts(
     launches, linking one launch's declared path onto another's credential.
     """
     home = Path.home()
-    home_resolved = home.resolve()
     to_mount: List[PlannedCredentialMount] = []
     skipped: List[Tuple[str, str]] = []
     stage_token = _stage_token()
     staged_count = 0
     seen = set()
     for entry in (harness, *extra_harnesses):
+        is_user = entry.source_dir is not None
         for cred in entry.credential_mounts:
             if cred in seen:
                 continue
             seen.add(cred)
-            host_file = home / cred.host_path
-            if not host_file.exists():
+            host_file, rejected = resolve_host_credential_file(
+                entry.name, cred.host_path, home=home, is_user=is_user
+            )
+            if rejected:
+                skipped.append((entry.name, cred.host_path))
                 continue
-            if entry.source_dir is not None:
-                # is_file() follows symlinks, so also require the resolved
-                # target to stay under the resolved home — a home-relative
-                # symlink to a file outside $HOME must not widen the surface.
-                if not host_file.is_file() or not host_file.resolve().is_relative_to(
-                    home_resolved
-                ):
-                    skipped.append((entry.name, cred.host_path))
-                    continue
+            if host_file is None:
+                continue
             staged = None
-            if entry.source_dir is not None and _below_container_home(
+            if is_user and _below_container_home(
                 cred.container_path
             ):
                 staged = (
@@ -406,7 +459,7 @@ def plan_credential_mounts(
             to_mount.append(
                 PlannedCredentialMount(
                     entry.name,
-                    entry.source_dir is not None,
+                    is_user,
                     cred.host_path,
                     host_file,
                     cred.container_path,

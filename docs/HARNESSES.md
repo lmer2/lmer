@@ -69,7 +69,7 @@ gracefully and are listed explicitly:
 | Permission prompts for tool use              | ✅     | ✅    | ❌⁵ | ✅  |
 | Gate commands / `work` CLI / hooks scripts   | ✅     | ✅    | ✅  | ✅  |
 | Supervisor auto-start + FastAPI endpoint     | ✅     | ✅    | ✅  | ✅  |
-| Slash commands (`agent-files` commands)      | ✅     | ✅⁷   | ✅⁷ | ❌  |
+| Slash commands (`agent-files` commands)      | ✅     | ✅⁷   | ✅⁷ | ✅⁷ |
 | Skills (`agent-files` skills)                | ✅     | ❌    | ❌  | ❌  |
 | Browser automation (`chrome-agent`)          | ✅¹¹   | ⚠️¹¹  | ⚠️¹¹ | ⚠️¹¹ |
 | Output styles (`agent-files` output-styles)  | ✅⁹    | ❌    | ❌  | ❌  |
@@ -99,18 +99,20 @@ gracefully and are listed explicitly:
 6. The `.mcp.json` merge machinery is claude-specific today. Codex supports
    MCP through its own config file (`agent-files/codex/config.toml`); pi has
    no built-in MCP support (extensions can add it).
-7. Rendered per session for pi from the claude command files
-   (`agent-files/claude/commands/*.md`) into native *prompt templates* by
-   `harness_render_prompt_templates` (`lmer_cli.container.prompt_templates`),
-   invoked as `/start`, `/followup`, … with autocomplete. Current Codex
+7. Rendered per session for `pi` and `agy` from the claude command files
+   (`agent-files/claude/commands/*.md`) — into `~/.pi/agent/prompts/*.md` for
+   `pi` (`harness_render_prompt_templates`) and into
+   `~/.gemini/config/skills/<name>/SKILL.md` for `agy`
+   (`harness_render_agy_skills`), invoked as `/start`, `/followup`, `/gate-*`,
+   etc. with autocomplete. Current Codex
    releases no longer discover custom prompt files: lmer starts Codex with a
    plain-text instruction, and a control-plane `/followup` becomes a plain-text
    instruction to run `hooks/followup.sh`; direct terminal users type that
    instruction themselves. Work-repo commands override global ones of the same
-   name for pi, mirroring the claude layout. Claude-specific frontmatter
+   name for `pi` and `agy`, mirroring the claude layout. Claude-specific frontmatter
    (`allowed-tools`) is dropped in conversion, and a leading-`!` execution
    line becomes an instruction to run that command — these harnesses expand
-   the template as prompt text and then run the command as a tool call.
+   the template/skill as instructions and then run the command as a tool call.
 8. Restore is automated in the runner (`work memory restore`, gated on
    `LMER_PERSIST_AGENT_MEMORY` exactly like claude). These harnesses have no
    native memory feature, so the read/write/persist contract is injected
@@ -198,10 +200,18 @@ variable:
 
 | Harness    | Mounted credential file(s)                              | Env alternative                       |
 |------------|---------------------------------------------------------|---------------------------------------|
-| `claude`   | `~/.claude/.credentials.json`, `~/.claude.json`         | `ANTHROPIC_API_KEY`                   |
-| `codex`    | `~/.codex/auth.json` (`codex login` on the host)        | `CODEX_API_KEY` (non-interactive only) |
-| `pi`       | `~/.pi/agent/auth.json` (pi's in-TUI `/login`), `~/.pi/agent/models.json` (custom provider/model registry) | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, … |
-| `agy`      | `~/.gemini/antigravity-cli/settings.json` (ro), `~/.config/gcloud/application_default_credentials.json` (ro) | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AGY_ADC_AUTH` |
+| `claude`   | `~/.claude/.credentials.json`, `~/.claude.json` (`~/.lmer/harness-auth/claude/...` preferred when present) | `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` |
+| `codex`    | `~/.codex/auth.json` (`~/.lmer/harness-auth/codex/...` preferred when present, or `codex login` on the host) | `CODEX_API_KEY` (non-interactive only), `OPENAI_API_KEY` |
+| `pi`       | `~/.pi/agent/auth.json` (`pi auth login` / in-TUI `/login`), `~/.pi/agent/models.json` (custom provider/model registry) | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, … |
+| `agy`      | `~/.gemini/antigravity-cli/{antigravity-oauth-token,settings.json,jetski_state.pbtxt,cache/onboarding.json,installation_id}` (ro side paths; `~/.lmer/harness-auth/agy/...` preferred when present), `~/.gemini/config/{config.json,mcp_config.json}` (ro side paths), `~/.config/antigravity/{credential-user-scope,plugin-secrets.json}` (ro side paths), `~/.config/gcloud/application_default_credentials.json` (ro) | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AGY_ADC_AUTH`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_GEMINI_BASE_URL` |
+
+> **Platform UI click-auth (`agy`, `claude`, `codex`) & desktop OAuth:** In the platform web UI, open **Settings → Accounts** to launch an interactive sign-in flow for `agy` (**Login with Google**), `claude` (**Login with Anthropic**), or `codex` (**Login with OpenAI**). The UI always starts the remote-safe flow — a pasted code for `agy` and `claude`, a `--device-auth` one-time code for `codex` — because the platform cannot tell where the browser is (an `ssh -L` tunnel sends `Host: localhost` from another machine). `POST /api/harness-auth/<harness>/start` with `{"mode": "loopback"}` opts into the localhost-callback flow when the browser runs on the platform host. These routes are operator-only: the assistant and connector credentials get `403`, in and out of projects mode. Credentials are stored (`0600`) under `~/.lmer/harness-auth/<harness>/`.
+>
+> **Credential precedence:** once a platform login exists, `plan_credential_mounts` prefers `~/.lmer/harness-auth/<harness>/` for **every** launch on the host — CLI launches as well as platform ones — and decides file by file, falling back to the host home file (`~/.gemini/`, `~/.claude*`, `~/.codex/`) only for a file the platform store lacks. For `claude` this means the host's `~/.claude.json` is replaced by the platform's minimal copy, which carries no `mcpServers` or per-project state from the host file. Use **Disconnect** in Settings → Accounts to go back to the host login.
+>
+> **`pi` credentials:** `pi` stores its own OAuth tokens in `~/.pi/agent/auth.json` and does not share `~/.claude/.credentials.json`, `~/.codex/auth.json`, or `agy` tokens directly (avoiding rotating refresh-token conflicts across CLIs); use `pi auth login anthropic` or `pi auth login openai-codex` (or API keys in `.env`) for `pi`.
+>
+> **`agy` config seeding & unattended startup:** Host `agy` config/state files are mounted read-only at `.host` side paths and copied to writable container files at startup so `agy`'s atomic `rename()` during settings save and onboarding does not hit `EBUSY`. The `~/.gemini/...` copies are seeded once (that tree is per-container); `~/.config/antigravity/{credential-user-scope,plugin-secrets.json}` are overwritten from the host on every launch, because `~/.config` is the persistent `container-home/.config` shared by every session on the host. At session start, `libexec/agy-runner.sh` (and `spawn-harness` for non-`agy` parents) marks CLI onboarding complete in `~/.gemini/antigravity-cli/cache/onboarding.json`, pre-trusts the workspace and `--add-dir` paths in `settings.json` (`trustedWorkspaces`), disables the nested terminal sandbox (`enableTerminalSandbox: false`), and defaults `colorScheme` to `"terminal"` if unset. `agy-runner.sh` sets `allowNonWorkspaceAccess: true` when unset or in `LMER_DANGER_ZONE=1`, and `toolPermission: "always-proceed"` in `LMER_DANGER_ZONE=1` (alongside `--dangerously-skip-permissions`); `spawn-harness` sets both unconditionally, because a fan-out child is always unattended and always runs with `--dangerously-skip-permissions` — so sessions skip onboarding and folder-trust dialogs and auto-start reliably once `lmer-supervisor` observes `? for shortcuts`. For standalone CLI use without the platform UI (desktop hosts normally store `agy` OAuth tokens in the OS keyring, unreachable inside containers), run `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` once on the host to persist `~/.gemini/antigravity-cli/antigravity-oauth-token`, or authenticate with `GEMINI_API_KEY` (`modelProvider: "gemini"`) or GCP ADC (`AGY_ADC_AUTH=true`).
 
 Fan-out children authenticate the way the session does. Claude Code removes
 `CLAUDE_CODE_OAUTH_TOKEN` from its shell tools' environment, so the shell

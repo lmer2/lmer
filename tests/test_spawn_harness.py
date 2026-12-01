@@ -587,6 +587,98 @@ class TestMainEndToEnd:
             {"id": "fixture-model"}
         ]
 
+    def test_agy_child_of_non_agy_parent_seeds_writable_config(self, tmp_path):
+        """An agy child exec'd directly by a non-agy parent must get writable
+        copies of mounted .host files so agy settings save/onboarding never hits
+        EBUSY, plus completed onboarding/pre-trust state and file-token env."""
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        (cli_dir / "settings.host.json").write_text('{"colorScheme":"dark"}\n')
+        (cli_dir / "jetski_state.host.pbtxt").write_text("post_onboarding: true\n")
+        (cli_dir / "onboarding.host.json").write_text(
+            '{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":false,"extra":1}\n'
+        )
+        (cli_dir / "antigravity-oauth-token.host").write_text('{"token":"secret"}\n')
+        (cli_dir / "credential-user-scope.host").write_text("consumer\n")
+
+        config = {"agy-review": {"env": {"LMER_HARNESS": "agy"}}}
+        code, _, env_file = _run_main(
+            tmp_path,
+            ["agy-review", "--prompt", "p"],
+            config=config,
+            extra_env={"LMER_HARNESS": "claude"},
+            stub="agy",
+        )
+        assert code == 0
+        settings = json.loads((cli_dir / "settings.json").read_text())
+        assert settings["colorScheme"] == "dark"
+        assert settings["enableTerminalSandbox"] is False
+        assert settings["allowNonWorkspaceAccess"] is True
+        assert settings["toolPermission"] == "always-proceed"
+        assert os.path.realpath(os.getcwd()) in settings["trustedWorkspaces"]
+        assert stat.S_IMODE((cli_dir / "settings.json").stat().st_mode) == 0o600
+        onboarding = json.loads((cli_dir / "cache" / "onboarding.json").read_text())
+        assert onboarding == {
+            "consumerOnboardingComplete": True,
+            "enterpriseOnboardingComplete": True,
+            "onboardingComplete": True,
+            "extra": 1,
+        }
+        assert stat.S_IMODE((cli_dir / "cache" / "onboarding.json").stat().st_mode) == 0o600
+        assert (cli_dir / "jetski_state.pbtxt").read_text() == "post_onboarding: true\n"
+        oauth = cli_dir / "antigravity-oauth-token"
+        assert oauth.read_text() == '{"token":"secret"}\n'
+        assert stat.S_IMODE(oauth.stat().st_mode) == 0o600
+        assert (tmp_path / ".config" / "antigravity" / "credential-user-scope").read_text() == "consumer\n"
+        env_lines = env_file.read_text().splitlines()
+        assert "AGY_CLI_DISABLE_AUTO_UPDATE=true" in env_lines
+        assert "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1" in env_lines
+
+    def test_prepare_agy_config_creates_defaults_when_host_files_absent(self, tmp_path):
+        spawn_harness.prepare_agy_config("codex", {"HOME": str(tmp_path)})
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        onboarding = json.loads((cli_dir / "cache" / "onboarding.json").read_text())
+        assert onboarding == {
+            "consumerOnboardingComplete": True,
+            "enterpriseOnboardingComplete": True,
+            "onboardingComplete": True,
+        }
+        settings = json.loads((cli_dir / "settings.json").read_text())
+        assert settings["colorScheme"] == "terminal"
+        assert settings["enableTerminalSandbox"] is False
+        assert settings["allowNonWorkspaceAccess"] is True
+        assert settings["toolPermission"] == "always-proceed"
+        assert os.path.realpath(os.getcwd()) in settings["trustedWorkspaces"]
+
+    def test_prepare_agy_config_refreshes_persistent_config_seeds(self, tmp_path):
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        ag_dir = tmp_path / ".config" / "antigravity"
+        ag_dir.mkdir(parents=True)
+        (ag_dir / "credential-user-scope").write_text("first-account\n")
+        (ag_dir / "plugin-secrets.json").write_text('{"k":"old"}\n')
+        (cli_dir / "credential-user-scope.host").write_text("second-account\n")
+        (cli_dir / "plugin-secrets.host.json").write_text('{"k":"rotated"}\n')
+        (cli_dir / "settings.host.json").write_text('{"from":"host"}\n')
+        (cli_dir / "settings.json").write_text('{"from":"session"}\n')
+
+        spawn_harness.prepare_agy_config("codex", {"HOME": str(tmp_path)})
+
+        assert (ag_dir / "credential-user-scope").read_text() == "second-account\n"
+        assert (ag_dir / "plugin-secrets.json").read_text() == '{"k":"rotated"}\n'
+        assert stat.S_IMODE((ag_dir / "plugin-secrets.json").stat().st_mode) == 0o600
+        assert not list(ag_dir.glob(".tmp.*"))
+        # Per-container ~/.gemini seeds stay seed-once.
+        settings = json.loads((cli_dir / "settings.json").read_text())
+        assert settings["from"] == "session"
+
+    def test_prepare_agy_config_noop_when_parent_is_agy(self, tmp_path):
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        (cli_dir / "settings.host.json").write_text('{"from":"host"}\n')
+        spawn_harness.prepare_agy_config("agy", {"HOME": str(tmp_path)})
+        assert not (cli_dir / "settings.json").exists()
+
     def test_child_stdin_is_devnull(self, tmp_path, monkeypatch):
         real_popen = spawn_harness.subprocess.Popen
         popen_kwargs = {}
