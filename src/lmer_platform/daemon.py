@@ -321,7 +321,7 @@ def _print_status(payload: dict, as_json: bool) -> None:
     if mirror.get("last_error"):
         print(f"last error     : {mirror['last_error']}")
     print(f"runs           : {totals['runs']} "
-          f"({totals['live']} live, {totals['attention']} need you)")
+          f"({totals['live']} live, {totals['waiting']} need you)")
     counts = payload.get("counts") or {}
     if counts:
         breakdown = ", ".join(f"{state}={n}" for state, n in sorted(counts.items()))

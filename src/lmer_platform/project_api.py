@@ -8,6 +8,7 @@ from fastapi.routing import APIRoute
 
 from . import project_context as scope, projects
 from . import peers, project_requests, assistant, config, registry, runs
+from .inventory import row_waits_on_operator
 
 _REQUEST = ContextVar("project_request", default=None)
 
@@ -357,9 +358,11 @@ def annotate(payload, *, workspace_id=None, _lookup=None):
                 for end in ("a", "b")
             )]
         if "totals" in result:
+            attention = result.get("attention", [])
             result["totals"] = {"runs": len(result.get("runs", [])),
                                 "live": sum(bool(row.get("live")) for row in result.get("runs", [])),
-                                "attention": len(result.get("attention", []))}
+                                "attention": len(attention),
+                                "waiting": sum(row_waits_on_operator(row) for row in attention)}
         if "counts" in result:
             counts = {}
             for row in result.get("runs", []):

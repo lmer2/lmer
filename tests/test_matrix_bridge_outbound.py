@@ -223,6 +223,52 @@ def test_clearing_attention_says_so_once():
     assert said == [], "resolved is said once, not on every later tick"
 
 
+def _not_waiting(reason):
+    built = row(reason=reason)
+    built["attention"]["waits_on_operator"] = False
+    return built
+
+
+@pytest.mark.parametrize("reason", ["stalled", "stuck_teardown"])
+def test_a_run_that_does_not_wait_on_the_operator_is_never_announced(reason):
+    """#755: the daemon flags it; the room hears nothing, reminders included."""
+    said, posted = mxout.transitions(
+        {}, [_not_waiting(reason)], now=0.0, remind_seconds=10,
+    )
+    assert said == [] and posted == {}
+    said, posted = mxout.transitions(
+        posted, [_not_waiting(reason)], now=100.0, remind_seconds=10,
+    )
+    assert said == [] and posted == {}
+
+
+def test_a_question_that_turns_into_a_stall_is_resolved_in_the_room():
+    said, posted = mxout.transitions(
+        {}, [row(reason="question")], now=0.0, remind_seconds=1800,
+    )
+    said, posted = mxout.transitions(
+        posted, [_not_waiting("stalled")], now=1.0, remind_seconds=1800,
+    )
+    assert [t.kind for t in said] == [mxout.RESOLVED]
+    assert posted == {}
+
+
+def test_a_stall_at_a_harness_prompt_is_announced():
+    """The daemon marks a backstop stall at a permission or input prompt as
+    waiting on the operator; the room hears it like a question."""
+    built = row(reason="stalled")
+    built["attention"]["waits_on_operator"] = True
+    said, _ = mxout.transitions({}, [built], now=0.0, remind_seconds=1800)
+    assert [t.kind for t in said] == [mxout.ANNOUNCE]
+
+
+def test_a_stall_from_a_daemon_with_no_flag_is_still_announced():
+    said, _ = mxout.transitions(
+        {}, [row(reason="stalled")], now=0.0, remind_seconds=1800,
+    )
+    assert [t.kind for t in said] == [mxout.ANNOUNCE]
+
+
 def test_a_run_that_vanishes_from_the_fleet_is_resolved_too():
     """A run that was waiting and is now gone from the snapshot is not still
     waiting; leaving the thread open would leave a question hanging in the room

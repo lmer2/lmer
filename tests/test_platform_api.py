@@ -601,7 +601,7 @@ def test_untracked_mirror_runs_are_invisible(platform_root):
 
     payload = api.build_state(config)
 
-    assert payload["totals"] == {"runs": 0, "live": 0, "attention": 0}
+    assert payload["totals"] == {"runs": 0, "live": 0, "attention": 0, "waiting": 0}
     assert payload["runs"] == []
     assert "hint" in payload, "an empty view should explain why it is empty"
 
