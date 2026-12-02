@@ -79,6 +79,7 @@ gracefully and are listed explicitly:
 | Slack chat mode / service mode               | ✅     | ❌    | ❌  | ❌  |
 | MCP servers (`.mcp.json`)                    | ✅     | ❌⁶   | ❌⁶ | ❌⁶ |
 | Activity signal (working/waiting/idle)       | ✅¹²   | ✅¹²  | ⚠️¹² | ❌  |
+| Status line (`LMER_STATUSLINE`)              | ✅     | ⚠️¹³  | ❌¹³ | ❌  |
 
 1. Non-claude harnesses have no `/start` slash command; the supervisor types a
    plain-text instruction to run `bash /Agents/global/hooks/start.sh` instead
@@ -191,6 +192,12 @@ gracefully and are listed explicitly:
     (`ui_prompt_*`) has not been seen in a live TUI. The full `pi-runner.sh`
     chain has not been run inside a session image, and no real provider
     credential was used.
+13. Codex has no status-line command hook, only a built-in item list
+    (`[tui] status_line`). lmer provisions a default list in
+    `agent-files/codex/config.toml` and maps the `LMER_STATUSLINE` names that
+    have a Codex item onto it at launch; `repo`, `task`, `cost`, `duration`
+    and `lines` cannot be shown. Details under `LMER_STATUSLINE` in
+    [LMER-CLI.md](./LMER-CLI.md). pi has no lmer status line yet (#122).
 
 ## Authentication
 
