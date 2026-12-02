@@ -63,6 +63,7 @@ tests:
     # ruamel (the manifest writer is the only ruamel importer, #365).
     - tests/test_lmer_schema_manifest_roundtrip.py
     - tests/test_masterplan_provisioning.py
+    - tests/test_no_env_dump_advice.py
     # Render taskdef/orchestrate/instructions.txt, which the gate does not
     # call text (an edit to it runs the full suite anyway). Listed by hand so
     # the time prose pins (#604, #668) and the scope rules (#603) also run on

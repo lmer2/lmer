@@ -353,8 +353,8 @@ Any other host: no token, plus a one-time stderr notice.
 A 404 error often indicates an authentication issue rather than a missing resource:
 
 ```bash
-# Check which tokens are set
-env | grep -E 'GITLAB_TOKEN|GH_TOKEN|GITHUB_TOKEN|LMER_WORK_REPO_TOKEN'
+# Check which tokens are set: names only, never values (never `env | grep`)
+compgen -e | grep -E 'GITLAB_TOKEN|GH_TOKEN|GITHUB_TOKEN|LMER_WORK_REPO_TOKEN'
 
 # Verify a GitLab token works (replace with your host and variable)
 curl -H "PRIVATE-TOKEN: $GITLAB_TOKEN_git_example_com" https://git.example.com/api/v4/user

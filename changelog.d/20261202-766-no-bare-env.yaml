@@ -1,0 +1,2 @@
+security:
+- "AGENTS.md and the auth docs no longer tell agents to print the environment; they list variable names only, so tokens stay out of transcripts."
