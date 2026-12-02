@@ -48,7 +48,7 @@ import {
 } from './api.js'
 import { projectColor, projectTextColor } from './projects.js'
 import {
-  ago, attentionLabel, driverLabel, slotIsFree, stateMeta, targetRef,
+  ago, attentionLabel, driverLabel, slotIsFree, stateMeta, targetRef, waitsOnOperator,
 } from './format.js'
 import {
   rememberChoice, rememberFlag, rememberId, rememberIds, storedChoice, storedFlag, storedId, storedIds,
@@ -263,7 +263,7 @@ function openTasks() {
 function sitrepFor(id) {
   const rows = (state.value?.runs || []).filter(run => run.workspace_id === id && !run.orchestrator)
   const live = rows.filter(run => run.live).length
-  const need = rows.filter(run => run.attention).length
+  const need = rows.filter(waitsOnOperator).length
   const idle = rows.filter(run => !run.live && !run.attention && run.state !== 'complete').length
   return `${live} live · ${need} need you · ${idle} idle`
 }
@@ -328,7 +328,7 @@ function toggleProjectChat() {
 }
 function rememberChat(id) { if (id && !seenChats.value.includes(id)) seenChats.value.push(id) }
 function projectRuns(id) { return (state.value?.runs || []).filter(run => run.workspace_id === id && !hiddenKeys.value.includes(keyOf(run))) }
-function projectAttention(id) { return (state.value?.attention || []).filter(run => run.workspace_id === id) }
+function projectAttention(id) { return (state.value?.attention || []).filter(run => run.workspace_id === id && waitsOnOperator(run)) }
 const unassignedRuns = computed(() => projectRuns(null))
 const unassignedAttention = computed(() => projectAttention(null))
 
@@ -514,7 +514,9 @@ const fleetOnline = ref(false)
 const browserTitle = computed(() => fleetTitle(state.value, fleetOnline.value))
 watch(browserTitle, (value) => { document.title = value }, { immediate: true })
 
-const attention = computed(() => (state.value?.attention || []).filter(run => !activeProject.value || run.workspace_id === activeProject.value))
+// Only what waits on the operator (#755): a stalled run stays in the ordinary list,
+// labelled, and out of the "need you" count.
+const attention = computed(() => (state.value?.attention || []).filter(run => waitsOnOperator(run) && (!activeProject.value || run.workspace_id === activeProject.value)))
 const runs = computed(() => (state.value?.runs || []).filter(run => !activeProject.value || run.workspace_id === activeProject.value))
 // Every relation in the fleet, carried on the payload so the map draws its edges
 // without a request per run. Empty from a daemon older than this bundle, which
@@ -597,7 +599,7 @@ const orchestratorHint = computed(() => {
 })
 const fleetView = ref(storedFleetView())
 watch(fleetView, rememberFleetView)
-const calm = computed(() => runs.value.filter((run) => !run.attention))
+const calm = computed(() => runs.value.filter((run) => !waitsOnOperator(run)))
 const totals = computed(() => ({ runs: runs.value.length, live: runs.value.filter(run => run.live).length, attention: attention.value.length }))
 const mirror = computed(() => state.value?.mirror || null)
 const slots = computed(() => state.value?.slots || [])

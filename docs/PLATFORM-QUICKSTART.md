@@ -800,8 +800,8 @@ While a run is muted:
   digests for the run (`live_question`, `question`, `crashed`,
   `critical_error`, `yield`, `complete` and answered questions) are unchanged.
 - The run is left out of `stale_runs` check-ins and its row shows no stale
-  marker. A `stalled` condition is not spooled, though the fleet view still lists
-  it under attention. That covers every way a stall is recognised: silence,
+  marker. A `stalled` condition is not spooled, though the fleet view still
+  shows it, labelled, in the fleet list. That covers every way a stall is recognised: silence,
   input nothing answered, and the provider refusing every turn.
 
 Unmuting restores delivery from that point. Nothing suppressed while muted is

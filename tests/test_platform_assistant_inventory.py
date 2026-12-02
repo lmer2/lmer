@@ -68,7 +68,7 @@ def test_restart_projects_show_current_generations_and_retain_history(fleet_view
         assert len({(row["host"], row["project"], row["slug"]) for row in rows}) == len(rows)
         assert all(row["state"] == "running" for row in rows)
         assert payload["attention"] == []
-        assert payload["totals"] == {"runs": len(rows), "live": len(rows), "attention": 0}
+        assert payload["totals"] == {"runs": len(rows), "live": len(rows), "attention": 0, "waiting": 0}
     assert registry.read_session(old)["exited"]
     assert projects.session_home(old) == alpha["id"]
     history = fleet_view.get(f"/api/assistant/history/{old}")

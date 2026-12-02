@@ -51,7 +51,9 @@ def _fixture_payload(count):
     with projects.database() as db:
         db.execute("UPDATE projects SET archived=1 WHERE id=?", (archived,))
     return beta, {
-        "runs": rows, "sessions": sessions, "attention": rows[:3],
+        "runs": rows, "sessions": sessions,
+        "attention": [dict(row, attention={"reason": reason, "waits_on_operator": reason != "stalled"})
+                      for row, reason in zip(rows[:3], ("question", "stalled", "crashed"))],
         "tracked": {"runs": rows, "count": len(rows)},
         "relations": [{"a": _key("run-0"), "b": _key("run-4")}, {"a": _key("run-1"), "b": _key("run-5")}],
         "totals": {}, "counts": {},
@@ -91,7 +93,8 @@ def _reference_annotate(payload, workspace_id=None):
         if "totals" in result:
             result["totals"] = {"runs": len(result["runs"]),
                                 "live": sum(bool(row.get("live")) for row in result["runs"]),
-                                "attention": len(result["attention"])}
+                                "attention": len(result["attention"]),
+                                "waiting": sum(row["attention"]["waits_on_operator"] for row in result["attention"])}
         if "counts" in result:
             counts = {}
             for row in result["runs"]:
@@ -105,6 +108,18 @@ def test_annotations_match_the_per_row_helpers(platform):
     for workspace_id in (None, projects.GENERAL, beta):
         assert project_api.annotate(payload, workspace_id=workspace_id) == \
             _reference_annotate(payload, workspace_id), workspace_id
+
+
+def test_project_totals_count_only_what_waits_on_the_operator(platform):
+    """#755: a stalled row is on the project's attention list but not its "need you"."""
+    rows = []
+    for slug, reason in (("asks", "question"), ("quiet", "stalled"), ("gone", "crashed")):
+        projects.bind_run(_key(slug), projects.GENERAL)
+        rows.append(dict(_row(slug), attention={"reason": reason, "waits_on_operator": reason != "stalled"}))
+    payload = {"runs": rows, "sessions": [], "attention": rows, "totals": {}}
+    totals = project_api.annotate(payload, workspace_id=projects.GENERAL)["totals"]
+    assert totals["attention"] == 3
+    assert totals["waiting"] == 2
 
 
 def test_annotate_never_mutates_the_payload_it_was_given(platform):

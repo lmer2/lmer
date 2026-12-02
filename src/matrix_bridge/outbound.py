@@ -44,6 +44,7 @@ from typing import Iterable, Mapping, Optional
 from lmer_platform import config as platform_config
 from lmer_platform import ctl
 from lmer_platform.client import Call, Endpoint, PlatformError, request
+from lmer_platform.inventory import row_waits_on_operator
 from matrix_bridge.config import MatrixConfig
 from matrix_bridge.threads import RunKey, ThreadMap
 
@@ -93,7 +94,9 @@ class Attention:
     @classmethod
     def from_row(cls, row: Mapping) -> Optional["Attention"]:
         attention = row.get("attention")
-        if not attention or not attention.get("reason"):
+        # The daemon's verdict (#755): a stalled run is the assistant's to read,
+        # not a thread in the operator's room.
+        if not row_waits_on_operator(row):
             return None
         return cls(
             reason=attention["reason"],
