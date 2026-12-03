@@ -135,6 +135,17 @@ those notes rather than skimming past them: the state dir most likely to carry
 these fields is one that has already served a bare-host platform, which is the
 state dir [the runbook](#prerequisites) asks you to reuse.
 
+A fourth value has the same shape when it names a [local work
+repo](LOCAL-WORK-REPO.md): `work_repo_url` in `config.json`, or
+`LMER_WORK_REPO`, set to a host path instead of a URL. The platform owns that
+repo: its git server, mirror and timesheet writer open it, and each launch
+from in here checks it. Sessions get only the git socket, which is under
+`~/.lmer`. The default, `~/.lmer/work.git`, rides the state mount. When
+`LMER_WORK_REPO` in the helper's environment names a local repo elsewhere,
+the helper mounts it read-write at the same path. When `config.json`'s
+`work_repo_url` names one, the helper prints the same note as for the three
+fields above.
+
 ### Why there is no state-dir environment variable
 
 Adding `LMER_STATE_DIR` would not fix this; it would hide it. The path has
@@ -150,8 +161,10 @@ path, and `HOME` telling the truth, is the whole configuration.
 | the Podman socket | **same absolute path** | rw | Starting session containers (so service-mode sessions launched from the platform also receive the real host socket path). See [the socket](#the-container-runtime-socket). |
 | `$HOME/.claude`, `$HOME/.claude.json` | same paths | ro | Harness credentials for spawned sessions (below). |
 | `$HOME/.codex`, `$HOME/.pi` | same paths | ro | Same, for the other built-in harnesses. |
+| `$HOME/.gemini`, `$HOME/.config/antigravity`, `$HOME/.config/gcloud` | same paths | ro | Same, for `agy` (OAuth token, settings, onboarding state, shared plugins/MCP, and GCP ADC). |
 | `$HOME/.ssh`, `$HOME/.gitconfig` | same paths | ro | The platform's own `git` (work-repo mirror over SSH) and the first-run seeding of `~/.lmer/container-home`. |
 | `$SSH_AUTH_SOCK` | same path | rw | Only if you use agent forwarding — see the caveat below. |
+| a [local work repo](LOCAL-WORK-REPO.md) outside `$HOME/.lmer` | same path | rw | Only when `LMER_WORK_REPO` names one; the default `~/.lmer/work.git` is already under the state mount. |
 
 `HOME` is passed as the host's home (`-e HOME=…`), the container runs
 `--user <uid>:<gid>` matching the `BUILD_UID`/`BUILD_GID` the image was
@@ -196,10 +209,9 @@ installs lmer non-editably, so install mode is INSTALLED, `repo_root` is
 stops being true — which is one more reason this image is not the place to
 develop lmer.
 
-Harness credentials do not. `plan_credential_mounts`
-(`src/lmer_cli/mounts.py:231-283`) resolves each entry as
-`Path.home() / cred.host_path` and **checks that it exists** before
-mounting it, so the file has to be visible *inside* the platform container
+Harness credentials signed in through the platform UI (**Settings → Accounts**, supporting `agy`, `claude`, and `codex`) are stored under `~/.lmer/harness-auth/<harness>/`, which already rides the read-write `$HOME/.lmer` state mount (no extra host mount required), and take precedence over legacy host home credential paths. Legacy host files outside `~/.lmer` still rely on `plan_credential_mounts`
+(`src/lmer_cli/mounts.py`), which resolves `~/.lmer/harness-auth/<harness>/<host_path>` first and falls back to `Path.home() / cred.host_path`, **checking that it exists** before
+mounting it, so a host file outside `~/.lmer` has to be visible *inside* the platform container
 or the session is started without it:
 
 | Path | Declared at |
@@ -209,6 +221,10 @@ or the session is started without it:
 | `~/.codex/auth.json` | `src/lmer_cli/harness.py:261` |
 | `~/.pi/agent/auth.json` | `src/lmer_cli/harness.py:297` |
 | `~/.pi/agent/models.json` | `src/lmer_cli/harness.py:303` |
+| `~/.gemini/antigravity-cli/{antigravity-oauth-token,settings.json,jetski_state.pbtxt,installation_id}` | `src/lmer_cli/harness.py` |
+| `~/.gemini/config/{config.json,mcp_config.json}` | `src/lmer_cli/harness.py` |
+| `~/.config/antigravity/{credential-user-scope,plugin-secrets.json}` | `src/lmer_cli/harness.py` |
+| `~/.config/gcloud/application_default_credentials.json` | `src/lmer_cli/harness.py` |
 
 The `.claude` mount covers one more read on the platform's own side: the
 default transcript root it resolves a recorded pointer against is
@@ -224,7 +240,7 @@ host daemon from the host path — independent of how the platform container
 sees it.
 
 The *shape* of each mount is the containing directory where the credential has
-one (`.claude/`, `.codex/`, `.pi/`, `.ssh/`) and the file itself where it does
+one (`.claude/`, `.codex/`, `.pi/`, `.gemini/`, `.config/antigravity/`, `.config/gcloud/`, `.ssh/`) and the file itself where it does
 not (`.claude.json`, `.gitconfig`). Directories are preferred because a
 credential rewritten via temp-file-and-rename replaces the inode, which a file
 bind mount pins to the old one — but the rename happens *inside* the mounted
@@ -386,6 +402,15 @@ version (`lmer:<version>`, `resolve_image_tag`) unless `LMER_IMAGE` says
 otherwise, so a platform image built from a newer commit will start looking
 for a session image tag the host may not have. It will try to pull it. Pin
 `LMER_IMAGE` if you want that decision to be yours.
+
+To run what is about to be released, use `<tag>` `next-release`: every push to
+the next-release branch moves it ([CI.md](CI.md#the-next-release-tag)). Such an
+image reports version `<release>+g<sha7>`, and its `lmer` then looks for the
+session image `lmer:<sha7>` — the session image built from the same commit —
+because `+` cannot appear in an image tag. Only the GitLab registry carries
+that tag (GHCR has no prep-release session images), so set `LMER_REGISTRY` to
+the project's GitLab registry on a next-release host; left at the GHCR
+default, starting a session fails to pull it.
 
 The upgrade to a daemon that keys schema-2 runs by uid (`host/project/<uid>`)
 re-keys tracked runs in place, without an operator step. Its first state

@@ -60,8 +60,21 @@ FORWARD_EXTRA=(
     LMER_GITLAB_TOKEN_HOST
     GH_TOKEN
     GITHUB_TOKEN
+    GEMINI_API_KEY
+    GOOGLE_API_KEY
+    AGY_ADC_AUTH
+    GOOGLE_CLOUD_PROJECT
+    GOOGLE_CLOUD_QUOTA_PROJECT
+    GOOGLE_CLOUD_LOCATION
+    GOOGLE_GEMINI_BASE_URL
     LMER_IMAGE
     LMER_REGISTRY
+    LMER_IMAGE_VARIANT
+    LMER_ADDONS
+    LMER_NO_ADDONS
+    LMER_ADDON_PULL
+    LMER_ADDON_SOURCE
+    LMER_ADDON_REGISTRY
     LMER_CLONE_CACHE
     LMER_CLONE_CACHE_DIR
     LMER_MOUNT_UV_CACHE
@@ -188,6 +201,45 @@ expand_tilde() {
         "~/"*) printf '%s\n' "$HOST_HOME/${1#\~/}" ;;
         *) printf '%s\n' "$1" ;;
     esac
+}
+
+# file_url_path <value>: the path a file:// or file://localhost/ URL names,
+# read as lmer_cli.local_work_repo.local_path reads it (urlsplit, then
+# unquote; the scheme is case-blind). Prints nothing for any other value.
+file_url_path() {
+    local rest
+    case "$(printf '%s' "${1:0:7}" | tr '[:upper:]' '[:lower:]')" in
+        file://) rest="${1:7}" ;;
+        *) return 0 ;;
+    esac
+    case "$rest" in
+        localhost/*) rest="${rest#localhost}" ;;
+        /*) ;;
+        *) return 0 ;;
+    esac
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -I -c 'import sys, urllib.parse as u; print(u.unquote(u.urlsplit(sys.argv[1]).path))' "$1"
+        return 0
+    fi
+    # No python3: the query and fragment urlsplit drops, then well-formed %XX
+    # escapes decoded byte by byte, which is what unquote gives for any path
+    # that is valid UTF-8; a stray % is kept.
+    rest="${rest%%[?#]*}"
+    local out="" hex ch
+    while [[ "$rest" == *%* ]]; do
+        out+="${rest%%\%*}"
+        rest="${rest#*%}"
+        hex="${rest:0:2}"
+        if [[ "$hex" =~ ^[0-9A-Fa-f]{2}$ ]]; then
+            # shellcheck disable=SC2059  # the escape is the format, by design
+            printf -v ch "\\x$hex"
+            out+="$ch"
+            rest="${rest:2}"
+        else
+            out+="%"
+        fi
+    done
+    printf '%s\n' "$out$rest"
 }
 
 STATE_DIR="$HOST_HOME/.lmer"
@@ -353,7 +405,7 @@ cmd+=("--security-opt" "no-new-privileges")
 # own mount of these files is created by the host daemon from the host path,
 # and directories rather than files so an atomically-rewritten credential is
 # not pinned to a stale inode.
-for rel in .claude .claude.json .codex .pi .ssh .gitconfig; do
+for rel in .claude .claude.json .codex .pi .gemini .config/antigravity .config/gcloud .ssh .gitconfig; do
     if [ -e "$HOST_HOME/$rel" ]; then
         add_mount "$HOST_HOME/$rel" "$HOST_HOME/$rel" "ro"
     fi
@@ -417,6 +469,30 @@ if [ -n "${LMER_CLONE_CACHE_DIR:-}" ]; then
     esac
 fi
 
+# A local work repo (#726) outside ~/.lmer: the platform owns it — its git
+# server, mirror and timesheet writer open it, and a launch from in here checks
+# it — so it is mounted read-write and path-identically. Sessions never mount
+# it; they get the git socket, which is under ~/.lmer. The spellings are
+# lmer_cli.local_work_repo.local_path's.
+if [ -n "${LMER_WORK_REPO:-}" ]; then
+    local_work_repo="$(file_url_path "$LMER_WORK_REPO")"
+    if [ -z "$local_work_repo" ]; then
+        case "$LMER_WORK_REPO" in
+            "~"|"~/"*) local_work_repo="$(expand_tilde "$LMER_WORK_REPO")" ;;
+            /*) local_work_repo="$LMER_WORK_REPO" ;;
+        esac
+    fi
+    if [ -n "$local_work_repo" ] && ! path_is_mounted "$local_work_repo"; then
+        if [ -d "$local_work_repo" ]; then
+            add_mount "$local_work_repo" "$local_work_repo" "rw"
+        else
+            note \
+                "LMER_WORK_REPO names $local_work_repo, which does not exist — not mounted" \
+                "create it with: lmer work-repo init $local_work_repo"
+        fi
+    fi
+fi
+
 # The agent socket, if this shell has one. Path-identical because the value is
 # forwarded as-is and reaches a session mount unchanged; stale as soon as the
 # login session that owns it ends, which is why it is not in a unit file.
@@ -438,10 +514,11 @@ done
 # --- host paths the persisted config points at -------------------------------
 #
 # Three fields in ~/.lmer/platform/config.json override a state-dir default with
-# an absolute *host* path, and a veteran state dir — the one the runbook says to
-# reuse — is the most likely to carry them. Under ~/.lmer they ride the state
-# mount; outside it they name a path this container does not have, and none of
-# the three fails loudly. So they are read here and checked against the mounts
+# an absolute *host* path, and a fourth, work_repo_url, can name a local work
+# repo (#726). A veteran state dir — the one the runbook says to reuse — is the
+# most likely to carry them. Under ~/.lmer they ride the state mount; outside
+# it they name a path this container does not have, and none of them fails
+# loudly. So they are read here and checked against the mounts
 # actually being made.
 #
 # Reading only, and only these fields: a note is all this can honestly do, since
@@ -456,6 +533,7 @@ config_field_note() {
         lmer_bin) consequence="every session spawn fails: spawn.resolve_lmer_bin returns this path verbatim and the daemon execs it (ENOENT)" ;;
         secret_file) consequence="config.ensure_secret finds no secret and mints a NEW one, so every client holding the old one is refused" ;;
         work_repo_mirror) consequence="the work-repo mirror is re-cloned into the container's ephemeral filesystem on every start" ;;
+        work_repo_url) consequence="the platform cannot serve, mirror or write this local work repo (#726)" ;;
         *) consequence="the daemon reads a path that is not there" ;;
     esac
     note \
@@ -472,7 +550,7 @@ if [ -f "$config_json" ]; then
 import json
 import sys
 
-FIELDS = ("lmer_bin", "secret_file", "work_repo_mirror")
+FIELDS = ("lmer_bin", "secret_file", "work_repo_mirror", "work_repo_url")
 try:
     with open(sys.argv[1], encoding="utf-8") as handle:
         data = json.load(handle)
@@ -490,7 +568,7 @@ PY
         # No python3: one line per field, values without JSON escapes only. A
         # miss here is a missing note, which is the same place this check started.
         config_fields="$(
-            grep -oE '"(lmer_bin|secret_file|work_repo_mirror)"[[:space:]]*:[[:space:]]*"[^"\\]*"' \
+            grep -oE '"(lmer_bin|secret_file|work_repo_mirror|work_repo_url)"[[:space:]]*:[[:space:]]*"[^"\\]*"' \
                 "$config_json" 2>/dev/null \
                 | sed -E 's/"([a-z_]+)"[[:space:]]*:[[:space:]]*"(.*)"/\1\t\2/' || true
         )"
@@ -502,6 +580,8 @@ PY
         # exec'd as written, which is already broken on a bare host, so this
         # check stays out of that argument and just reports the path.
         value="$(expand_tilde "$value")"
+        decoded="$(file_url_path "$value")"
+        [ -z "$decoded" ] || value="$decoded"
         case "$value" in
             /*) ;;
             *) continue ;;  # relative: resolved against a cwd this cannot know

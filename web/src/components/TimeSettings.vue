@@ -111,6 +111,16 @@ const TEXTS = [
   { key: 'writer_name', label: 'Timesheet commit author' },
   { key: 'writer_email', label: 'Timesheet commit email' },
 ]
+// '' leaves the default; 'true' and 'false' are stored (issue #753, D32).
+const SWITCHES = [
+  { key: 'count_actions', label: 'Count actions in lmer',
+    hint: 'Task done, terminal typing, run controls and the like count as activity, besides messages.' },
+]
+const SWITCH_KEYS = new Set(SWITCHES.map(row => row.key))
+function switchItems(key) {
+  const fallback = settings.value?.defaults?.[key]?.default ? 'on' : 'off'
+  return [{ title: `Default (${fallback})`, value: '' }, { title: 'On', value: 'true' }, { title: 'Off', value: 'false' }]
+}
 const form = ref({})
 const baseline = ref('{}')
 const defaultsBusy = ref(false)
@@ -118,7 +128,7 @@ const defaultsError = ref(null)
 const stored = (key) => settings.value?.defaults?.[key]?.stored
 function readDefaults() {
   const values = {}
-  for (const row of [...NUMBERS, ...TEXTS]) values[row.key] = stored(row.key) == null ? '' : String(stored(row.key))
+  for (const row of [...NUMBERS, ...TEXTS, ...SWITCHES]) values[row.key] = stored(row.key) == null ? '' : String(stored(row.key))
   form.value = values
   baseline.value = JSON.stringify(values)
 }
@@ -126,15 +136,18 @@ const defaultsDirty = computed(() => !!settings.value && JSON.stringify(form.val
 function source(key) {
   const row = settings.value?.defaults?.[key]
   if (!row) return ''
-  if (row.source === 'env') return `${row.env} is exported and wins: ${row.value}`
-  if (row.source === 'default') return `default ${row.default}`
+  const shown = (value) => (row.kind === 'bool' ? (value ? 'on' : 'off') : value)
+  if (row.source === 'env') return `${row.env} is exported and wins: ${shown(row.value)}`
+  if (row.source === 'default') return `default ${shown(row.default)}`
   return ''
 }
 async function saveDefaults() {
   const before = JSON.parse(baseline.value)
   const changes = {}
   for (const [key, value] of Object.entries(form.value)) {
-    if (value !== before[key]) changes[key] = String(value).trim() === '' ? null : String(value).trim()
+    if (value === before[key]) continue
+    if (SWITCH_KEYS.has(key)) changes[key] = value === '' ? null : value === 'true'
+    else changes[key] = String(value).trim() === '' ? null : String(value).trim()
   }
   const submitted = { ...form.value }
   defaultsBusy.value = true
@@ -275,6 +288,9 @@ defineExpose({ reset, load })
           <v-text-field v-for="row in TEXTS" :key="row.key" v-model="form[row.key]" :label="row.label"
             :data-setting="row.key" :placeholder="settings.defaults[row.key].default" density="compact"
             persistent-hint :hint="source(row.key)" />
+          <v-select v-for="row in SWITCHES" :key="row.key" v-model="form[row.key]" :label="row.label"
+            :data-setting="row.key" :items="switchItems(row.key)" density="compact" persistent-hint
+            :hint="[row.hint, source(row.key)].filter(Boolean).join(' · ')" />
         </div>
         <v-alert v-if="defaultsError" type="error" density="compact" class="time-defaults-error mt-3">{{ defaultsError }}</v-alert>
         <h3 class="text-title-small mt-4">Idle grace by project</h3>

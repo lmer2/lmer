@@ -66,6 +66,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -203,6 +204,20 @@ ORIGIN_UNSET_FALLBACK = "unset-fallback"
 # treats it exactly like the headless mismatch row (refuse start, exit 2),
 # because an unanswered mismatch has no safe default.
 PROMPT_ABORTED = "aborted"
+
+# git's `<transport>::<address>` URL form (see is_remote_helper_url).
+_REMOTE_HELPER_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*::")
+
+#: A local work repo (#726) reaches a session as the platform's git socket,
+#: mounted here, with this bridge as the /work remote. lmer_cli.local_work_repo
+#: reads these from here because this script stays stdlib-only.
+LOCAL_WORK_SOCKET_DIR = "/lmer-work-git"
+LOCAL_WORK_SOCKET_NAME = "git.sock"
+LOCAL_WORK_BRIDGE = "/Agents/global/libexec/lmer-work-git"
+LOCAL_WORK_BRIDGE_URL = f"ext::python3 {LOCAL_WORK_BRIDGE} %S"
+# git refuses ext:: unless allowed; `clone -c` allows it for this clone and
+# leaves it in /work's config for every later fetch and push.
+_EXT_ALLOW = ("-c", "protocol.ext.allow=always")
 
 
 def run(cmd: list[str]) -> int:
@@ -1177,9 +1192,10 @@ def _clone_cmd(
     ``--reference``/``--dissociate`` pair) are placed after ``clone`` and
     before the positional URL/destination.
     """
+    ext_allow = _EXT_ALLOW if repo_url == LOCAL_WORK_BRIDGE_URL else ()
     return _lfs_safe_git(
         *_credential_git_args(credential),
-        "clone", *(extra_flags or []), repo_url, str(workspace),
+        "clone", *ext_allow, *(extra_flags or []), repo_url, str(workspace),
     )
 
 
@@ -1208,6 +1224,14 @@ def _clone_cmd(
 _DEFAULT_PORTS = {"https": 443, "http": 80, "ssh": 22, "git": 9418}
 
 
+def is_remote_helper_url(url) -> bool:
+    """Whether *url* is git's ``<transport>::<address>`` form (a local work
+    repo's ext:: bridge, #726): no host, and no forge behind it. Every
+    host-deriving reader checks this first, since scp parsing would read
+    ``<transport>`` as the host."""
+    return isinstance(url, str) and bool(_REMOTE_HELPER_URL.match(url.strip()))
+
+
 def _mirror_path(cache_root: Path, repo_url: str) -> "Path | None":
     """Map a clone URL to its mirror path ``<cache_root>/<host>/<project>.git``.
 
@@ -1224,6 +1248,8 @@ def _mirror_path(cache_root: Path, repo_url: str) -> "Path | None":
     """
     host = None
     path = ""
+    if is_remote_helper_url(repo_url):
+        return None
     if "://" in repo_url:
         try:
             parsed = urlparse(repo_url)
@@ -1373,7 +1399,32 @@ def _configure_managed_existing_clone(
             file=sys.stderr,
         )
         raise
+    if clean_url == LOCAL_WORK_BRIDGE_URL:
+        # A checkout cloned while the work repo was hosted lacks the allow that
+        # _clone_cmd gives a fresh clone of the bridge.
+        check_call(["git", "-C", str(workspace), "config", "protocol.ext.allow", "always"])
     return credential
+
+
+def local_work_socket_problem(
+    work_repo_url: str, socket_dir: Path = Path(LOCAL_WORK_SOCKET_DIR)
+) -> str | None:
+    """Why this session cannot reach the platform's git socket, or None."""
+    if work_repo_url != LOCAL_WORK_BRIDGE_URL:
+        return None
+    path = socket_dir / LOCAL_WORK_SOCKET_NAME
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(5)
+    try:
+        probe.connect(str(path))
+    except OSError as exc:
+        return (
+            f"the platform is not serving the local work repo ({path}: {exc}); "
+            "start `lmer platform run` on the host and launch again"
+        )
+    finally:
+        probe.close()
+    return None
 
 
 def ensure_clone(
@@ -2136,6 +2187,9 @@ def _host_from_git_url(url: str) -> str | None:
     """
     url = (url or "").strip()
     if not url:
+        return None
+    # A local work repo (#726): the session's ext:: bridge, or file://.
+    if is_remote_helper_url(url) or url.lower().startswith("file:"):
         return None
     if "://" in url:
         authority = url.split("://", 1)[1].split("/", 1)[0]
@@ -3822,6 +3876,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Clone work repository
     work_repo_path = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work")).resolve()
+    local_problem = local_work_socket_problem(work_repo_url)
+    if local_problem:
+        print(f"❌ {local_problem}", file=sys.stderr)
+        return 2
     try:
         work_credential = ensure_clone(
             work_repo_path, work_repo_url, None, None, manage_existing=True

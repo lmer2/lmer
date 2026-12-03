@@ -106,6 +106,18 @@ export function stopTime({ project } = {}) {
   return request('api/time/stop', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ project }) })
 }
 
+// Hold the running entry while away from lmer (#753); with nothing running, start one held.
+export function holdTime({ note, minutes, project, client, title, fields } = {}) {
+  return request('api/time/away', {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify({ note, minutes, project, client, title, fields }),
+  })
+}
+
+// Back: the hold ends and the entry carries on.
+export function releaseHold({ project } = {}) {
+  return request('api/time/away', { method: 'DELETE', headers: jsonHeaders, body: JSON.stringify({ project }) })
+}
+
 // `base` is what the form loaded: a value still equal to it was not edited (D24).
 export function updateTime(changes, base) {
   return request('api/time/current', {
@@ -165,6 +177,42 @@ export function fetchPlatformSettings() {
 
 export function setPlatformSettings(changes) {
   return request('api/settings', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(changes) })
+}
+
+export function fetchHarnessAuth() {
+  return request('api/harness-auth')
+}
+
+export function startHarnessAuth(harness, { mode } = {}) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/start`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(mode ? { mode } : {}),
+  })
+}
+
+export function fetchHarnessAuthFlow(harness, flowId) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/flows/${encodeURIComponent(flowId)}`)
+}
+
+export function submitHarnessAuthCode(harness, flowId, code) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/flows/${encodeURIComponent(flowId)}/code`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ code }),
+  })
+}
+
+export function cancelHarnessAuthFlow(harness, flowId) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/flows/${encodeURIComponent(flowId)}`, {
+    method: 'DELETE',
+  })
+}
+
+export function logoutHarnessAuth(harness) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/logout`, {
+    method: 'POST',
+  })
 }
 
 export function fetchConversationRequests(workspaceId) {

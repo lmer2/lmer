@@ -1,0 +1,4 @@
+added:
+- "Time tracking: Away (bar or `lmer-ctl time away`) holds your running entry while you work outside lmer, and keeps your note on it."
+changed:
+- "Timesheets now record more time: a task's done, typing into a run and run controls start or extend your timer; `time_count_actions` turns this off."

@@ -1258,19 +1258,20 @@ SLOT_GROUP_MEMBERS = {
 
 @pytest.fixture
 def slot_host(tmp_path, monkeypatch):
-    """A host that knows :data:`SLOT_PRESETS`, with every service resolving.
+    """A host that knows :data:`SLOT_PRESETS`, with every service running.
 
-    Yields the list of ``(runtime, service_name, announce)`` the probe was asked
-    for, so a test can assert what was queried and what was not.
-
-    The fake's signature is a deliberate copy of the real
-    :func:`lmer_cli.service.resolve_container` — ``announce`` keyword-only. A
-    laxer fake (one that also accepts it positionally) passes a caller that
-    would fail against the real function, which is precisely the regression a
-    fake is supposed to catch.
+    Yields the list of ``runtime`` strings queried via
+    :func:`lmer_cli.service.list_running_containers`, so a test can assert when
+    a snapshot probe ran and when the cache answered without one.
     """
     import json as _json
 
+    from lmer_cli.presets import load_presets
+    from lmer_cli.service import (
+        COMPOSE_PROJECT_LABEL,
+        COMPOSE_SERVICE_LABEL,
+        RunningContainer,
+    )
     from lmer_platform import slots as slots_mod
 
     path = tmp_path / "slot-presets.json"
@@ -1279,27 +1280,31 @@ def slot_host(tmp_path, monkeypatch):
 
     calls = []
 
-    def _resolve(runtime, service_name, *, announce=True):
-        calls.append((runtime, service_name, announce))
-        return "container-id"
+    def _list_running_containers(runtime):
+        calls.append(runtime)
+        containers = []
+        group_services = set()
+        container_names = set()
+        for project, members in SLOT_GROUP_MEMBERS.items():
+            for name in members:
+                cname = f"{project}-{name}-1"
+                containers.append(
+                    RunningContainer(
+                        f"container-{project}-{name}",
+                        cname,
+                        {COMPOSE_PROJECT_LABEL: project, COMPOSE_SERVICE_LABEL: name},
+                    )
+                )
+                group_services.add(name)
+                container_names.add(cname)
+        for preset in load_presets().values():
+            svc = getattr(preset, "service", None)
+            if svc and svc not in group_services and svc not in container_names:
+                containers.append(RunningContainer(f"container-{svc}", svc, {}))
+                container_names.add(svc)
+        return containers
 
-    def _resolve_group(runtime, project, *, announce=True):
-        """The group half of the same fake, with the real signature (#312)."""
-        from lmer_cli.service import ServiceError, ServiceMember
-
-        calls.append((runtime, project, announce))
-        members = SLOT_GROUP_MEMBERS.get(project)
-        if not members:
-            raise ServiceError(
-                f"No running containers in compose project {project!r}"
-            )
-        return [
-            ServiceMember(name, f"container-{name}", f"{project}-{name}-1", "/")
-            for name in members
-        ]
-
-    monkeypatch.setattr(slots_mod, "resolve_container", _resolve)
-    monkeypatch.setattr(slots_mod, "resolve_group", _resolve_group)
+    monkeypatch.setattr(slots_mod, "list_running_containers", _list_running_containers)
     monkeypatch.setattr(slots_mod, "_detected_runtime", lambda: "a-runtime")
     # Module-level memos (probe answers, collision-warning dedup): no test may
     # inherit another's.

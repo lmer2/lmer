@@ -34,7 +34,7 @@ from work_repo import session_record
 from work_repo.run_state import derive_slug
 from work_repo.utils import classify_target, is_secret_env_name, repository_of, strip_url_credentials
 
-from . import resolve
+from . import local_work_repo, resolve
 from .clone_cache import (
     CACHE_ERROR,
     CACHE_FILE_ABSENT,
@@ -53,6 +53,7 @@ from .mounts import (
     CONTAINER_CLONE_CACHE_DIR,
     CONTAINER_GPG_AGENT_SOCKET_PATH,
     CONTAINER_RELEASE_SIGNING_KEY_PATH,
+    CONTAINER_TMP_DIR,
     MOUNT_LINKS_ENV,
     DirMountSpec,
     FileMountSpec,
@@ -71,11 +72,13 @@ from .mounts import (
     build_host_repo_ro_mount,
     build_host_uv_cache_mount,
     build_lmer_docs_mount,
+    build_tmpfs_tmp_mount,
     build_user_harness_mounts,
     build_user_mounts,
     build_workspace_mount,
     container_gpg_pubring_path,
     plan_credential_mounts,
+    resolve_host_credential_file,
     resolve_gpg_extra_socket,
     resolve_gpg_pubring,
     build_service_mode_mounts,
@@ -191,6 +194,7 @@ from .runtime import (
     MEMORY_HINT,
     repo_root_path,
     resolve_gate_ci_baseline,
+    resolve_tmpfs_tmp,
     resource_limit_plan,
     RUNTIME_ENV,
     _valid_cpus,
@@ -2316,8 +2320,13 @@ def _agents_child_harnesses(
         if name == session_harness.name:
             continue
         child = registry[name]
+        child_is_user = child.source_dir is not None
         missing = missing_credential_mounts(
-            child, lambda cred: (home / cred.host_path).exists()
+            child,
+            lambda cred, _child=child, _is_user=child_is_user: resolve_host_credential_file(
+                _child.name, cred.host_path, home=home, is_user=_is_user
+            )[0]
+            is not None,
         )
         if missing:
             paths = " / ".join(f"~/{cred.host_path}" for cred in missing)
@@ -2440,6 +2449,49 @@ def _resolve_afk_timeout_ms(explicit_value: str | None, slack_bridged: bool) -> 
     if explicit_value is not None:
         return explicit_value
     return "300000" if slack_bridged else None
+
+
+def _handle_work_repo(argv: list[str]) -> int:
+    """``lmer work-repo init [PATH]``: create a local work repo (#726).
+
+    Prints the ``.env`` line instead of editing ``.env``: a launch never
+    creates a work repo, and this command never changes which one is in use.
+    """
+    parser = argparse.ArgumentParser(
+        prog="lmer work-repo",
+        description="Manage a local work repo: a bare git repo on this host (docs/LOCAL-WORK-REPO.md)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    init_parser = sub.add_parser("init", help="Create a local work repo, or re-harden an existing one")
+    init_parser.add_argument(
+        "path",
+        nargs="?",
+        default=local_work_repo.DEFAULT_PATH,
+        help=f"Absolute path, ~/... or file:///... (default: {local_work_repo.DEFAULT_PATH})",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        path = local_work_repo.local_path(args.path)
+        if path is None:
+            error(f"❌ {args.path} is a remote URL; `lmer work-repo init` takes a local path")
+            return 2
+        created = local_work_repo.init(path)
+    except local_work_repo.LocalWorkRepoError as e:
+        error(f"❌ {e}")
+        return 2
+
+    if created:
+        success(f"✅ Created local work repo at {path}")
+    else:
+        success(f"✅ {path} is already a work repo; hardening re-applied, history untouched")
+    print()
+    print("Point lmer at it in ~/.lmer/.env:")
+    print(f"  LMER_WORK_REPO={path}")
+    print()
+    print("A local work repo has no forge host, so a generic GITLAB_TOKEN needs its host named:")
+    print("  LMER_GITLAB_TOKEN_HOST=<host your repositories live on>   (or set GITLAB_TOKEN_<host>)")
+    return 0
 
 
 def _handle_build(argv: list[str]) -> int:
@@ -2769,6 +2821,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "rebuild":
         error("'lmer rebuild' has been renamed to 'lmer build'. Please use 'lmer build' instead.")
         return 1
+    if argv and argv[0] == "work-repo":
+        return _handle_work_repo(argv[1:])
     # The orchestrator platform (issue #141) owns its own argument grammar, so it
     # is dispatched before task parsing like `build` is.
     if argv and argv[0] == "platform":
@@ -3375,6 +3429,15 @@ def main(argv: list[str] | None = None) -> int:
             if value
         },
     )
+    memory_limit = next(
+        (limit.value for limit in limits if limit.flag == "--memory"),
+        None,
+    )
+    tmpfs_tmp = resolve_tmpfs_tmp(
+        scope,
+        memory_value=memory_limit or ns.memory or None,
+        memory_capped=memory_limit is not None,
+    )
     gpu = gpu_grant_plan(runtime, scope)
     # Resolved on the host for the same scope (#452): the session's gate only
     # ever sees this one value, never the scoped spellings.
@@ -3492,6 +3555,23 @@ def main(argv: list[str] | None = None) -> int:
         run += build_dir_mounts(runtime, dir_mount_specs)
         for spec in dir_mount_specs:
             success(f"✅ Mounting directory: {spec.host} → {spec.container} ({spec.mode})")
+
+    tmp_claimed = any(
+        spec.container.rstrip("/") == CONTAINER_TMP_DIR
+        for spec in (*file_mount_specs, *dir_mount_specs)
+    )
+    if tmpfs_tmp.enabled and tmpfs_tmp.size:
+        if tmp_claimed:
+            info("ℹ️  Skipping default tmpfs on /tmp because an explicit mount claims /tmp")
+        else:
+            run += build_tmpfs_tmp_mount(tmpfs_tmp.size)
+            cap_note = "" if tmpfs_tmp.memory_capped else ", uncapped by --memory"
+            info(f"⚡ Mounting tmpfs on /tmp (size={tmpfs_tmp.size}, {tmpfs_tmp.source}{cap_note})")
+    elif tmpfs_tmp.skipped_reason:
+        info(
+            f"ℹ️  Skipping default tmpfs on /tmp ({tmpfs_tmp.skipped_reason}; "
+            "set LMER_TMPFS_TMP=1 to opt in anyway)"
+        )
 
     # Release credential gate (release-flow spec §4/§5): production release
     # credentials — the fine-grained GitHub PAT and the release SSH signing
@@ -3631,9 +3711,31 @@ def main(argv: list[str] | None = None) -> int:
     # Get work repo URL, convert to HTTPS if token available
     work_repo_url_original = os.environ.get("LMER_WORK_REPO", "")
     if not work_repo_url_original:
-        error("❌ LMER_WORK_REPO is required but not set. Configure it in your .env file.")
+        error(
+            "❌ LMER_WORK_REPO is required but not set. Configure it in your .env file, "
+            f"or create a local work repo with `{local_work_repo.INIT_COMMAND}`."
+        )
         return 2
-    work_repo_url = _convert_ssh_to_https_if_token_available(work_repo_url_original, for_work_repo=True)
+    try:
+        local_work_repo_path = local_work_repo.local_path(work_repo_url_original)
+        if local_work_repo_path is not None:
+            local_work_repo.check(local_work_repo_path)
+    except local_work_repo.LocalWorkRepoError as e:
+        error(f"❌ {e}")
+        return 2
+    if local_work_repo_path is not None:
+        problem = local_work_repo.serving_problem(local_work_repo_path)
+        if problem:
+            error(f"❌ {problem}")
+            return 2
+        # Only the socket directory: no path of the repo reaches the session.
+        work_repo_url = local_work_repo.CONTAINER_URL
+        run += build_dir_mounts(runtime, [DirMountSpec(
+            local_work_repo.host_socket_dir(), local_work_repo.CONTAINER_SOCKET_DIR, "ro",
+        )])
+        info(f"📦 Local work repo: {local_work_repo_path} (served by the platform)")
+    else:
+        work_repo_url = _convert_ssh_to_https_if_token_available(work_repo_url_original, for_work_repo=True)
 
     # Debug: show token lookup for work repo
     if work_repo_url_original.startswith("git@"):
@@ -3784,7 +3886,7 @@ def main(argv: list[str] | None = None) -> int:
         # inherit host Gemini/Google API keys.
         **{
             k: os.environ[k]
-            for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH")
+            for k in HARNESSES["agy"].credential_env
             if (harness.name == "agy" or "agy" in active_addons) and os.environ.get(k)
         },
         # Harness-specific fixed environment (registry defaults; a host-

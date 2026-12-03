@@ -14,12 +14,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from lmer_cli.container import clone_and_exec
+from hooks.statusline import SEGMENT_NAMES
 from lmer_cli.harness import HARNESSES
 from tests._claude_runner_harness import run_claude_runner, skip_if_npm_claude_present
 
@@ -61,7 +63,7 @@ def _make_executable(path: Path) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def run_harness_runner(binary: str, tmp_path, env=None):
+def run_harness_runner(binary: str, tmp_path, env=None, cwd=None):
     """Run libexec/<binary>-runner.sh with a stubbed harness binary.
 
     Returns (output, argv, env_dump) where argv is the stub's captured
@@ -97,6 +99,7 @@ def run_harness_runner(binary: str, tmp_path, env=None):
         capture_output=True,
         text=True,
         timeout=30,
+        cwd=cwd,
     )
 
     argv = []
@@ -296,6 +299,71 @@ class TestCodexRunner:
         assert "Agent memory" in context
 
 
+def _status_line_override(argv):
+    """The ``tui.status_line`` value passed with ``-c``, or ``None``."""
+    values = [
+        value for flag, value in zip(argv, argv[1:])
+        if flag == "-c" and value.startswith("tui.status_line=")
+    ]
+    assert len(values) <= 1, argv
+    return values[0] if values else None
+
+
+def test_base_codex_config_sets_the_default_status_line():
+    config = tomllib.loads(
+        (Path(__file__).parent.parent / "agent-files/codex/config.toml").read_text()
+    )
+    assert config["tui"]["status_line"] == [
+        "model-with-reasoning", "git-branch", "context-used",
+        "five-hour-limit", "weekly-limit",
+    ]
+    assert config["projects"]["/workspace"]["trust_level"] == "trusted"
+
+
+def test_codex_status_line_map_uses_lmer_segment_names():
+    runner = (LIBEXEC / "codex-runner.sh").read_text()
+    body = runner.split("codex_status_line_override() {", 1)[1].split("\n}\n", 1)[0]
+    mapped = set(re.findall(r"^\s+([0-9a-z]+)\)\s+item=", body, re.MULTILINE))
+    assert mapped == {"branch", "ctx", "model", "effort", "5h", "7d"}
+    assert mapped <= SEGMENT_NAMES
+
+
+@_skip_if_real_binary("codex")
+class TestCodexStatusLine:
+    @pytest.mark.parametrize("value", [None, "", "  ", "repo,task,cost,duration,lines,bogus"])
+    def test_no_override_without_a_mappable_name(self, tmp_path, value):
+        env = {} if value is None else {"LMER_STATUSLINE": value}
+        out, argv, _ = run_harness_runner("codex", tmp_path, env=env)
+        assert "--sandbox" in argv, out
+        assert _status_line_override(argv) is None
+        assert "Codex status line" not in out
+
+    @pytest.mark.parametrize("value", [
+        "repo, Branch ,task,CTX,model,effort,5h,7d,cost,ctx",
+        "repo,\nBranch ,task,CTX,\nmodel,effort,5h\n,7d,cost,ctx\n",
+    ])
+    def test_maps_names_in_order_and_skips_the_rest(self, tmp_path, value):
+        out, argv, _ = run_harness_runner(
+            "codex", tmp_path, env={"LMER_STATUSLINE": value},
+        )
+        expected = (
+            'tui.status_line=["git-branch","context-used","model","reasoning",'
+            '"five-hour-limit","weekly-limit"]'
+        )
+        assert _status_line_override(argv) == expected
+        assert f"Codex status line: {expected}" in out
+
+    def test_override_is_one_unglobbed_argument(self, tmp_path):
+        # The TOML brackets form a glob class; a matching file must not replace it.
+        cwd = tmp_path / "cwd"
+        cwd.mkdir()
+        (cwd / "tui.status_line=g").write_text("")
+        _, argv, _ = run_harness_runner(
+            "codex", tmp_path, env={"LMER_STATUSLINE": "branch"}, cwd=cwd,
+        )
+        assert _status_line_override(argv) == 'tui.status_line=["git-branch"]'
+
+
 @_skip_if_real_binary("pi")
 class TestPiRunner:
     def test_default_does_not_trust_project_resources(self, tmp_path):
@@ -413,9 +481,22 @@ class TestAgyRunner:
         global_dir = _global_agent_files(tmp_path, "agy/settings.json", '{"modelProvider": "gemini"}\n')
         (global_dir / "AGENTS.md").write_text("global rule line\n")
         run_harness_runner("agy", tmp_path, env={"LMER_GLOBAL_DIR": str(global_dir)})
-        assert (
-            tmp_path / ".gemini" / "antigravity-cli" / "settings.json"
-        ).read_text() == '{"modelProvider": "gemini"}\n'
+        settings = json.loads(
+            (tmp_path / ".gemini" / "antigravity-cli" / "settings.json").read_text()
+        )
+        assert settings["modelProvider"] == "gemini"
+        assert os.path.realpath(os.getcwd()) in settings["trustedWorkspaces"]
+        assert settings["enableTerminalSandbox"] is False
+        assert settings["allowNonWorkspaceAccess"] is True
+        assert settings["colorScheme"] == "terminal"
+        onboarding = json.loads(
+            (tmp_path / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json").read_text()
+        )
+        assert onboarding == {
+            "consumerOnboardingComplete": True,
+            "enterpriseOnboardingComplete": True,
+            "onboardingComplete": True,
+        }
         context = (tmp_path / ".gemini" / "config" / "AGENTS.md").read_text()
         assert "global rule line" in context
         assert "lmer-managed" in context
@@ -426,6 +507,184 @@ class TestAgyRunner:
         assert "memory restore" in record.read_text()
         context = (tmp_path / ".gemini" / "config" / "AGENTS.md").read_text()
         assert "Agent memory" in context
+
+    def test_host_side_files_seeded_writable_and_atomic_rename_succeeds(self, tmp_path):
+        global_dir = _global_agent_files(tmp_path, "agy/settings.json", '{"modelProvider": "fallback"}\n')
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cfg_dir = tmp_path / ".gemini" / "config"
+        cli_dir.mkdir(parents=True)
+        cfg_dir.mkdir(parents=True)
+        (cli_dir / "antigravity-oauth-token.host").write_text('{"token":"secret"}\n')
+        (cli_dir / "settings.host.json").write_text('{"colorScheme":"dark"}\n')
+        (cli_dir / "jetski_state.host.pbtxt").write_text('post_onboarding: true\n')
+        (cli_dir / "onboarding.host.json").write_text(
+            '{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":false,"onboardingComplete":true,"extra":1}\n'
+        )
+        (cli_dir / "installation_id.host").write_text('inst-123\n')
+        (cfg_dir / "config.host.json").write_text('{"plugins":{}}\n')
+        (cfg_dir / "mcp_config.host.json").write_text('{}\n')
+        (cli_dir / "credential-user-scope.host").write_text('consumer\n')
+        (cli_dir / "plugin-secrets.host.json").write_text('{"k":"v"}\n')
+
+        out, _, env = run_harness_runner("agy", tmp_path, env={"LMER_GLOBAL_DIR": str(global_dir)})
+
+        # Host settings win over bundled agent-files/agy/settings.json, remain writable,
+        # and merge workspace pre-trust + container-safe defaults.
+        settings_path = cli_dir / "settings.json"
+        settings = json.loads(settings_path.read_text())
+        assert settings["colorScheme"] == "dark"
+        assert settings["enableTerminalSandbox"] is False
+        assert settings["allowNonWorkspaceAccess"] is True
+        assert os.path.realpath(os.getcwd()) in settings["trustedWorkspaces"]
+        assert not settings_path.is_symlink()
+        assert stat.S_IMODE(settings_path.stat().st_mode) == 0o600
+        tmp_atomic = settings_path.with_suffix(".json.tmp")
+        tmp_atomic.write_text('{"colorScheme":"tokyo night"}\n')
+        os.replace(tmp_atomic, settings_path)
+        assert settings_path.read_text() == '{"colorScheme":"tokyo night"}\n'
+
+        onboarding = json.loads((cli_dir / "cache" / "onboarding.json").read_text())
+        assert onboarding == {
+            "consumerOnboardingComplete": True,
+            "enterpriseOnboardingComplete": True,
+            "onboardingComplete": True,
+            "extra": 1,
+        }
+        assert stat.S_IMODE((cli_dir / "cache" / "onboarding.json").stat().st_mode) == 0o600
+        assert (cli_dir / "jetski_state.pbtxt").read_text() == 'post_onboarding: true\n'
+        assert (cli_dir / "installation_id").read_text() == 'inst-123\n'
+        assert (cfg_dir / "config.json").read_text() == '{"plugins":{}}\n'
+        assert (cfg_dir / "mcp_config.json").read_text() == '{}\n'
+        ag_dir = tmp_path / ".config" / "antigravity"
+        assert (ag_dir / "credential-user-scope").read_text() == 'consumer\n'
+        assert (ag_dir / "plugin-secrets.json").read_text() == '{"k":"v"}\n'
+        oauth = cli_dir / "antigravity-oauth-token"
+        assert oauth.read_text() == '{"token":"secret"}\n'
+        assert stat.S_IMODE(oauth.stat().st_mode) == 0o600
+        assert stat.S_IMODE((cli_dir / "installation_id").stat().st_mode) == 0o644
+        assert env.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true"
+        assert env.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") == "1"
+        assert "OAuth token found" in out
+
+    def test_persistent_config_seeds_refresh_from_host_each_launch(self, tmp_path):
+        """~/.config is the shared, persistent container-home/.config bind: a
+        stale copy from an earlier session must not outlive a host change."""
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        ag_dir = tmp_path / ".config" / "antigravity"
+        ag_dir.mkdir(parents=True)
+        (ag_dir / "credential-user-scope").write_text("first-account\n")
+        (ag_dir / "plugin-secrets.json").write_text('{"k":"old"}\n')
+        (cli_dir / "credential-user-scope.host").write_text("second-account\n")
+        (cli_dir / "plugin-secrets.host.json").write_text('{"k":"rotated"}\n')
+
+        run_harness_runner("agy", tmp_path)
+
+        assert (ag_dir / "credential-user-scope").read_text() == "second-account\n"
+        assert (ag_dir / "plugin-secrets.json").read_text() == '{"k":"rotated"}\n'
+        assert stat.S_IMODE((ag_dir / "plugin-secrets.json").stat().st_mode) == 0o600
+        assert not list(ag_dir.glob(".tmp.*"))
+
+        # No host file: whatever the session has stays put.
+        (cli_dir / "plugin-secrets.host.json").unlink()
+        run_harness_runner("agy", tmp_path)
+        assert (ag_dir / "plugin-secrets.json").read_text() == '{"k":"rotated"}\n'
+
+    def test_existing_writable_settings_not_overwritten_by_host_seed(self, tmp_path):
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        (cli_dir / "settings.host.json").write_text('{"from":"host"}\n')
+        (cli_dir / "settings.json").write_text('{"from":"existing"}\n')
+
+        run_harness_runner("agy", tmp_path)
+        settings = json.loads((cli_dir / "settings.json").read_text())
+        assert settings["from"] == "existing"
+        assert os.path.realpath(os.getcwd()) in settings["trustedWorkspaces"]
+
+    def test_pretrust_preserves_existing_workspaces_and_handles_danger_zone(self, tmp_path):
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        cwd_real = os.path.realpath(os.getcwd())
+        settings_path = cli_dir / "settings.json"
+        settings_path.write_text(
+            json.dumps(
+                {
+                    "colorScheme": "tokyo night",
+                    "allowNonWorkspaceAccess": False,
+                    "toolPermission": "request-review",
+                    "trustedWorkspaces": ["/host/project", cwd_real],
+                }
+            )
+        )
+
+        # Outside danger zone, explicit allowNonWorkspaceAccess=false and
+        # toolPermission=request-review stay untouched.
+        run_harness_runner("agy", tmp_path)
+        settings = json.loads(settings_path.read_text())
+        assert settings["colorScheme"] == "tokyo night"
+        assert settings["allowNonWorkspaceAccess"] is False
+        assert settings["toolPermission"] == "request-review"
+        assert settings["enableTerminalSandbox"] is False
+        assert settings["trustedWorkspaces"].count(cwd_real) == 1
+        assert "/host/project" in settings["trustedWorkspaces"]
+
+        # Under LMER_DANGER_ZONE=1, allowNonWorkspaceAccess and toolPermission
+        # switch to full bypass.
+        run_harness_runner("agy", tmp_path, env={"LMER_DANGER_ZONE": "1"})
+        settings_dz = json.loads(settings_path.read_text())
+        assert settings_dz["allowNonWorkspaceAccess"] is True
+        assert settings_dz["toolPermission"] == "always-proceed"
+
+    def test_invalid_settings_json_warns_and_is_left_untouched(self, tmp_path):
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        settings_path = cli_dir / "settings.json"
+        settings_path.write_text("{not valid json\n")
+
+        out, _, _ = run_harness_runner("agy", tmp_path)
+        assert "Could not pre-trust" in out
+        assert settings_path.read_text() == "{not valid json\n"
+
+    def test_slash_commands_rendered_as_agy_skills(self, tmp_path):
+        global_dir = _global_claude_command(
+            tmp_path,
+            "start.md",
+            "---\ndescription: Start task (supports work modes: finish, phasic)\n"
+            "allowed-tools: Bash(work:*)\n---\n!bash /Agents/global/hooks/start.sh\n",
+        )
+        out, _, _ = run_harness_runner(
+            "agy",
+            tmp_path,
+            env={
+                "LMER_GLOBAL_DIR": str(global_dir),
+                "LMER_PYTHON": sys.executable,
+                "PYTHONPATH": str(SRC),
+            },
+        )
+        skill = (tmp_path / ".gemini" / "config" / "skills" / "start" / "SKILL.md").read_text()
+        assert 'name: "start"' in skill
+        assert 'description: "Start task (supports work modes: finish, phasic)"' in skill
+        assert "allowed-tools" not in skill
+        assert "Run `bash /Agents/global/hooks/start.sh`" in skill
+        assert "Rendered 1 agy slash-command skill(s)" in out
+
+    def test_self_dev_skips_add_dir_global(self, tmp_path):
+        _, argv, _ = run_harness_runner("agy", tmp_path, env={"LMER_SELF_DEV": "1"})
+        assert "--add-dir" not in argv
+        settings = json.loads(
+            (tmp_path / ".gemini" / "antigravity-cli" / "settings.json").read_text()
+        )
+        assert os.path.realpath(os.getcwd()) in settings["trustedWorkspaces"]
+        assert "/Agents/global" not in settings["trustedWorkspaces"]
+
+    def test_missing_credentials_warns_even_when_settings_exist(self, tmp_path):
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        (cli_dir / "settings.host.json").write_text('{"colorScheme":"dark"}\n')
+
+        out, _, _ = run_harness_runner("agy", tmp_path)
+        assert "No agy credentials found" in out
+        assert "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1" in out
 
 
 class TestProvisionConfigFallback:

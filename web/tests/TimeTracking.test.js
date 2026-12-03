@@ -15,7 +15,7 @@ vi.mock('../src/api.js', async importOriginal => ({
   ...await importOriginal(), fetchState: vi.fn(), fetchProjects: vi.fn(), fetchAssistantConfig: vi.fn(),
   fetchAssistantInstructions: vi.fn(), fetchChannelRoutes: vi.fn(), updateProject: vi.fn(),
   fetchTimeStatus: vi.fn(), startTime: vi.fn(), stopTime: vi.fn(), updateTime: vi.fn(),
-  setTimeAutomatic: vi.fn(), fetchTimeEntries: vi.fn(),
+  setTimeAutomatic: vi.fn(), fetchTimeEntries: vi.fn(), holdTime: vi.fn(), releaseHold: vi.fn(),
 }))
 
 const board = {
@@ -102,6 +102,8 @@ beforeEach(() => {
   api.updateTime.mockResolvedValue({ ok: true, outcome: 'updated' })
   api.setTimeAutomatic.mockResolvedValue({ ok: true, outcome: 'updated' })
   api.fetchTimeEntries.mockResolvedValue({ person: 'pat', rows: [], count: 0, filters: {}, problems: [] })
+  api.holdTime.mockResolvedValue({ ok: true, outcome: 'held' })
+  api.releaseHold.mockResolvedValue({ ok: true, outcome: 'released' })
 })
 
 it('opens and closes the time-tracking bar from the clock in the header', async () => {
@@ -1084,4 +1086,87 @@ it('keeps what is typed when a poll changes the running timer\'s unassigned fiel
   await wrapper.setProps({ status: status({ prompts: [prompt13], running: { ...timer, unassigned: [] } }) })
   await flushPromises()
   expect(wrapper.get('.time-field[data-field="task_id"] input').element.value).toBe('zzz999q')
+})
+
+
+// --- working away (issue #753) -------------------------------------------------------
+
+const dialog = () => document.querySelector('.time-away-dialog .v-card')
+async function openAway(wrapper) {
+  await wrapper.get('.time-away').trigger('click')
+  await flushPromises()
+  return dialog()
+}
+function typeNote(text) {
+  const input = dialog().querySelector('.time-away-note input')
+  input.value = text
+  input.dispatchEvent(new Event('input'))
+}
+const chip = (label) => [...dialog().querySelectorAll('.time-away-lengths .v-chip')].find(item => item.textContent.trim() === label)
+const confirmButton = () => dialog().querySelector('.time-away-confirm')
+
+it('holds the running entry with a note and a length picked in one dialog', async () => {
+  const wrapper = mountPane(TimeTrackingBar, { status: status({ running: running({ mode: 'auto' }) }), defaultProject: 'alpha' })
+  await flushPromises()
+  const card = await openAway(wrapper)
+  expect(card.textContent).toContain('Working away')
+  expect([...card.querySelectorAll('.time-away-lengths .v-chip')].map(item => item.textContent.trim()))
+    .toEqual(['15m', '30m', '1h', '2h'])
+  expect(chip('30m').classList.contains('text-primary')).toBe(true)
+  expect(confirmButton().disabled).toBe(true)
+  typeNote('reviewing PRs')
+  chip('1h').click()
+  await flushPromises()
+  confirmButton().click()
+  await flushPromises()
+  expect(api.holdTime).toHaveBeenCalledWith({ note: 'reviewing PRs', minutes: 60, project: 'alpha' })
+  expect(wrapper.emitted('changed')).toHaveLength(1)
+  wrapper.unmount()
+})
+
+it('shows a held entry as away until its limit, and Back ends the hold', async () => {
+  const hold = { start: '2026-10-29T09:00:00Z', until: '2026-10-29T10:00:00Z', note: 'reviewing PRs' }
+  const wrapper = mountPane(TimeTrackingBar, { status: status({ running: running({ mode: 'auto', hold }) }),
+    defaultProject: 'alpha' })
+  await flushPromises()
+  expect(wrapper.get('.time-away-line').text()).toMatch(/^Away: reviewing PRs · until \d\d?:\d\d/)
+  expect(wrapper.get('.time-bar-slim').attributes('aria-label')).toContain('away: reviewing PRs')
+  expect(wrapper.find('.time-away').exists()).toBe(false)
+  await wrapper.get('.time-back').trigger('click')
+  await flushPromises()
+  expect(api.releaseHold).toHaveBeenCalledWith({ project: 'alpha' })
+  expect(wrapper.emitted('changed')).toHaveLength(1)
+})
+
+it('starts a held entry on the bar\'s project when nothing runs', async () => {
+  const wrapper = mountPane(TimeTrackingBar, { status: status(), defaultProject: 'beta' })
+  await flushPromises()
+  await openAway(wrapper)
+  typeNote('call with acme')
+  await flushPromises()
+  confirmButton().click()
+  await flushPromises()
+  expect(api.holdTime).toHaveBeenCalledWith({ note: 'call with acme', minutes: 30, project: 'beta',
+    client: undefined, title: undefined, fields: {} })
+  wrapper.unmount()
+})
+
+it('says why a held entry cannot start while a required field is empty', async () => {
+  const wrapper = mountPane(TimeTrackingBar, { status: status(), defaultProject: 'alpha' })
+  await flushPromises()
+  const card = await openAway(wrapper)
+  typeNote('reviewing PRs')
+  await flushPromises()
+  expect(card.querySelector('.time-away-blocked').textContent).toContain('needs Board task')
+  expect(confirmButton().disabled).toBe(true)
+  wrapper.unmount()
+})
+
+it('offers Away in the slim bar on a phone', async () => {
+  api.fetchTimeStatus.mockResolvedValue(status({ running: running() }))
+  const wrapper = mountApp({ width: 390 })
+  await flushPromises()
+  await poll()
+  expect(bar(wrapper).find('.time-bar-slim .time-away').exists()).toBe(true)
+  wrapper.unmount()
 })

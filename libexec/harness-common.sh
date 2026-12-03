@@ -327,17 +327,13 @@ harness_provision_config() {
     fi
 }
 
-# ── Pi slash commands as prompt templates ──
-# Pi loads markdown prompt templates from ~/.pi/agent/prompts/ as /name slash
-# commands. Render lmer's Claude command files
-# (agent-files/claude/commands/*.md) into that directory so /start,
-# /followup, the gate commands etc. exist on Pi. Work-repo
-# commands override global ones of the same name — the same precedence as
-# claude_link_agent_files. Conversion lives in
+# ── Slash commands (prompt templates & agy skills) ──
+# Render lmer's Claude command files (agent-files/claude/commands/*.md) for a
+# core-tier harness. Work-repo commands override global ones of the same name —
+# the same precedence as claude_link_agent_files. Conversion lives in
 # lmer_cli.container.prompt_templates.
-#   harness_render_prompt_templates <target-dir>
-harness_render_prompt_templates() {
-    local target="$1"
+_harness_render_command_templates() {
+    local format="$1" target="$2"
     [ -n "$target" ] || return 0
     local sources=() work_root
     if [ -n "$HARNESS_GLOBAL_DIR" ] && [ -d "$HARNESS_GLOBAL_DIR/agent-files/claude/commands" ]; then
@@ -349,9 +345,23 @@ harness_render_prompt_templates() {
     fi
     [ "${#sources[@]}" -gt 0 ] || return 0
     if ! "${LMER_PYTHON:-python3}" -m lmer_cli.container.prompt_templates \
-        "$target" "${sources[@]}"; then
+        --format "$format" "$target" "${sources[@]}"; then
         echo "⚠️  Prompt-template render failed (continuing without slash commands)"
     fi
+}
+
+# Pi loads markdown prompt templates from ~/.pi/agent/prompts/ as /name slash
+# commands.
+#   harness_render_prompt_templates <target-dir>
+harness_render_prompt_templates() {
+    _harness_render_command_templates "pi" "$1"
+}
+
+# Antigravity CLI (agy) exposes skills from ~/.gemini/config/skills/<name>/SKILL.md
+# as native /name slash commands with autocomplete.
+#   harness_render_agy_skills <target-dir>
+harness_render_agy_skills() {
+    _harness_render_command_templates "agy-skills" "$1"
 }
 
 # ── Agent memory restore ──

@@ -16,6 +16,9 @@ import secrets
 import unicodedata
 from typing import Callable, Optional
 
+from lmer_cli.runref import REFERENCE_PREFIX
+from lmer_timesheet import SessionRef
+
 from . import store
 from .project_context import assistant_dir
 from .transcripts import scrub_credentials
@@ -125,6 +128,23 @@ def count() -> Optional[int]:
         return None
 
 
+def run_key(value) -> Optional[str]:
+    """The run key a task is for (#753, D30), as written: the key or its
+    ``lmer://run/`` link; ``None`` for none. Only its shape is checked here."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if not isinstance(value, str):
+        raise TaskError("run must be a run key: host/project/<uid or slug>")
+    key = value.strip()
+    if key.startswith(REFERENCE_PREFIX):
+        key = key[len(REFERENCE_PREFIX):]
+    try:
+        SessionRef(run=key)
+    except ValueError as exc:
+        raise TaskError(f"run: {exc}") from None
+    return key
+
+
 def add(body: dict, *, commit: Commit = None) -> dict:
     title = _line(body.get("title"), field="title", limit=MAX_TITLE_CHARS, required=True)
     task = {
@@ -134,6 +154,9 @@ def add(body: dict, *, commit: Commit = None) -> dict:
         "kind": _kind(body.get("kind")),
         "state": _line(body.get("state"), field="state", limit=MAX_STATE_CHARS),
     }
+    run = run_key(body.get("run"))
+    if run:
+        task["run"] = run
     path = _path()
     with store.mutating(path):
         tasks = _read()
@@ -162,13 +185,17 @@ def update(task_id: str, body: dict, *, commit: Commit = None) -> dict:
         changes["kind"] = _kind(body.get("kind"))
     if "state" in body:
         changes["state"] = _line(body.get("state"), field="state", limit=MAX_STATE_CHARS)
+    if "run" in body:
+        changes["run"] = run_key(body.get("run"))
     if not changes:
-        raise TaskError("nothing to update: give title, description, kind or state")
+        raise TaskError("nothing to update: give title, description, kind, state or run")
     path = _path()
     with store.mutating(path):
         tasks = _read()
         task = _find(tasks, task_id)
         task.update(changes, updated_at=store.utc_now_iso())
+        if "run" in task and not task["run"]:
+            del task["run"]
         if commit:
             commit(task)
         _write(tasks)

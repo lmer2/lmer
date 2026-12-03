@@ -24,9 +24,11 @@ The service probe is memoised for :data:`PROBE_TTL_SECONDS` because the fleet
 payload is polled every ten seconds and a subprocess per slot per poll is a
 cost a row does not need; the spawn path asks for a fresh answer instead, since
 a poll can afford a stale one and an action taken on it cannot. A poll also
-never waits longer than :data:`PROBE_WAIT_SECONDS` for a probe, which runs on
-its own thread, one per binding. The probe holds
+never waits longer than :data:`PROBE_WAIT_SECONDS` for a shared snapshot probe,
+which runs on one background thread per runtime via
+:func:`lmer_cli.service.list_running_containers`. The probe holds
 no opinion about the container runtime — it passes one to
+:func:`lmer_cli.service.list_running_containers` and
 :func:`lmer_cli.service.resolve_container`.
 """
 
@@ -48,6 +50,7 @@ from lmer_cli.cli import ParseRefused, parse_args
 from lmer_cli.presets import PRESETS_FILE_ENV, load_presets
 from lmer_cli.service import (
     ServiceError,
+    list_running_containers,
     member_names,
     resolve_container,
     resolve_group,
@@ -453,17 +456,15 @@ def equivalent_slots(config, request):
 
 # --- the service probe ------------------------------------------------------
 
-#: ``(runtime, kind, name) -> (deadline, reason or None, member names)``.
-#: The members ride along because the group probe already resolved them and
-#: occupancy needs them (issue #312). Guarded by
-#: :data:`_PROBE_LOCK`: the daemon serves its routes from a threadpool, so two
-#: polls can overlap.
-_PROBE_CACHE: dict[tuple[str, str, str], tuple[float, Optional[str], tuple]] = {}
+#: ``runtime -> (deadline, containers_or_None, error_reason_or_None)``.
+#: One running-container snapshot shared across every binding in a probe cycle.
+#: Guarded by :data:`_PROBE_LOCK`.
+_PROBE_CACHE: dict[str, tuple[float, Optional[list], Optional[str]]] = {}
 _PROBE_LOCK = threading.Lock()
 
-#: ``key -> Event`` for the one background probe in flight per binding, set when
-#: it has answered. Guarded by :data:`_PROBE_LOCK`.
-_PROBE_FLIGHTS: dict[tuple[str, str, str], threading.Event] = {}
+#: ``runtime -> Event`` for the one background snapshot fetch in flight per
+#: runtime, set when it has answered. Guarded by :data:`_PROBE_LOCK`.
+_PROBE_FLIGHTS: dict[str, threading.Event] = {}
 #: Bumped by :func:`clear_probe_cache`, so a probe started before a clear does
 #: not write its answer into the cleared cache.
 _PROBE_GENERATION = 0
@@ -473,20 +474,29 @@ _PROBE_GENERATION = 0
 _READ_DEADLINE: contextvars.ContextVar = contextvars.ContextVar(
     "lmer_platform_slots_read_deadline", default=None
 )
+#: Per-read uncached snapshot map ``{runtime: (containers, error_reason)}`` so
+#: ``cached=False`` reads also share one runtime query across all slots/groups.
+_READ_SNAPSHOT: contextvars.ContextVar = contextvars.ContextVar(
+    "lmer_platform_slots_read_snapshot", default=None
+)
 
 
 def _begin_read():
-    """Start one :data:`PROBE_WAIT_SECONDS` budget for a whole read, however
-    many bindings it probes; ``None`` inside a read that already has one.
+    """Start one :data:`PROBE_WAIT_SECONDS` budget and fresh uncached-snapshot
+    map for a whole read; ``None`` inside a read that already has one.
     Hand the result to :func:`_end_read`."""
     if _READ_DEADLINE.get() is not None:
         return None
-    return _READ_DEADLINE.set(time.monotonic() + PROBE_WAIT_SECONDS)
+    deadline_token = _READ_DEADLINE.set(time.monotonic() + PROBE_WAIT_SECONDS)
+    snapshot_token = _READ_SNAPSHOT.set({})
+    return (deadline_token, snapshot_token)
 
 
 def _end_read(token) -> None:
     if token is not None:
-        _READ_DEADLINE.reset(token)
+        deadline_token, snapshot_token = token
+        _READ_SNAPSHOT.reset(snapshot_token)
+        _READ_DEADLINE.reset(deadline_token)
 
 #: Slot name → the session ids last warned about, so a collision warns on a
 #: *transition* rather than on every ten-second poll. Guarded by
@@ -497,8 +507,9 @@ _WARNED_COLLISIONS: dict[str, frozenset] = {}
 def clear_probe_cache() -> None:
     """Forget the module's memoised state: probe answers and warning dedup.
 
-    Not called on a config reload — the cache is keyed on the service name, so
-    a slot pointed at a different service simply misses.
+    Not called on a config reload — the cache holds the runtime snapshot, so
+    a slot pointed at a different service simply evaluates against it or
+    misses on a fresh runtime.
     """
     global _PROBE_GENERATION
     with _PROBE_LOCK:
@@ -557,7 +568,16 @@ def group_members(
         runtime = _detected_runtime()
     if runtime is None:
         raise ServiceError("no container runtime is available on this host")
-    return member_names(resolve_group(runtime, project, announce=False))
+    snapshot = list_running_containers(runtime)
+    return member_names(
+        resolve_group(
+            runtime,
+            project,
+            announce=False,
+            containers=snapshot,
+            include_workdir=False,
+        )
+    )
 
 
 def _probe(
@@ -585,6 +605,85 @@ def group_membership(
     return _probe_full((_GROUP, project), runtime=runtime, cached=cached)
 
 
+def _evaluate_from_snapshot(
+    runtime: str,
+    kind: str,
+    name: str,
+    containers: Optional[list],
+    error_reason: Optional[str],
+) -> tuple:
+    """Resolve one slot binding from a pre-fetched container snapshot."""
+    if error_reason is not None:
+        return error_reason, ()
+    members: tuple = ()
+    try:
+        if kind == _GROUP:
+            members = tuple(
+                member_names(
+                    resolve_group(
+                        runtime,
+                        name,
+                        announce=False,
+                        containers=containers,
+                        include_workdir=False,
+                    )
+                )
+            )
+        else:
+            resolve_container(runtime, name, announce=False, containers=containers)
+        return None, members
+    except ServiceError as exc:
+        # The resolver's own text, so the row can tell "nothing matched" from
+        # "the runtime could not be queried". Flattened because the no-match
+        # message lists the running containers and a row is one line.
+        return " ".join(str(exc).split()), ()
+
+
+def _measure(
+    runtime: str, *, generation: Optional[int] = None
+) -> tuple[Optional[list], Optional[str]]:
+    """Fetch a running-container snapshot once and update :data:`_PROBE_CACHE`."""
+    containers: Optional[list] = None
+    error_reason: Optional[str] = None
+    try:
+        containers = list_running_containers(runtime)
+    except ServiceError as exc:
+        error_reason = " ".join(str(exc).split())
+
+    # Deadline taken *after* the probe returns: the query can itself take the
+    # runtime's ten-second timeout, and an answer dated from before it would
+    # arrive having already spent a third of its life.
+    with _PROBE_LOCK:
+        if generation is None or generation == _PROBE_GENERATION:
+            _PROBE_CACHE[runtime] = (
+                time.monotonic() + PROBE_TTL_SECONDS,
+                containers,
+                error_reason,
+            )
+    return containers, error_reason
+
+
+def _fly(runtime: str, flight: threading.Event, generation: int) -> None:
+    try:
+        _measure(runtime, generation=generation)
+    except Exception as exc:  # noqa: BLE001 - a background probe has nobody to raise to
+        logger.exception("platform_slot_probe_failed runtime=%s", runtime)
+        # Cached like any answer, so a probe that always raises costs one
+        # thread and one traceback per TTL, and the row says what happened.
+        with _PROBE_LOCK:
+            if generation == _PROBE_GENERATION:
+                _PROBE_CACHE[runtime] = (
+                    time.monotonic() + PROBE_TTL_SECONDS,
+                    None,
+                    f"the service probe failed: {exc!r}",
+                )
+    finally:
+        with _PROBE_LOCK:
+            if _PROBE_FLIGHTS.get(runtime) is flight:
+                del _PROBE_FLIGHTS[runtime]
+        flight.set()
+
+
 def _probe_full(
     binding: tuple,
     *,
@@ -603,88 +702,59 @@ def _probe_full(
         return "no container runtime is available on this host", ()
 
     kind, name = binding
-    key = (runtime, kind, name)
     if not cached:
-        return _measure(key)
+        read_snaps = _READ_SNAPSHOT.get()
+        if isinstance(read_snaps, dict) and runtime in read_snaps:
+            containers, error_reason = read_snaps[runtime]
+        else:
+            containers, error_reason = _measure(runtime)
+            if isinstance(read_snaps, dict):
+                read_snaps[runtime] = (containers, error_reason)
+        return _evaluate_from_snapshot(runtime, kind, name, containers, error_reason)
 
+    cached_hit = None
     with _PROBE_LOCK:
-        entry = _PROBE_CACHE.get(key)
+        entry = _PROBE_CACHE.get(runtime)
         if entry is not None and entry[0] > time.monotonic():
-            return entry[1], entry[2]
-        flight = _PROBE_FLIGHTS.get(key)
-        if flight is None:
-            flight = threading.Event()
-            _PROBE_FLIGHTS[key] = flight
-            # Off the request thread: the fleet read must not wait out a
-            # runtime that cannot answer, and one probe per binding means a
-            # stuck runtime costs one thread, not one per poll.
-            try:
-                threading.Thread(
-                    target=_fly, args=(key, flight, _PROBE_GENERATION),
-                    name="lmer-platform-slot-probe", daemon=True,
-                ).start()
-            except RuntimeError as exc:
-                # No flight left registered that nothing will ever land:
-                # the next read tries again rather than waiting it out.
-                del _PROBE_FLIGHTS[key]
-                flight.set()
-                logger.warning("platform_slot_probe_start_failed binding=%s error=%s", name, exc)
+            cached_hit = (entry[1], entry[2])
+        else:
+            flight = _PROBE_FLIGHTS.get(runtime)
+            if flight is None:
+                flight = threading.Event()
+                _PROBE_FLIGHTS[runtime] = flight
+                # Off the request thread: the fleet read must not wait out a
+                # runtime that cannot answer, and one snapshot per runtime
+                # means a stuck runtime costs one thread, not one per poll.
+                try:
+                    threading.Thread(
+                        target=_fly,
+                        args=(runtime, flight, _PROBE_GENERATION),
+                        name="lmer-platform-slot-probe",
+                        daemon=True,
+                    ).start()
+                except RuntimeError as exc:
+                    # No flight left registered that nothing will ever land:
+                    # the next read tries again rather than waiting it out.
+                    del _PROBE_FLIGHTS[runtime]
+                    flight.set()
+                    logger.warning(
+                        "platform_slot_probe_start_failed binding=%s error=%s",
+                        name,
+                        exc,
+                    )
+    if cached_hit is not None:
+        return _evaluate_from_snapshot(
+            runtime, kind, name, cached_hit[0], cached_hit[1]
+        )
     deadline = _READ_DEADLINE.get()
     wait = PROBE_WAIT_SECONDS if deadline is None else deadline - time.monotonic()
     if wait > 0:
         flight.wait(min(wait, PROBE_WAIT_SECONDS))
     with _PROBE_LOCK:
-        entry = _PROBE_CACHE.get(key)
+        entry = _PROBE_CACHE.get(runtime)
     if entry is not None:
-        return entry[1], entry[2]
+        return _evaluate_from_snapshot(runtime, kind, name, entry[1], entry[2])
     return PROBE_UNANSWERED, ()
-
-
-def _fly(key: tuple, flight: threading.Event, generation: int) -> None:
-    try:
-        _measure(key, generation=generation)
-    except Exception as exc:  # noqa: BLE001 - a background probe has nobody to raise to
-        logger.exception("platform_slot_probe_failed binding=%s", key[1:])
-        # Cached like any answer, so a probe that always raises costs one
-        # thread and one traceback per TTL, and the row says what happened.
-        with _PROBE_LOCK:
-            if generation == _PROBE_GENERATION:
-                _PROBE_CACHE[key] = (
-                    time.monotonic() + PROBE_TTL_SECONDS,
-                    f"the service probe failed: {exc!r}", (),
-                )
-    finally:
-        with _PROBE_LOCK:
-            if _PROBE_FLIGHTS.get(key) is flight:
-                del _PROBE_FLIGHTS[key]
-        flight.set()
-
-
-def _measure(key: tuple, *, generation: Optional[int] = None) -> tuple:
-    """Run the probe for *key* now and cache its answer."""
-    runtime, kind, name = key
-    members: tuple = ()
-    try:
-        if kind == _GROUP:
-            members = tuple(
-                member_names(resolve_group(runtime, name, announce=False))
-            )
-        else:
-            resolve_container(runtime, name, announce=False)
-        reason: Optional[str] = None
-    except ServiceError as exc:
-        # The resolver's own text, so the row can tell "nothing matched" from
-        # "the runtime could not be queried". Flattened because the no-match
-        # message lists the running containers and a row is one line.
-        reason = " ".join(str(exc).split())
-
-    # Deadline taken *after* the probe returns: the query can itself take the
-    # runtime's ten-second timeout, and an answer dated from before it would
-    # arrive having already spent a third of its life.
-    with _PROBE_LOCK:
-        if generation is None or generation == _PROBE_GENERATION:
-            _PROBE_CACHE[key] = (time.monotonic() + PROBE_TTL_SECONDS, reason, members)
-    return reason, members
 
 
 # --- status -----------------------------------------------------------------

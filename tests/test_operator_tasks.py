@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from hooks.start import render_taskdef_template
-from lmer_platform import api, assistant, assistant_conversation, config, ctl, operator_tasks, projects, store
+from lmer_platform import api, assistant, assistant_conversation, config, ctl, operator_tasks, projects, runs, store
 from lmer_platform import project_context as scope
 from tests.conftest import strip_lmer_env
 from tests.test_platform_projects import fleet  # noqa: F401
@@ -359,3 +359,22 @@ def test_ratchet_reads_the_task_section_only_with_the_platform_reachable(monkeyp
         assert "counts as merged once it does; check again before you call it dismissed" in prose
         assert "Any other clear whose effect you cannot verify is a dismissal" in prose
         assert "withdraw what no longer applies, or tell the operator the list is full" in prose
+
+
+def test_a_task_carries_the_run_it_is_for(host):
+    """Issue #753 (D30): the run whose time a clear or note credits, set by whoever files it."""
+    http, _operator, alpha, _beta = host
+    ratchet = credential(alpha["id"])
+    key = "forge.test/team/app/fix-12"
+    with scope.bound(alpha["id"]):
+        runs.track("forge.test", "team/app", "fix-12")
+    filed = http.post("/api/assistant/tasks", json={"title": "Merge !12", "run": f"lmer://run/{key}"},
+                      headers=ratchet)
+    assert filed.status_code == 201, filed.text
+    assert filed.json()["run"] == key
+    bad = http.post("/api/assistant/tasks", json={"title": "x", "run": "not a key"}, headers=ratchet)
+    assert bad.status_code == 400
+    cleared = http.patch(f"/api/assistant/tasks/{filed.json()['id']}", json={"run": ""}, headers=ratchet)
+    assert cleared.status_code == 200 and "run" not in cleared.json()
+    plain = http.post("/api/assistant/tasks", json={"title": "Rotate the token"}, headers=ratchet).json()
+    assert "run" not in plain

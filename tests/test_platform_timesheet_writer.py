@@ -36,11 +36,7 @@ WAIT_SECONDS = 60
 def _clean_env(monkeypatch):
     strip_lmer_env(monkeypatch)
     for name in ("LMER_WORK_REPO", "LMER_WORK_REPO_TOKEN", "GITLAB_TOKEN_worklog",
-                 "GITLAB_TOKEN", "GITLAB_TOKEN_git_example_com", "GIT_CONFIG_COUNT",
-                 # A session that exports an identity would override the writer's
-                 # ``-c user.*`` and fail the identity assertions.
-                 "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
-                 "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+                 "GITLAB_TOKEN", "GITLAB_TOKEN_git_example_com", "GIT_CONFIG_COUNT"):
         monkeypatch.delenv(name, raising=False)
     yield
     timesheet_writer.register_writer(None)
@@ -169,6 +165,49 @@ def test_writer_identity_comes_from_config(platform_root, remote):
     timesheet_writer.TimesheetWriter(config).drain_once()
     assert _git("--git-dir", str(remote), "log", "-1", "--format=%an <%ae>", "main") \
         == "Time Bot <time-bot@example.com>"
+
+
+WRITER = f"{cfg.DEFAULT_TIME_WRITER_NAME} <{cfg.DEFAULT_TIME_WRITER_EMAIL}>"
+OPERATOR_KEYS = {"AUTHOR_NAME": "Container Operator", "AUTHOR_EMAIL": "operator@example.com",
+                 "COMMITTER_NAME": "Container Operator", "COMMITTER_EMAIL": "operator@example.com"}
+
+
+def _operator_identity_env(monkeypatch, tmp_path=None):
+    """What an lmer container exports when LMER_GIT_USER_NAME/_EMAIL is set."""
+    for key, value in OPERATOR_KEYS.items():
+        monkeypatch.setenv(f"GIT_{key}", value)
+
+
+def _operator_identity_global_config(monkeypatch, tmp_path):
+    # Git reads author.*/committer.* from any scope before user.* from any scope.
+    gitconfig = tmp_path / "global.gitconfig"
+    gitconfig.write_text("".join(
+        f"[{section}]\n\tname = Container Operator\n\temail = operator@example.com\n"
+        for section in ("author", "committer")), encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+
+
+def _operator_identity_command_line_config(monkeypatch, tmp_path):
+    # The same channel as `git -c`, which beats the clone's own config.
+    pairs = [("user.name", "Container Operator"), ("user.email", "operator@example.com")]
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(pairs)))
+    for index, (key, value) in enumerate(pairs):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{index}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", value)
+
+
+@pytest.mark.parametrize("operator_identity", [
+    _operator_identity_env,
+    _operator_identity_global_config,
+    _operator_identity_command_line_config,
+], ids=["env", "global-config", "command-line-config"])
+def test_writer_identity_beats_an_inherited_identity(config, remote, monkeypatch, tmp_path,
+                                                     operator_identity):
+    operator_identity(monkeypatch, tmp_path)
+    timesheet_store.enqueue(_entry(1))
+    assert timesheet_writer.TimesheetWriter(config).drain_once().delivered == 1
+    assert _git("--git-dir", str(remote), "log", "-1", "--format=%an <%ae>|%cn <%ce>", "main") \
+        == f"{WRITER}|{WRITER}"
 
 
 def test_clone_is_owner_only_and_separate_from_the_mirror(config):
@@ -334,6 +373,8 @@ def test_upstream_commit_made_meanwhile_is_rebased_over(config, remote, tmp_path
         return real_git(args, **kwargs)
 
     monkeypatch.setattr(timesheet_writer, "_git", racing_git)
+    # The rebase writes a new committer line; it must be the writer's too.
+    _operator_identity_global_config(monkeypatch, tmp_path)
     entry = _entry(1)
     timesheet_store.enqueue(entry)
 
@@ -343,6 +384,8 @@ def test_upstream_commit_made_meanwhile_is_rebased_over(config, remote, tmp_path
     assert _upstream_subjects(remote) == ["seed", "meanwhile", _subject(entry)]
     assert _upstream_files(remote) == {"README.md", "elsewhere.md", str(entry_path(entry))}
     assert timesheet_store.pending() == []
+    assert _git("--git-dir", str(remote), "log", "-1", "--format=%an <%ae>|%cn <%ce>", "main") \
+        == f"{WRITER}|{WRITER}"
 
 
 def test_replay_of_a_pushed_entry_is_idempotent(config, remote):

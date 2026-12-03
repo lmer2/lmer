@@ -8,3 +8,8 @@
 # codex's first-run trust dialog can't block the supervisor's auto-start.
 [projects."/workspace"]
 trust_level = "trusted"
+
+# Codex's own default shows current-dir, which is always /workspace here.
+# LMER_STATUSLINE replaces this list at launch (libexec/codex-runner.sh).
+[tui]
+status_line = ["model-with-reasoning", "git-branch", "context-used", "five-hour-limit", "weekly-limit"]

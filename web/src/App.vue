@@ -48,13 +48,13 @@ import {
 } from './api.js'
 import { projectColor, projectTextColor } from './projects.js'
 import {
-  ago, attentionLabel, driverLabel, slotIsFree, stateMeta, targetRef,
+  ago, attentionLabel, driverLabel, slotIsFree, stateMeta, targetRef, waitsOnOperator,
 } from './format.js'
 import {
   rememberChoice, rememberFlag, rememberId, rememberIds, storedChoice, storedFlag, storedId, storedIds,
 } from './preferences.js'
 import { onRunRef, runKey } from './runref.js'
-import { closeDocument, viewer } from './documentViewer.js'
+import { closeDocument, runDocumentLayout, viewer } from './documentViewer.js'
 import { burnLabel, usageComparator, usageRanking } from './usage.js'
 
 // Its own chunk with highlight.js: only someone opening a document pays for it.
@@ -263,7 +263,7 @@ function openTasks() {
 function sitrepFor(id) {
   const rows = (state.value?.runs || []).filter(run => run.workspace_id === id && !run.orchestrator)
   const live = rows.filter(run => run.live).length
-  const need = rows.filter(run => run.attention).length
+  const need = rows.filter(waitsOnOperator).length
   const idle = rows.filter(run => !run.live && !run.attention && run.state !== 'complete').length
   return `${live} live · ${need} need you · ${idle} idle`
 }
@@ -328,7 +328,7 @@ function toggleProjectChat() {
 }
 function rememberChat(id) { if (id && !seenChats.value.includes(id)) seenChats.value.push(id) }
 function projectRuns(id) { return (state.value?.runs || []).filter(run => run.workspace_id === id && !hiddenKeys.value.includes(keyOf(run))) }
-function projectAttention(id) { return (state.value?.attention || []).filter(run => run.workspace_id === id) }
+function projectAttention(id) { return (state.value?.attention || []).filter(run => run.workspace_id === id && waitsOnOperator(run)) }
 const unassignedRuns = computed(() => projectRuns(null))
 const unassignedAttention = computed(() => projectAttention(null))
 
@@ -350,11 +350,24 @@ async function newProject() {
 // the two cannot end up disagreeing about which device this is.
 const { mobile } = useDisplay()
 
-// A document opened from the run view: beside it where the left drawer is
-// permanent, over it (with a back arrow) where it is not.
+// A document opened from the run view: beside it, in its place or over the
+// window, by runDocumentLayout. The width is the content column's own, measured.
 const runDocumentOpen = computed(() => Boolean(viewer.doc) && viewer.place === 'run' && view.value === 'detail')
-const runDocumentSide = computed(() => runDocumentOpen.value && !mobile.value)
-const runDocumentScreen = computed(() => runDocumentOpen.value && mobile.value)
+const contentBox = ref(null)
+const contentWidth = ref(Infinity)
+const runDocumentLayoutNow = computed(() => runDocumentLayout({
+  open: runDocumentOpen.value, mobile: mobile.value, width: contentWidth.value,
+}))
+const runDocumentSide = computed(() => ['side', 'in-place'].includes(runDocumentLayoutNow.value))
+const runDocumentInPlace = computed(() => runDocumentLayoutNow.value === 'in-place')
+const runDocumentScreen = computed(() => runDocumentLayoutNow.value === 'screen')
+let contentObserver = null
+onMounted(() => {
+  if (typeof ResizeObserver !== 'function' || !contentBox.value) return
+  contentObserver = new ResizeObserver(([entry]) => { contentWidth.value = entry.contentRect.width })
+  contentObserver.observe(contentBox.value)
+})
+onUnmounted(() => contentObserver?.disconnect())
 watch(() => [view.value, selectedKey.value], () => {
   if (viewer.place === 'run') closeDocument()
 })
@@ -501,7 +514,9 @@ const fleetOnline = ref(false)
 const browserTitle = computed(() => fleetTitle(state.value, fleetOnline.value))
 watch(browserTitle, (value) => { document.title = value }, { immediate: true })
 
-const attention = computed(() => (state.value?.attention || []).filter(run => !activeProject.value || run.workspace_id === activeProject.value))
+// Only what waits on the operator (#755): a stalled run stays in the ordinary list,
+// labelled, and out of the "need you" count.
+const attention = computed(() => (state.value?.attention || []).filter(run => waitsOnOperator(run) && (!activeProject.value || run.workspace_id === activeProject.value)))
 const runs = computed(() => (state.value?.runs || []).filter(run => !activeProject.value || run.workspace_id === activeProject.value))
 // Every relation in the fleet, carried on the payload so the map draws its edges
 // without a request per run. Empty from a daemon older than this bundle, which
@@ -584,7 +599,7 @@ const orchestratorHint = computed(() => {
 })
 const fleetView = ref(storedFleetView())
 watch(fleetView, rememberFleetView)
-const calm = computed(() => runs.value.filter((run) => !run.attention))
+const calm = computed(() => runs.value.filter((run) => !waitsOnOperator(run)))
 const totals = computed(() => ({ runs: runs.value.length, live: runs.value.filter(run => run.live).length, attention: attention.value.length }))
 const mirror = computed(() => state.value?.mirror || null)
 const slots = computed(() => state.value?.slots || [])
@@ -1385,8 +1400,8 @@ onUnmounted(() => {
     <v-main>
       <!-- The document viewer (issue 702) sits beside the run on a wide screen,
            so the run column drops its 900px cap while one is open. -->
-      <div :class="{ 'with-document': runDocumentSide }">
-      <v-container :max-width="runDocumentSide ? 'none' : 900" class="pa-3 main-column">
+      <div ref="contentBox" :class="{ 'with-document': runDocumentSide, 'document-in-place': runDocumentInPlace }">
+      <v-container v-show="!runDocumentInPlace" :max-width="runDocumentSide ? 'none' : 900" class="pa-3 main-column">
         <StaleDaemon />
         <UsageStrip v-if="view === 'fleet'" :now="now" />
         <v-alert v-if="!loading && activeProject && activeProject !== unconfirmedProject && (!workspace || workspace.archived)"
@@ -1693,6 +1708,12 @@ onUnmounted(() => {
   position: sticky;
   top: var(--v-layout-top, 64px);
   height: calc(100vh - var(--v-layout-top, 64px));
+}
+/* Too narrow for both (issue 724): the document has the column to itself, and
+   closing it gives the run view back. */
+.document-in-place .document-side {
+  flex: 1 1 100%;
+  min-width: 0;
 }
 
 /* Vuetify paints a button group in the theme's on-surface color, which on a

@@ -16,6 +16,11 @@
          the live theme, so a scheme picked in the app bar reaches the chrome too. -->
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f4f2" />
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1b1a19" />
+    <!-- Images only from this origin, data: and blob: (issue 724). A mermaid chart
+         a run offers can name an image URL, and mermaid fetches it while drawing;
+         this refuses every other origin for the whole page. A same-origin GET is
+         still possible. Images only: scripts, styles and fetches are unaffected. -->
+    <meta http-equiv="Content-Security-Policy" content="img-src 'self' data: blob:" />
     <title>lmer platform</title>
     <!-- Ratchet's face in the tab (issue 581). The watcher in App.vue replaces
          the href with the current mood's file once the fleet loads; this is the

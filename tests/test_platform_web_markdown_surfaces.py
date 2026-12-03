@@ -66,7 +66,8 @@ INLINE_SURFACES = {
 #: Surfaces that render it whole: a bubble or a card, written to be read, where a
 #: list of alternatives should arrive as a list.
 BLOCK_SURFACES = {
-    "Chat.vue": {"message.text"},
+    # The opening of a long message until it is expanded (issue 724).
+    "Chat.vue": {"opening(message)"},
     "AskBox.vue": {"question.text"},
     "AskEntry.vue": {"entry.text"},
     "AnswerBox.vue": {"note"},

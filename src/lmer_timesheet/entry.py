@@ -7,10 +7,11 @@ hand-written entry needs only ``id``, ``person``, ``project``, ``start`` and
 ``end`` or ``duration``. :func:`parse_entry` reads both kinds and returns the
 problems it found, so a reader can flag a broken file instead of dropping it.
 
-``sessions`` (issue #648) and ``issues`` (issue #665) are the optional keys
-lmer leaves out when empty: the runs whose sessions the entry covered, each a
-:class:`SessionRef`, and the issue URLs its run was about, the first being the
-work key (:func:`normalise_issue_url`).
+``sessions`` (issue #648), ``issues`` (issue #665) and ``away`` (issue #753)
+are the optional keys lmer leaves out when empty: the runs whose sessions the
+entry covered, each a :class:`SessionRef`; the issue URLs its run was about,
+the first being the work key (:func:`normalise_issue_url`); and the spans the
+person marked themselves away working, each an :class:`Away`.
 """
 
 from __future__ import annotations
@@ -33,6 +34,8 @@ __all__ = [
     "RESERVED_PERSON_KEYS",
     "Trigger",
     "SessionRef",
+    "Away",
+    "MAX_AWAY_NOTE_CHARS",
     "Entry",
     "is_slug",
     "is_person_key",
@@ -71,6 +74,7 @@ ENTRY_KEYS = (
     "source",
     "sessions",
     "issues",
+    "away",
 )
 
 _SLUG_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
@@ -80,6 +84,8 @@ _SLUG_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
 _RUN_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*){2,}")
 _UID_RE = re.compile(r"[0-9a-f]{32}")
 _SESSION_KEYS = ("run", "uid")
+_AWAY_KEYS = ("start", "end", "note")
+MAX_AWAY_NOTE_CHARS = 200
 _ENTRY_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _PATH_TS_FORMAT = "%Y%m%dT%H%M%SZ"
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -165,6 +171,31 @@ class SessionRef:
         return {key: getattr(self, key) for key in _SESSION_KEYS if getattr(self, key)}
 
 
+@dataclass(frozen=True, kw_only=True)
+class Away:
+    """A span the person held the entry while working away from lmer, with
+    what they said they were doing (issue #753)."""
+
+    start: datetime
+    end: datetime
+    note: str
+
+    def __post_init__(self):
+        if self.start.tzinfo is None or self.end.tzinfo is None:
+            raise ValueError("an away span needs timezone-aware start and end")
+        # In UTC: two times in one ZoneInfo zone compare by wall clock, ignoring fold.
+        if self.end.astimezone(timezone.utc) < self.start.astimezone(timezone.utc):
+            raise ValueError("an away span ends before it starts")
+        if not isinstance(self.note, str) or not self.note.strip():
+            raise ValueError("an away span needs a note")
+        if len(self.note) > MAX_AWAY_NOTE_CHARS:
+            raise ValueError(f"an away note is longer than {MAX_AWAY_NOTE_CHARS} characters")
+
+    def to_dict(self) -> dict:
+        return {"start": format_timestamp(self.start), "end": format_timestamp(self.end),
+                "note": self.note}
+
+
 @dataclass(kw_only=True)
 class Entry:
     """One finished time entry (spec D15).
@@ -187,6 +218,7 @@ class Entry:
     source: str = "lmer"
     sessions: list[SessionRef] = field(default_factory=list)
     issues: list[str] = field(default_factory=list)
+    away: list[Away] = field(default_factory=list)
 
     def __post_init__(self):
         if self.end is None and self.duration is None:
@@ -201,8 +233,8 @@ class Entry:
     def to_dict(self) -> dict:
         """The entry as plain data, keys in D15 order, timestamps as UTC strings.
 
-        ``sessions`` and ``issues`` are left out when empty, so an entry
-        without them reads the same to a parser that predates the keys.
+        ``sessions``, ``issues`` and ``away`` are left out when empty, so an
+        entry without them reads the same to a parser that predates the keys.
         """
         data = {
             "id": self.id,
@@ -222,10 +254,12 @@ class Entry:
             data["sessions"] = [ref.to_dict() for ref in self.sessions]
         if self.issues:
             data["issues"] = list(self.issues)
+        if self.away:
+            data["away"] = [span.to_dict() for span in self.away]
         return data
 
     def to_yaml(self) -> str:
-        """The entry file's text, every key written in D15 order (``sessions`` and ``issues`` when set)."""
+        """The entry file's text, every key written in D15 order (the optional ones when set)."""
         return yaml.safe_dump(
             self.to_dict(),
             sort_keys=False,
@@ -311,7 +345,7 @@ def parse_entry(
     inconsistent duration, a file in the wrong directory) for the caller to
     flag. Missing ``handler`` means ``timesheet``, missing ``source`` means
     ``hand``, a missing ``trigger`` side means ``hand`` and missing
-    ``sessions`` or ``issues`` means none. A ``sessions`` or ``issues`` item
+    ``sessions``, ``issues`` or ``away`` means none. An item of one of those
     that cannot be used is a soft problem and is dropped, so one bad reference
     never loses the entry; ``issues`` are kept normalised.
 
@@ -458,6 +492,7 @@ def parse_entry(
 
     values["sessions"] = _parse_sessions(data.get("sessions"), problems)
     values["issues"] = _parse_issues(data.get("issues"), problems)
+    values["away"] = _parse_away(data.get("away"), problems)
 
     if fatal:
         return None, fatal + problems
@@ -525,6 +560,33 @@ def _parse_issues(raw, problems: list) -> list[str]:
             continue
         urls.append(url)
     return urls
+
+
+def _parse_away(raw, problems: list) -> list[Away]:
+    """The usable ``away`` items, in file order; the rest go to *problems*."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        problems.append(f"away: must be a list, not {_shown(raw)}")
+        return []
+    spans: list[Away] = []
+    for index, item in enumerate(raw):
+        where = f"away[{index}]"
+        if not isinstance(item, dict):
+            problems.append(f"{where}: must be a mapping with start, end and note, not {_shown(item)}")
+            continue
+        for key in item:
+            if key not in _AWAY_KEYS:
+                problems.append(f"{where}.{key}: unknown key")
+        try:
+            note = item.get("note")
+            if not isinstance(note, str):
+                raise ValueError(f"note: must be a string, not {_shown(note)}")
+            spans.append(Away(start=parse_timestamp(item.get("start")),
+                              end=parse_timestamp(item.get("end")), note=note))
+        except ValueError as exc:
+            problems.append(f"{where}: {exc}")
+    return spans
 
 
 def normalise_issue_url(text) -> str:

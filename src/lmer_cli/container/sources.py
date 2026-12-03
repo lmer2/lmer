@@ -366,6 +366,10 @@ _DEFAULT_PORTS = ("443", "22")
 # string.
 _SCHEME_RE = re.compile(r"^(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*)://")
 
+# clone_and_exec.is_remote_helper_url's pattern: this module loads standalone
+# and cannot import it (tests/test_local_work_repo_sources.py pins the copies).
+_REMOTE_HELPER_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*::")
+
 # Redaction (see scrub_credentials): the first pattern is the
 # clone_and_exec._scrub_credentials regex (userinfo in scheme URLs); the
 # second extends it to scp-form `user:secret@host:path` credentials, which
@@ -617,8 +621,15 @@ def repo_url_host(url) -> str:
     still keeps non-default ports: it answers "are these the same repo?",
     where a different port really can mean a different repo.
 
-    Empty string when the value carries no recognizable host (bare paths).
+    Empty string when the value carries no recognizable host: bare paths, any
+    ``file:`` URL (``file://localhost/...`` is a local path too, #726), and
+    git's ``<transport>::<address>`` form (a local work repo's bridge), which
+    would otherwise read as scp syntax with host ``<transport>``.
     """
+    if isinstance(url, str):
+        stripped = url.strip()
+        if _REMOTE_HELPER_URL.match(stripped) or stripped.lower().startswith("file:"):
+            return ""
     _, _, host, _, _ = _parse_repo_url(url)
     return host.lower()
 
@@ -839,7 +850,9 @@ def validate_source_entry(key, entry, *, work_repo_url=None, origin) -> Tuple[di
     if work_repo_url is not None:
         declared_host = repo_url_host(repo)
         work_host = repo_url_host(work_repo_url)
-        if declared_host != work_host:
+        # Checked before the comparison: a hostless source would otherwise
+        # "match" a hostless work repo.
+        if declared_host != work_host or not work_host:
             # The same rule at every tier; the "schema-1" in its wording is
             # the rule's name (tests/test_lmer_cli_env_sources.py pins it).
             override = SOURCE_ENV_OVERRIDES.get(key)
@@ -848,6 +861,13 @@ def validate_source_entry(key, entry, *, work_repo_url=None, origin) -> Tuple[di
                 if override
                 else ""
             )
+            if not work_host:
+                raise SourcesConfigError(
+                    f"{origin}: `sources.{key}.repo` needs a hosted work repo: "
+                    "declared sources share the work repo's host and credential, "
+                    "and this work repo names no host (a local work repo has "
+                    f"none).{hint}"
+                )
             raise SourcesConfigError(
                 f"{origin}: `sources.{key}.repo` host "
                 f"{declared_host or repr(scrub_credentials(repo))} does "

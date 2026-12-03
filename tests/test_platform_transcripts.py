@@ -363,12 +363,12 @@ def test_long_text_is_trimmed_and_says_so():
         "type": "assistant",
         "timestamp": "2026-07-20T09:00:00.000Z",
         "message": {"role": "assistant", "content": [
-            {"type": "text", "text": "x" * (transcripts.TEXT_LIMIT + 500)},
+            {"type": "text", "text": "x" * (transcripts.MESSAGE_TEXT_LIMIT + 500)},
         ]},
     }
     message = transcripts.normalise_records([record])[0]
     assert message.truncated is True
-    assert len(message.text) <= transcripts.TEXT_LIMIT
+    assert len(message.text) <= transcripts.MESSAGE_TEXT_LIMIT
 
 
 # --- input typed by the platform is not operator speech (#321) ----------------
@@ -464,6 +464,17 @@ def test_a_monitor_event_is_attributed_to_the_watch_and_not_to_the_operator():
     # Not hidden: it explains the turn that follows it, and the record carries no
     # isMeta anyway — which is exactly why it reached the operator as a bubble.
     assert message.kind == "said"
+
+
+def test_a_long_watch_firing_keeps_the_machine_text_ceiling():
+    """A watch line is machine text, so it stays under TEXT_LIMIT, not the prose
+    ceiling issue 724 raised; the pane draws it whole and never collapses it."""
+    event = "fleet log line " + "y" * (transcripts.TEXT_LIMIT * 2)
+    message = transcripts.normalise_records([monitor_record(MONITOR_INJECTION.replace(
+        "fleet digests pending: 1", event))])[0]
+    assert message.via == transcripts.MONITOR_VIA
+    assert message.truncated
+    assert len(message.text) <= transcripts.TEXT_LIMIT
 
 
 def test_a_monitor_event_is_presented_decoded_rather_than_as_markup():
@@ -890,11 +901,11 @@ def test_a_queued_message_is_scrubbed_like_every_other_string():
 def test_a_queued_message_is_trimmed_at_the_same_ceiling():
     """The cap is the module's, not the record type's."""
     message = transcripts.normalise_records([
-        queued_delivery("x" * (transcripts.TEXT_LIMIT + 500)),
+        queued_delivery("x" * (transcripts.MESSAGE_TEXT_LIMIT + 500)),
     ])[0]
 
     assert message.truncated is True
-    assert len(message.text) <= transcripts.TEXT_LIMIT
+    assert len(message.text) <= transcripts.MESSAGE_TEXT_LIMIT
 
 
 def test_a_queued_message_from_a_sidechain_is_still_skipped():
@@ -2546,26 +2557,34 @@ def test_an_unreadable_secret_file_does_not_break_the_chat_view(
 
 # --- which end of a long message survives ------------------------------------
 #
-# The operator asked: "conversation is 100% useless if its cut off at the tail, so
-# if we have to trim it should be at the head". An agent's turn ends with its
-# conclusion — what
-# it did, what it found, what it wants next. Keeping the opening and dropping that
-# leaves the preamble and throws the point away.
+# Issue 724, the operator's call: a spec posted into the chat lost its opening,
+# "the part a reader needs first", to a tail-keeping 8,000-character cut. Prose a
+# session or a person wrote now has a ceiling large enough to arrive whole, and a
+# message over even that keeps its beginning. Machine text keeps the old ceiling.
 
-def test_a_long_message_keeps_its_ending_not_its_opening():
-    conclusion = "THE ANSWER IS 42 and here is what I did about it."
-    text = ("preamble that goes on. " * 900) + conclusion
+def test_a_long_document_posted_as_a_message_arrives_whole():
+    spec = "# Spec\n\n## 1. The opening a reader needs first\n" + ("A sentence of the spec. " * 2500)
+    assert len(spec) > 50_000
+    record = {
+        "type": "assistant",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": spec}]},
+    }
+    message = transcripts.normalise_records([record])[0]
+    assert message.truncated is False
+    assert message.text == spec.strip()
 
-    presented, truncated = transcripts._present(
-        text, transcripts.TEXT_LIMIT, keep="tail"
-    )
 
-    assert truncated
-    assert presented.endswith(conclusion), (
-        "the conclusion was cut; a report without its ending is not a shorter "
-        "report, it is a useless one"
-    )
-    assert len(presented) <= transcripts.TEXT_LIMIT
+def test_a_message_over_the_ceiling_keeps_its_opening():
+    opening = "THE OPENING: what this message is about."
+    text = opening + (" and then it goes on." * 20_000)
+    assert len(text) > transcripts.MESSAGE_TEXT_LIMIT
+    message = transcripts.normalise_records([{
+        "type": "assistant",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+    }])[0]
+    assert message.truncated
+    assert message.text.startswith(opening)
+    assert len(message.text) <= transcripts.MESSAGE_TEXT_LIMIT
 
 
 def test_a_one_line_hint_keeps_its_opening():
@@ -2588,34 +2607,34 @@ def test_a_one_line_hint_keeps_its_opening():
     assert len(presented) <= transcripts.DETAIL_LIMIT
 
 
-def test_every_message_path_keeps_the_ending():
-    """Both record shapes, because only one of them being right is the bug.
+def test_each_message_path_cuts_at_its_own_ceiling_and_keeps_its_opening():
+    """Every record shape, because only one of them being right is the bug.
 
-    There are two places a message's prose is presented, and a reader hits
-    whichever one their harness wrote. A fix applied to one is a fix that works
-    for some sessions and not others.
+    A system record and an injected turn are machine text under the small
+    ceiling; a turn someone said is prose under the large one. All of them keep
+    their beginning, which is what the pane's "the rest was cut" caption says.
     """
-    marker = "FINAL-LINE-MARKER"
-    body = ("x" * (transcripts.TEXT_LIMIT + 5000)) + marker
+    head, tail = "FIRST-LINE-MARKER", "FINAL-LINE-MARKER"
 
-    # The two record shapes that reach the two separate _present calls: a system
-    # record carries its prose directly, while user/assistant records nest it under
-    # `message`. A reader hits whichever one their harness wrote, so fixing one is
-    # fixing it for some sessions and not others.
-    for record in (
-        {"type": "system", "content": body},
-        {
-            "type": "assistant",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": body}]},
-        },
-    ):
-        messages = transcripts.normalise_records([record])
-        assert messages, f"no message produced for {record.get('type')}"
+    def said(body):
+        return {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": body}]}}
+
+    def injected(body):
+        return {"type": "user", "isMeta": True, "message": {"role": "user", "content": body}}
+
+    cases = (
+        (lambda body: {"type": "system", "content": body}, transcripts.TEXT_LIMIT),
+        (injected, transcripts.TEXT_LIMIT),
+        (said, transcripts.MESSAGE_TEXT_LIMIT),
+    )
+    for build, limit in cases:
+        body = head + ("x" * (limit + 5000)) + tail
+        messages = transcripts.normalise_records([build(body)])
+        assert messages, f"no message produced for {build(body)['type']}"
         message = messages[0]
         assert message.truncated
-        assert message.text.endswith(marker), (
-            f"{record.get('type')} messages still lose their ending"
-        )
+        assert len(message.text) <= limit, f"{message.kind} {message.role} past its ceiling"
+        assert message.text.startswith(head), f"{message.kind} {message.role} lost its opening"
 
 
 def test_the_ceiling_is_generous_enough_for_an_ordinary_report():
@@ -2631,6 +2650,9 @@ def test_the_ceiling_is_generous_enough_for_an_ordinary_report():
     )
     assert transcripts.DETAIL_LIMIT < transcripts.TEXT_LIMIT, (
         "a tool's one-line hint must stay far tighter than a message's prose"
+    )
+    assert transcripts.MESSAGE_TEXT_LIMIT >= 50_000 > transcripts.TEXT_LIMIT, (
+        "issue 724: a document of 50,000 characters posted as a message must fit"
     )
 
 

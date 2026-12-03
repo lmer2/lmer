@@ -696,7 +696,7 @@ def test_to_dict_shape(tmp_path):
                                                           stop_reason="question"))
     payload = inventory.build_inventory([ref], []).to_dict()
 
-    assert payload["totals"] == {"runs": 1, "live": 0, "attention": 1}
+    assert payload["totals"] == {"runs": 1, "live": 0, "attention": 1, "waiting": 1}
     assert payload["counts"] == {"waiting_on_you": 1}
     assert payload["runs"][0]["attention"]["reason"] == "question"
     # 1, not 0: a *live* session waiting on its ask channel takes the top slot
@@ -777,7 +777,7 @@ def test_tracked_none_means_no_scoping(tmp_path):
 
 def test_empty_inventory(tmp_path):
     payload = inventory.build_inventory([], []).to_dict()
-    assert payload["totals"] == {"runs": 0, "live": 0, "attention": 0}
+    assert payload["totals"] == {"runs": 0, "live": 0, "attention": 0, "waiting": 0}
     assert payload["runs"] == []
 
 
@@ -2688,3 +2688,122 @@ def test_a_crash_names_the_exit_code_a_watcher_recorded(tmp_path, exited, note):
     assert with_dir.state == without.state == "crashed"
     assert with_dir.attention.note == (note or "session process is gone with no recorded stop reason")
     assert without.attention.note == (note or "session process is gone and its run state is not in the mirror")
+
+
+# --- what waits on the operator (#755) --------------------------------------
+
+def test_every_attention_reason_has_a_waiting_verdict():
+    assert set(inventory.NOT_WAITING_REASONS) == {"stalled", "stuck_teardown"}
+    assert set(inventory.NOT_WAITING_REASONS) <= set(inventory.ATTENTION_REASONS)
+    for reason in inventory.ATTENTION_REASONS:
+        flag = inventory.Attention(reason=reason).to_dict()["waits_on_operator"]
+        assert flag is (reason not in ("stalled", "stuck_teardown")), reason
+
+
+def test_a_stalled_run_stays_on_the_attention_list_but_is_not_waiting(tmp_path):
+    """The assistant's digest reads the list; the "need you" count reads the flag."""
+    refs = [
+        plant_run(tmp_path, "quiet", state_yaml=state_yaml(status="in-progress")),
+        plant_run(tmp_path, "asks", state_yaml=state_yaml(status="in-progress",
+                                                          stop_reason="question")),
+    ]
+    payload = inventory.build_inventory(
+        refs, [live_with_control("quiet")],
+        activity={"s-quiet": quiet_activity(seconds=7200.0)},
+        stall=stall_policy(turn=turn("user", "please pick this up")),
+    ).to_dict()
+
+    reasons = {row["slug"]: row["attention"] for row in payload["attention"]}
+    assert reasons["quiet"]["reason"] == "stalled"
+    assert reasons["quiet"]["waits_on_operator"] is False
+    assert reasons["asks"]["reason"] == "question"
+    assert reasons["asks"]["waits_on_operator"] is True
+    assert payload["totals"]["attention"] == 2
+    assert payload["totals"]["waiting"] == 1
+
+
+def test_a_stuck_teardown_is_not_waiting(tmp_path):
+    ref = plant_run(tmp_path, "r1", state_yaml=state_yaml(status="in-progress"))
+    entry = session("r1", teardown={"stuck_at": "2026-07-26T11:00:00Z", "grace_seconds": 30})
+    payload = inventory.build_inventory([ref], [entry]).to_dict()
+
+    assert payload["attention"][0]["attention"]["reason"] == "stuck_teardown"
+    assert payload["totals"] == {"runs": 1, "live": 1, "attention": 1, "waiting": 0}
+
+
+@pytest.mark.parametrize("row, expected", [
+    ({"attention": {"reason": "question", "waits_on_operator": True}}, True),
+    ({"attention": {"reason": "stalled", "waits_on_operator": False}}, False),
+    # A daemon older than #755 sends no flag: every entry counts, as before.
+    ({"attention": {"reason": "stalled"}}, True),
+    ({"attention": None}, False),
+    ({}, False),
+    (None, False),
+])
+def test_row_waits_on_operator(row, expected):
+    assert inventory.row_waits_on_operator(row) is expected
+
+
+def _prompt_row(tmp_path, *, seconds, work, turn_=None):
+    ref = plant_run(tmp_path, "r1", state_yaml=state_yaml(status="in-progress"))
+    return inventory.build_inventory(
+        [ref], [live_with_control("r1")],
+        activity={"s-r1": {**quiet_activity(seconds=seconds), "work": work}},
+        stall=stall_policy(turn=turn_),
+    ).runs[0]
+
+
+@pytest.mark.parametrize("waiting_on", ["approval", "input"])
+def test_a_session_at_a_harness_prompt_past_the_backstop_waits_on_the_operator(tmp_path, waiting_on):
+    """A permission or input dialog is silent; the backstop is its only route to
+    the operator, so it must not be filed as a stall that waits on nobody."""
+    run = _prompt_row(tmp_path, seconds=4000.0, work={"state": "waiting", "waiting_on": waiting_on})
+    assert run.attention.reason == "stalled"
+    assert run.attention.waits_on_operator is True
+    assert run.attention.note == f"no output for 67m; the harness reports it waiting on {waiting_on}"
+    assert run.attention.to_dict()["waits_on_operator"] is True
+
+
+def test_a_harness_prompt_before_the_backstop_does_not_wait_yet(tmp_path):
+    """No new immediate signal: the precise path may flag it, but the operator
+    hears about it only once the backstop has fired."""
+    run = _prompt_row(tmp_path, seconds=1800.0, work={"state": "waiting", "waiting_on": "approval"},
+                      turn_=turn("user", "please pick this up"))
+    assert run.attention.reason == "stalled"
+    assert run.attention.waits_on_operator is False
+
+
+@pytest.mark.parametrize("work", [
+    {"state": "idle", "waiting_on": None},
+    {"state": "unknown", "waiting_on": None},
+    {"state": "waiting", "waiting_on": None},
+    {"state": "waiting", "waiting_on": "coffee"},
+    None,
+])
+def test_an_idle_or_unclaimed_session_past_the_backstop_does_not_wait(tmp_path, work):
+    run = _prompt_row(tmp_path, seconds=4000.0, work=work)
+    assert run.attention.reason == "stalled"
+    assert run.attention.waits_on_operator is False
+
+
+def test_a_finished_run_at_a_harness_prompt_is_never_flagged(tmp_path):
+    ref = plant_run(tmp_path, "r1", state_yaml=state_yaml(status="complete"))
+    run = inventory.build_inventory(
+        [ref], [live_with_control("r1")],
+        activity={"s-r1": {**quiet_activity(seconds=40000.0),
+                           "work": {"state": "waiting", "waiting_on": "approval"}}},
+        stall=stall_policy(),
+    ).runs[0]
+    assert run.attention is None
+
+
+def test_a_prompt_on_the_unanswered_path_keeps_its_own_clause(tmp_path):
+    """Only the backstop's "flagged on silence alone" is replaced: the prompt is
+    what makes that one count. The other paths still say how they were seen."""
+    run = _prompt_row(tmp_path, seconds=4000.0, work={"state": "waiting", "waiting_on": "input"},
+                      turn_=turn("user", "please pick this up"))
+    assert run.attention.note == (
+        "no output for 67m; the harness reports it waiting on input; "
+        "it was given input and never answered (no cause claimed)"
+    )
+    assert "silence alone" not in run.attention.note

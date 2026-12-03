@@ -814,13 +814,15 @@ def test_a_service_held_under_another_slot_does_not_block_this_one(client):
 def test_api_state_answers_while_the_runtime_cannot(client, monkeypatch):
     """A runtime stuck behind a long container removal costs the slot row its
     answer, not the fleet read its response."""
+    from lmer_cli.service import RunningContainer
+
     release = threading.Event()
 
-    def stuck(runtime, service_name, *, announce=True):
+    def stuck(runtime):
         release.wait(30)
-        return "container-id"
+        return [RunningContainer("cid-web", "webapp-web", {})]
 
-    monkeypatch.setattr(slots, "resolve_container", stuck)
+    monkeypatch.setattr(slots, "list_running_containers", stuck)
     write_config({"slots": [{"name": "webapp", "preset": "webapp_dev"}]})
     try:
         started = time.monotonic()

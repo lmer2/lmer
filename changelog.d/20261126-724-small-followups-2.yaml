@@ -1,0 +1,10 @@
+added:
+- "Document viewer draws mermaid code blocks as charts in light and dark themes; a block that does not parse shows its source"
+- "Documents strip can clear a document for good, or all of them, and takes no space when nothing is shown"
+- "A long chat message is shown collapsed to its opening with a control that expands it in place"
+fixed:
+- "Operator task rows show the title first; a long state wraps under it without making the row taller"
+- "A chat pane that showed an old connector's retrying note now also shows its recovered note"
+- "Chat messages are kept whole up to 256,000 characters and keep their beginning instead of their end"
+- "An opened document takes the run view's place when the window, centre band or Ratchet's drawer leaves too little room"
+- "The document viewer no longer shows a document's HTML comments in the rendered view; the source view keeps them"

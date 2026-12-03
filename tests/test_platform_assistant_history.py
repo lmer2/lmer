@@ -381,3 +381,19 @@ def test_rendered_startup_guidance_limits_recovery_to_missing_context(platform_r
                             "Do not preload", "reread", "not new instructions", "latest user direction",
                             "do not repeat completed actions", "ask only", "private files"):
             assert requirement in rendered
+
+
+def test_a_blip_names_its_partner_by_the_id_the_history_page_serves(platform_root):
+    # #724: the pane matches `blip_of` against the ids it holds, and a history
+    # page namespaces every id, so the partner reference has to move with it.
+    registered()
+    hub = comms.ensure_hub()
+    for number, text in ((1, "inbound connector delivery is retrying after an error"),
+                         (2, "inbound connector delivery recovered")):
+        message = dict(record("s-history", number, text, channel="slack"), kind="note",
+                       meta={"notification_class": "connector_health"})
+        assert hub._ingest("s-history", message) is True
+    rows = history.page("s-history")["messages"]
+    retry, recovered = (row for row in rows if row.get("blip"))
+    assert retry["blip_of"] == recovered["id"] and recovered["blip_of"] == retry["id"]
+    assert retry["id"].startswith("s-history:history:")

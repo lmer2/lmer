@@ -131,6 +131,19 @@ Detailed documentation on authentication mechanisms in containerized environment
 
 ---
 
+### [LOCAL-WORK-REPO.md](./LOCAL-WORK-REPO.md)
+**Local work repo**
+
+Optional: a work repo kept as a bare git repository on the platform's host, with no forge:
+- `lmer work-repo init` and pointing `LMER_WORK_REPO` at it
+- How the platform serves it to sessions over a unix socket, and why sessions never see its files
+- What changes with no forge: run-dir citations, declared sources, tokens
+- Limits, and moving to a hosted remote with a plain `git push --mirror`
+
+**Best for**: Getting started without a GitHub or GitLab account, or understanding the trust boundary of a host-local work repo.
+
+---
+
 ### [GATE-FASTPATH.md](./GATE-FASTPATH.md)
 **Gate fast paths**
 
@@ -154,6 +167,19 @@ How `gate-check --baseline` reuses passing CI on the exact starting commit:
 - Exit codes and the `gate-baseline` receipt
 
 **Best for**: Turning on CI baseline reuse for a project, or reading why a run did or did not use it.
+
+---
+
+### [CI.md](./CI.md)
+**CI: runners, image builds and rehearsals**
+
+How this repository's GitLab pipeline runs and what it needs from a runner:
+- Which jobs run on the rootless runner and why `pytest` is the exception
+- Image builds with buildah and digest promotion with skopeo, the `storage.conf` workaround and when it can go
+- Moving a tool pin, and rehearsing the image jobs on a feature branch before a release
+- Auto-cancel of superseded pipelines, and why the `pytest` entry and top-level `variables:` must not move casually
+
+**Best for**: Changing an image job, a CI tool pin or the runner setup, or reading a cancelled or rehearsal pipeline.
 
 ---
 

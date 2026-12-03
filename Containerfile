@@ -170,9 +170,17 @@ RUN python3 -c "import ssl; print('FIPS mode:', ssl.FIPS_mode())" || \
 
 COPY --chown=developer:developer . .
 
+# Next-release builds report <release>+<short sha> (#758). Empty everywhere
+# else, which leaves pyproject.toml and the installed version as they were.
+# `uv sync` below re-locks only the root package's version in the image's copy
+# of uv.lock; the build then checks the installed version carries the label.
+ARG LMER_LOCAL_VERSION=
+RUN scripts/stamp-version.sh pyproject.toml "${LMER_LOCAL_VERSION}"
+
 RUN source .venv/bin/activate && \
     /opt/tools/bin/uv sync --no-cache && \
-    rm -rf /home/developer/.cache/uv
+    rm -rf /home/developer/.cache/uv && \
+    python3 -c 'import importlib.metadata as m, sys; v = m.version("lmer"); l = sys.argv[1]; print("lmer", v); sys.exit(0 if not l or v.endswith("+" + l) else "installed version " + v + " lacks +" + l)' "${LMER_LOCAL_VERSION}"
 
 # PyYAML guarantee for the container entrypoint interpreter.
 RUN [ "$(command -v python3)" = "/Agents/global/.venv/bin/python3" ] && \

@@ -277,6 +277,10 @@ def listing(session_id: str) -> dict:
             continue
         document, mark = value
         mark = mark if isinstance(mark, dict) else {}
+        # Cleared: the operator is done with this version (#724). Unlike hidden it
+        # is not listed anywhere; a changed re-offer is a new version and returns.
+        if mark.get("cleared") == document.version:
+            continue
         row = {
             "session": document.session,
             "name": document.name,
@@ -335,11 +339,14 @@ def read(session_id: str, name: str) -> tuple:
     return raw, BINARY_TYPE, False
 
 
-def mark(session_id: str, name: str, *, seen: object = None, hidden: object = None, clear_hidden: bool = False) -> dict:
-    """Record that the operator saw or hid one version of a document in *session_id*'s store."""
+def mark(
+    session_id: str, name: str, *, seen: object = None, hidden: object = None,
+    cleared: object = None, clear_hidden: bool = False,
+) -> dict:
+    """Record that the operator saw, hid or cleared one version of a document in *session_id*'s store."""
     if not layout.valid_name(name):
         raise DocumentNotFound(f"no document named {name!r}")
-    for value in (seen, hidden):
+    for value in (seen, hidden, cleared):
         if value is not None and (not isinstance(value, str) or not 0 < len(value) <= MAX_VERSION_CHARS):
             raise DocumentError("a version is a short string, as the listing gave it")
     store_dir = _owned_store(session_id)
@@ -360,6 +367,8 @@ def mark(session_id: str, name: str, *, seen: object = None, hidden: object = No
             entry["seen"] = seen
         if hidden is not None:
             entry["hidden"] = hidden
+        if cleared is not None:
+            entry["cleared"] = cleared
         if clear_hidden:
             entry.pop("hidden", None)
         marks[name] = entry

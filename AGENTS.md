@@ -389,18 +389,33 @@ Claude Code provides dedicated tools that are always permitted and give better o
 - **Edit** instead of `sed`, `awk` — for modifying files
 - **Write** instead of `echo >`, `cat <<EOF` — for creating files
 
-### Environment Information
-Use `env` (already permitted) to inspect environment variables. Do NOT use elaborate `echo` chains:
+### Environment variables: names, never values
+**NEVER print the environment.** Your environment holds forge tokens and other
+secrets, and anything a command prints lands in the model context, the API
+request and the session transcript stored on the host. That rules out a bare
+`env`, `printenv` (with or without a name), a bare `set`, `export -p` and
+`declare -p`. Filtering does not help: `env | grep X` prints the matching
+lines, values included.
 
-**Bad** (triggers permission prompt):
+List variable names only (bash builtin, prints no values):
 ```bash
-echo "VAR1=$VAR1"; echo "VAR2=$VAR2"; env | grep -i '_TOKEN' | sed 's/=.*/=***/'
+compgen -e
+```
+```bash
+compgen -e GITLAB_TOKEN
+```
+The second form lists the names that start with `GITLAB_TOKEN`.
+
+Check that one variable is non-empty without printing it; the exit status is the
+answer, and `${VAR:+set}` expands to `set` or nothing, so not even shell tracing
+shows the value:
+```bash
+test -n "${GITLAB_TOKEN:+set}"
 ```
 
-**Good** (runs without prompting):
-```bash
-env
-```
+Use a secret only by reference, as `"$VAR"` inside the command that needs it.
+Never `echo` it, and never run a command that references a secret under shell
+tracing (`set -x`, `bash -x`): tracing prints the expanded value.
 
 ### Commit Messages
 Keep gate-commit messages on a single line or use simple multi-line format. Do NOT use `$(cat <<'EOF' ...)` subshells:

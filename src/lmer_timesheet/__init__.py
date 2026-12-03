@@ -19,10 +19,12 @@ four submodules:
 
 from lmer_timesheet.entry import (
     DEFAULT_HANDLER,
+    MAX_AWAY_NOTE_CHARS,
     RESERVED_PERSON_KEYS,
     SOURCES,
     TIMESHEET_DIR,
     TRIGGERS,
+    Away,
     Entry,
     SessionRef,
     Trigger,
@@ -64,6 +66,7 @@ from lmer_timesheet.ledger import (
 
 __all__ = [
     "DEFAULT_HANDLER",
+    "MAX_AWAY_NOTE_CHARS",
     "HANDLERS_DIR",
     "ISSUE_MAP_NAME",
     "RESERVED_PERSON_KEYS",
@@ -72,6 +75,7 @@ __all__ = [
     "TIMESHEET",
     "TIMESHEET_DIR",
     "TRIGGERS",
+    "Away",
     "Entry",
     "HandlerDefinition",
     "HandlerField",

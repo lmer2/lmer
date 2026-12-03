@@ -54,6 +54,42 @@ if [ -n "$effort" ]; then
     EXTRA_ARGS="$EXTRA_ARGS -c model_reasoning_effort=$effort"
 fi
 
+# LMER_STATUSLINE → codex tui.status_line override. Prints nothing when no
+# name has a Codex item (repo, task, cost, duration and lines have none), so
+# the provisioned config.toml default applies.
+codex_status_line_override() {
+    local -a names
+    local name item items="" seen=" "
+    IFS=',' read -ra names -d '' <<< "${LMER_STATUSLINE:-}"
+    for name in "${names[@]}"; do
+        name="${name#"${name%%[![:space:]]*}"}"
+        name="${name%"${name##*[![:space:]]}"}"
+        case "${name,,}" in
+            branch) item="git-branch" ;;
+            ctx)    item="context-used" ;;
+            model)  item="model" ;;
+            effort) item="reasoning" ;;
+            5h)     item="five-hour-limit" ;;
+            7d)     item="weekly-limit" ;;
+            *)      continue ;;
+        esac
+        case "$seen" in *" $item "*) continue ;; esac
+        seen="$seen$item "
+        items="${items:+$items,}\"$item\""
+    done
+    if [ -n "$items" ]; then
+        printf 'tui.status_line=[%s]' "$items"
+    fi
+}
+
+# Kept out of the word-split EXTRA_ARGS: the TOML brackets would glob.
+STATUS_LINE_ARGS=()
+status_line="$(codex_status_line_override)"
+if [ -n "$status_line" ]; then
+    STATUS_LINE_ARGS=(-c "$status_line")
+    echo "✅ Codex status line: $status_line"
+fi
+
 # ── Sandbox / approvals ──
 # The lmer container is the security boundary, and codex's own bwrap/seccomp
 # sandbox cannot initialize under the container's no-new-privileges security
@@ -69,4 +105,4 @@ else
 fi
 
 # shellcheck disable=SC2086  # EXTRA_ARGS is intentionally word-split
-harness_exec codex $EXTRA_ARGS "$@"
+harness_exec codex $EXTRA_ARGS "${STATUS_LINE_ARGS[@]}" "$@"

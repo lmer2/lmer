@@ -4,8 +4,13 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import DocumentViewer from '../src/components/DocumentViewer.vue'
 import { readFileAt } from '../src/api.js'
-import { closeDocument, openDocument, viewer } from '../src/documentViewer.js'
+import { SIDE_BY_SIDE_PX, closeDocument, openDocument, runDocumentLayout, viewer } from '../src/documentViewer.js'
 import { RENDER, mountPane } from './mount.js'
+
+// jsdom cannot lay out an SVG, so mermaid itself is stood in for; the real
+// rendering is checked in Chromium by web/tests/browser/small_followups.py.
+const mermaid = vi.hoisted(() => ({ initialize: vi.fn(), render: vi.fn() }))
+vi.mock('mermaid', () => ({ default: mermaid }))
 
 vi.mock('../src/api.js', () => ({
   readFileAt: vi.fn(),
@@ -167,4 +172,69 @@ it('a phone viewer unmounted while open gives its history entry back', async () 
   wrapper = null
   expect(back).toHaveBeenCalledTimes(1)
   back.mockRestore()
+})
+
+// Issue 724 item 5: the run keeps 420px and the viewer 480px side by side; any
+// narrower — the centre band, or Ratchet's drawer beside a desktop window — and
+// the document takes the run view's place. The width is measured, so a narrow
+// window and the band toggle land in the same place.
+it('a run document sits beside the run only where both fit, else in its place', () => {
+  expect(runDocumentLayout({ open: false, mobile: false, width: 2000 })).toBe(null)
+  expect(runDocumentLayout({ open: true, mobile: true, width: 2000 })).toBe('screen')
+  expect(runDocumentLayout({ open: true, mobile: false, width: SIDE_BY_SIDE_PX })).toBe('side')
+  expect(runDocumentLayout({ open: true, mobile: false, width: 620 })).toBe('in-place')
+  expect(runDocumentLayout({ open: true, mobile: false, width: 440 })).toBe('in-place')
+  expect(SIDE_BY_SIDE_PX).toBe(420 + 480)
+})
+
+// Issue 724 item 6: mermaid blocks are charts in the rendered view, text in the
+// source view, and a block that fails keeps its source with a note.
+const CHARTS = [
+  '# Flow', '', '```mermaid', 'flowchart LR', '  a --> b', '```', '',
+  '```mermaid', 'not a chart ((', '```', '', '```python', 'print(1)', '```',
+].join('\n')
+
+it('mermaid blocks are drawn as chart images; one that fails keeps its source', async () => {
+  mermaid.render.mockImplementation(async (id, source) => {
+    if (source.includes('((')) throw new Error('Parse error on line 1:\nmore detail')
+    return { svg: `<svg id="${id}" viewBox="0 0 640 120"><style>#${id} .node{fill:red}</style><g class="node"></g></svg>` }
+  })
+  served('text/plain; charset=utf-8', CHARTS)
+  await show(doc('spec.md'))
+  await vi.waitFor(() => expect(document.querySelectorAll('.mermaid-chart img')).toHaveLength(1), RENDER)
+  const image = document.querySelector('.mermaid-chart img')
+  expect(image.getAttribute('src')).toMatch(/^data:image\/svg\+xml;charset=utf-8,/)
+  expect(decodeURIComponent(image.getAttribute('src'))).toContain('<g class="node">')
+  expect(image.getAttribute('width')).toBe('640')
+  const note = document.querySelector('.mermaid-note')
+  expect(note.textContent).toBe('This chart could not be drawn, so its source is shown: Parse error on line 1:')
+  expect(note.previousElementSibling.textContent).toContain('not a chart ((')
+  expect(document.querySelector('.viewer-markdown').textContent).toContain('print(1)')
+  expect(mermaid.initialize).toHaveBeenCalledWith(expect.objectContaining({
+    securityLevel: 'strict', theme: 'default', htmlLabels: false,
+    secure: expect.arrayContaining(['themeCSS', 'theme', 'securityLevel']),
+  }))
+  const source = [...document.querySelectorAll('.viewer-toggle button')].find((button) => button.textContent.includes('source'))
+  source.click()
+  await flushPromises()
+  expect(document.querySelector('.mermaid-chart')).toBeNull()
+  expect(document.querySelector('.viewer-plain').textContent).toContain('flowchart LR')
+})
+
+it('a document with no mermaid block never loads the package', async () => {
+  served('text/plain; charset=utf-8', '# Plain\n\n```python\nprint(1)\n```\n')
+  await show(doc('plain.md'))
+  await vi.waitFor(() => expect(document.querySelector('.viewer-markdown pre')).not.toBeNull(), RENDER)
+  expect(mermaid.initialize).not.toHaveBeenCalled()
+  expect(mermaid.render).not.toHaveBeenCalled()
+})
+
+it('the source view keeps the HTML comments the rendered view leaves out', async () => {
+  served('text/plain; charset=utf-8', '<!-- stamp spec=abc -->\n# Spec\n')
+  await show(doc('spec.md'))
+  await vi.waitFor(() => expect(document.querySelector('.viewer-markdown h1')).not.toBeNull(), RENDER)
+  expect(document.querySelector('.viewer-markdown').textContent).not.toContain('stamp spec=abc')
+  ;[...document.querySelectorAll('.viewer-toggle button')].find((button) => button.textContent.includes('source')).click()
+  await flushPromises()
+  expect(document.querySelector('.viewer-plain').textContent).toContain('<!-- stamp spec=abc -->')
 })

@@ -12,7 +12,8 @@ section, the rollup panel, the fleet card's burn reading and ranking, and the
 list's "most expensive now" order; issue #663 Enter-to-send in the three
 message boxes; issue #649 the thread release dialog; issue #699 the terminal's
 silence towards xterm's automatic replies, including through the minifier;
-issue #631 forgetRun's session route for a row with no run identity).
+issue #631 forgetRun's session route for a row with no run identity; issue
+#755 the tab title and the "need you" split).
 """
 import os
 from pathlib import Path
@@ -40,7 +41,9 @@ SUITES = [
     "tests/DocumentStrip.test.js",
     "tests/DocumentViewer.test.js",
     "tests/FleetOrder.test.js",
+    "tests/FleetTitle.test.js",
     "tests/ForgetCompleted.test.js",
+    "tests/HarnessAuthSettings.test.js",
     "tests/OperatorChat.test.js",
     "tests/OperatorTasks.test.js",
     "tests/PrivateSend.test.js",

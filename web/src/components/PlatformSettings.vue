@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { archiveProject, fetchPlatformSettings, setPlatformSettings, fetchConversationRequests, parkConversationRequest, releaseConversationRequest, releaseThread } from '../api.js'
 import AssistantSettings from './AssistantSettings.vue'
+import HarnessAuthSettings from './HarnessAuthSettings.vue'
 import IngressStatus from './IngressStatus.vue'
 import RotateAllAssistants from './RotateAllAssistants.vue'
 import SettingsSection from './SettingsSection.vue'
@@ -22,6 +23,7 @@ const emit = defineEmits(['changed', 'open'])
 const SECTIONS = [
   { id: 'fleet', title: 'Fleet' },
   { id: 'assistants', title: 'Assistants' },
+  { id: 'accounts', title: 'Accounts' },
   { id: 'chat', title: 'Chat and display' },
   { id: 'time', title: 'Time tracking' },
   { id: 'graph', title: 'Graph' },
@@ -64,8 +66,10 @@ const remindersState = ref({ dirty: false, saving: false })
 const displayState = ref({ dirty: false, saving: false })
 const time = ref(null)
 const timeState = ref({ dirty: false, saving: false })
-// Mounted on the first visit, so the other sections cost no time-settings read, and
-// kept, so leaving it never drops an unsaved edit's mark.
+// Mounted on the first visit, so the other sections cost no network read on open,
+// and kept, so leaving a section never drops in-flight or unsaved state.
+const accountsSeen = ref(false)
+watch(section, (id) => { if (id === 'accounts') accountsSeen.value = true }, { immediate: true, flush: 'sync' })
 const timeSeen = ref(false)
 watch(section, (id) => { if (id === 'time') timeSeen.value = true }, { immediate: true })
 const slotOpen = ref(false)
@@ -391,6 +395,10 @@ async function submitThreadRelease() {
             :description="`Ask every running ${assistantName} to hand over and start fresh at its next breakpoint. Nothing is stopped.`">
             <template #actions><RotateAllAssistants block /></template>
           </SettingsSection>
+        </div>
+
+        <div v-show="section === 'accounts'" class="settings-panel" data-panel="accounts">
+          <HarnessAuthSettings v-if="accountsSeen" />
         </div>
 
         <div v-show="section === 'chat'" class="settings-panel" data-panel="chat">

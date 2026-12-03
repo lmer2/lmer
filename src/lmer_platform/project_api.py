@@ -8,8 +8,13 @@ from fastapi.routing import APIRoute
 
 from . import project_context as scope, projects
 from . import peers, project_requests, assistant, config, registry, runs
+from .inventory import row_waits_on_operator
 
 _REQUEST = ContextVar("project_request", default=None)
+
+
+def _is_harness_auth_path(path: str) -> bool:
+    return path == "/api/harness-auth" or path.startswith("/api/harness-auth/")
 
 
 class WorkspaceRoute(APIRoute):
@@ -23,7 +28,10 @@ class WorkspaceRoute(APIRoute):
                 if not projects.enabled():
                     return original(*args, **named)
                 binding = _REQUEST.get()
-                if binding and binding["method"] in ("GET", "HEAD"):
+                if binding and (
+                    binding["method"] in ("GET", "HEAD")
+                    or _is_harness_auth_path(binding["path"])
+                ):
                     recheck()
                     return original(*args, **named)
                 with ExitStack() as held:
@@ -126,6 +134,8 @@ def resolve_binding(inputs, caller, body):
     # against it, so it is the operator's all-projects view, like the above.
     if caller.kind != "operator" and path == "/api/usage/rollup":
         raise projects.ProjectError("Only an operator may read usage rolled up across projects.", status=403)
+    if caller.kind != "operator" and _is_harness_auth_path(path):
+        raise projects.ProjectError("Only an operator may manage harness accounts.", status=403)
     candidates = [value for value in (
         body.get("workspace_id"), query.get("workspace_id"),
         headers.get("x-lmer-workspace-id"), path_params.get("workspace_id"),
@@ -191,7 +201,7 @@ def resolve_binding(inputs, caller, body):
         "/api/prune", "/api/runs/forget",
         "/api/assistant/peers", "/api/workrepo/schema", "/api/channel-routes",
         "/api/assistant/rotate-all", "/api/usage", "/api/usage/rollup",
-    } or path.startswith(("/assets/", "/api/slots", "/api/time/"))
+    } or path.startswith(("/assets/", "/api/slots", "/api/time/")) or _is_harness_auth_path(path)
     operator_history_read = caller.kind == "operator" and method == "GET" and session and path in {
         f"/api/sessions/{session}/messages", f"/api/sessions/{session}/log", f"/api/sessions/{session}/ask",
     }
@@ -348,9 +358,11 @@ def annotate(payload, *, workspace_id=None, _lookup=None):
                 for end in ("a", "b")
             )]
         if "totals" in result:
+            attention = result.get("attention", [])
             result["totals"] = {"runs": len(result.get("runs", [])),
                                 "live": sum(bool(row.get("live")) for row in result.get("runs", [])),
-                                "attention": len(result.get("attention", []))}
+                                "attention": len(attention),
+                                "waiting": sum(row_waits_on_operator(row) for row in attention)}
         if "counts" in result:
             counts = {}
             for row in result.get("runs", []):

@@ -1,10 +1,10 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  mdiAlertOutline, mdiChevronUp, mdiFormatListBulleted, mdiPencilOutline, mdiPlay, mdiStop, mdiTimerOutline,
-  mdiTimerSyncOutline,
+  mdiAlertOutline, mdiChevronUp, mdiFormatListBulleted, mdiKeyboardReturn, mdiPencilOutline, mdiPlay, mdiStop,
+  mdiTimerOutline, mdiTimerSyncOutline, mdiWalk,
 } from '@mdi/js'
-import { setTimeAutomatic, startTime, stopTime, updateTime } from '../api.js'
+import { holdTime, releaseHold, setTimeAutomatic, startTime, stopTime, updateTime } from '../api.js'
 import { issueLabel } from '../format.js'
 
 // The time-tracking bar under the header (spec D3, issue 668). Slim, it is one line:
@@ -191,6 +191,32 @@ const stop = () => act(() => stopTime({ project: running.value?.workspace_id }))
 const automatic = computed(() => props.status.automatic?.on !== false)
 const setAutomatic = (on) => act(() => setTimeAutomatic(!!on))
 
+// Working away (#753, D31): Away holds the running entry, or starts one held from the form.
+const AWAY_LENGTHS = [{ minutes: 15, label: '15m' }, { minutes: 30, label: '30m' },
+  { minutes: 60, label: '1h' }, { minutes: 120, label: '2h' }]
+const hold = computed(() => running.value?.hold || null)
+const holdUntil = computed(() => (hold.value
+  ? new Date(hold.value.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''))
+const awayOpen = ref(false)
+const awayNote = ref('')
+const awayMinutes = ref(30)
+const awayBlocked = computed(() => (running.value ? '' : startBlocked.value || (canStart.value ? '' : 'no project')))
+const awayReady = computed(() => !!text(awayNote.value) && !busy.value && !awayBlocked.value)
+function openAway() {
+  awayNote.value = ''
+  awayMinutes.value = 30
+  awayOpen.value = true
+}
+const goAway = () => awayReady.value && act(async () => {
+  const body = { note: text(awayNote.value), minutes: awayMinutes.value }
+  if (running.value) body.project = running.value.workspace_id
+  else Object.assign(body, { project: selectedId.value, client: text(form.value.client) || undefined,
+    title: text(form.value.title) || undefined, fields: fieldValues.value })
+  await holdTime(body)
+  awayOpen.value = false
+})
+const back = () => act(() => releaseHold({ project: running.value?.workspace_id }))
+
 const modeLabel = computed(() => (running.value?.mode === 'manual' ? 'manual' : 'automatic'))
 const elapsed = computed(() => {
   if (!running.value) return ''
@@ -205,7 +231,9 @@ const line = computed(() => (running.value
       title: running.value.title }
   : { project: project.value?.name || '', client: text(form.value.client), title: text(form.value.title) }))
 const summary = computed(() => (running.value
-  ? `tracking ${line.value.project} · ${elapsed.value} · ${modeLabel.value}` : 'not tracking'))
+  ? `tracking ${line.value.project} · ${elapsed.value} · ${modeLabel.value}`
+    + (hold.value ? ` · away: ${hold.value.note} until ${holdUntil.value}` : '')
+  : 'not tracking'))
 
 function chipText(warning) {
   if (warning.kind === 'no_client') return 'no client'
@@ -252,6 +280,8 @@ onBeforeUnmount(() => { observer?.disconnect() })
       <span v-if="line.title" class="time-line-title" :title="line.title">{{ line.title }}</span>
       <span v-if="running" class="time-elapsed">{{ elapsed }}</span>
       <span v-if="running" class="time-mode">{{ modeLabel }}</span>
+      <span v-if="hold" class="time-away-line" :title="hold.note">
+        <v-icon :icon="mdiWalk" size="16" /> Away: {{ hold.note }} · until {{ holdUntil }}</span>
       <v-chip v-for="chip in chips" :key="chip.key" class="time-chip" :class="`time-chip-${chip.kind}`"
         size="small" variant="flat" :color="chip.kind === 'held' || chip.kind === 'writer' ? 'error' : 'warning'"
         :prepend-icon="mdiAlertOutline" :title="chip.title" @click="choose(chip)">{{ chip.text }}</v-chip>
@@ -263,11 +293,40 @@ onBeforeUnmount(() => { observer?.disconnect() })
           :aria-describedby="startBlocked ? 'time-start-blocked' : undefined" @click="start">Start</v-btn>
         <v-btn v-if="!editing && running" class="time-stop time-stop-slim" variant="tonal" size="small"
           :prepend-icon="mdiStop" :disabled="busy" @click="stop">Stop</v-btn>
+        <v-btn v-if="hold" class="time-back" color="primary" variant="tonal" size="small"
+          :prepend-icon="mdiKeyboardReturn" :disabled="busy" @click="back">Back</v-btn>
+        <v-btn v-else class="time-away" variant="text" size="small" :prepend-icon="mdiWalk"
+          :disabled="busy || (!running && !project)" @click="openAway">Away</v-btn>
         <v-btn class="time-edit" variant="text" size="small" :prepend-icon="editing ? mdiChevronUp : mdiPencilOutline"
           :aria-expanded="editing" aria-controls="time-bar-editor" @click="emit('edit')">{{ editing ? 'Done' : 'Edit' }}</v-btn>
       </span>
     </div>
     <v-alert v-if="error && !editing" type="error" density="compact" class="time-error mt-2">{{ error }}</v-alert>
+    <v-dialog v-model="awayOpen" max-width="420" class="time-away-dialog">
+      <v-card title="Working away">
+        <v-card-text>
+          <p class="text-body-medium mb-3">
+            {{ running ? 'The running entry keeps going' : `A new entry on ${project?.name || 'this project'} keeps going` }}
+            while you are away, until you are back or the time runs out.
+          </p>
+          <v-text-field v-model="awayNote" class="time-away-note" label="What are you doing?" placeholder="reviewing PRs"
+            maxlength="200" counter autofocus density="compact" @keydown.enter.prevent="goAway" />
+          <v-chip-group v-model="awayMinutes" class="time-away-lengths" mandatory selected-class="text-primary"
+            aria-label="For how long">
+            <v-chip v-for="length in AWAY_LENGTHS" :key="length.minutes" :value="length.minutes" filter
+              variant="outlined">{{ length.label }}</v-chip>
+          </v-chip-group>
+          <p v-if="awayBlocked" class="time-away-blocked text-body-small mb-0">Cannot start one: {{ awayBlocked }}.</p>
+          <v-alert v-if="error" type="error" density="compact" class="time-error mt-2">{{ error }}</v-alert>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn class="time-away-cancel" variant="text" @click="awayOpen = false">Cancel</v-btn>
+          <v-btn class="time-away-confirm" color="primary" variant="flat" :disabled="!awayReady" :loading="busy"
+            @click="goAway">Confirm</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
     <div v-show="editing" id="time-bar-editor" class="time-bar-editor">
       <div class="time-bar-row">
         <v-select v-model="selectedId" :items="options" label="Project" density="compact" hide-details
@@ -359,6 +418,13 @@ onBeforeUnmount(() => { observer?.disconnect() })
 }
 .time-mode {
   opacity: .8;
+}
+.time-away-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  max-width: 36ch;
 }
 .time-chip {
   flex-shrink: 1;
