@@ -1057,11 +1057,20 @@ def test_the_rendered_html_is_allowlisted_before_it_reaches_v_html():
     ), "what v-html renders is not the output of one of the three render functions"
     # The document shape (#702): its own parser, sanitised like the others, with
     # only what a highlighter emits added — and `class` cut to its names by a hook.
+    # Issue 770 adds one attribute, the block's source line range, which the same
+    # hook holds to digits-dash-digits (operator decision in that issue's interview).
     assert "purify.sanitize(documentMarkdown.render(text), SANITIZE_DOCUMENT)" in path
     assert re.search(
-        r"const SANITIZE_DOCUMENT = \{\s*\.\.\.SANITIZE,\s*ADD_TAGS: \['span'\],\s*ADD_ATTR: \['class'\],\s*\}",
+        r"const SANITIZE_DOCUMENT = \{\s*\.\.\.SANITIZE,\s*ADD_TAGS: \['span'\],\s*"
+        r"ADD_ATTR: \['class', SOURCE_LINES\],\s*(?://[^\n]*\s*)?"
+        r"ADD_URI_SAFE_ATTR: \[\.\.\.SANITIZE\.ADD_URI_SAFE_ATTR, SOURCE_LINES\],\s*\}",
         path,
-    ), "the document allowlist adds more than <span> and class"
+    ), "the document allowlist adds more than <span>, class and the source-line range"
+    assert "const SOURCE_LINES = 'data-source-lines'" in path
+    assert "const SOURCE_LINES_VALUE = /^\\d{1,7}-\\d{1,7}$/" in path
+    assert "if (!SOURCE_LINES_VALUE.test(data.attrValue)) data.keepAttr = false" in path, (
+        "a source-lines value is not held to a line range"
+    )
     assert "purify.addHook('uponSanitizeAttribute'" in path and "HIGHLIGHT_CLASS.test(name)" in path, (
         "class values are not cut down to the highlighter's names"
     )

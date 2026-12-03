@@ -5,20 +5,18 @@
 // unseen ones marked, and an ✕ that hides a document from this list only.
 // Issue 724: "clear" is for documents the operator is done with, and the strip
 // takes no space at all while nothing is shown.
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { mdiClose, mdiPaperclip } from '@mdi/js'
 
 import { fetchSessionDocuments, markSessionDocument } from '../api.js'
 import { iconFor } from '../documentKinds.js'
-import { documentEntry, isOpen, openDocument } from '../documentViewer.js'
+import { DOCUMENT_CONTEXT, NO_CONTEXT, documentEntry, isOpen, noteDocumentVersion, openDocument } from '../documentViewer.js'
 import { ago } from '../format.js'
 
 const props = defineProps({
   sessionId: { type: String, default: '' },
   // Whose documents these are, in the heading: "this run" or "Ratchet".
   owner: { type: String, default: 'this run' },
-  // Which viewer opens them: 'run' or 'assistant'.
-  place: { type: String, default: 'run' },
   now: { type: Number, default: () => Date.now() },
 })
 
@@ -26,6 +24,10 @@ const props = defineProps({
 const REFRESH_MS = 15000
 // Rows of the grid shown before "show all".
 const GRID_ROWS = 2
+
+// The run view or Ratchet's drawer: which source the viewer names, and where
+// comments go (issue 769).
+const context = inject(DOCUMENT_CONTEXT, NO_CONTEXT)
 
 const documents = ref([])
 const hidden = ref([])
@@ -57,6 +59,8 @@ async function refresh() {
     documents.value = listing.documents || []
     hidden.value = listing.hidden || []
     error.value = ''
+    // A document offered again while it is open (issue 770): the viewer is told.
+    for (const row of [...documents.value, ...hidden.value]) noteDocumentVersion(row, context)
   } catch (exc) {
     if (token !== requestToken) return
     // A session the daemon no longer knows has nothing to offer; anything else
@@ -71,7 +75,7 @@ async function refresh() {
 }
 
 async function open(row) {
-  openDocument(documentEntry(row), props.place)
+  openDocument(documentEntry(row, context))
   if (row.seen) return
   row.seen = true
   try {
@@ -170,7 +174,7 @@ defineExpose({ refresh })
         :key="`${row.session}/${row.name}`"
         role="listitem"
         class="doc-card"
-        :class="{ unseen: !row.seen, open: isOpen({ ...row, from: 'offer' }, place) }"
+        :class="{ unseen: !row.seen, open: isOpen({ ...row, from: 'offer' }) }"
       >
         <button
           type="button"

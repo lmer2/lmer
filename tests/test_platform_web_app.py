@@ -544,6 +544,11 @@ ALLOWED_STORAGE_KEYS = {
     # project list arrives.
     "LAST_PROJECT_STORAGE_KEY",
     "DEFAULT_PROJECT_STORAGE_KEY",
+    # Comments on an offered document that are not sent yet (issue 770), per run or
+    # project and document name. A draft the operator agreed should survive a
+    # reload on the same device and nothing more: sending or discarding removes it,
+    # and nothing about it is kept on the server.
+    "COMMENT_DRAFTS_STORAGE_KEY",
 }
 
 

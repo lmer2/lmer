@@ -54,7 +54,7 @@ import {
   rememberChoice, rememberFlag, rememberId, rememberIds, storedChoice, storedFlag, storedId, storedIds,
 } from './preferences.js'
 import { onRunRef, runKey } from './runref.js'
-import { closeDocument, runDocumentLayout, viewer } from './documentViewer.js'
+import { closeDocument, closeDocumentsFrom, runDocumentLayout, viewer } from './documentViewer.js'
 import { burnLabel, usageComparator, usageRanking } from './usage.js'
 
 // Its own chunk with highlight.js: only someone opening a document pays for it.
@@ -350,17 +350,17 @@ async function newProject() {
 // the two cannot end up disagreeing about which device this is.
 const { mobile } = useDisplay()
 
-// A document opened from the run view: beside it, in its place or over the
-// window, by runDocumentLayout. The width is the content column's own, measured.
-const runDocumentOpen = computed(() => Boolean(viewer.doc) && viewer.place === 'run' && view.value === 'detail')
+// A document, from a run or from Ratchet's drawer (issue 769): beside the
+// content, in its place or over the window, by runDocumentLayout, over whichever
+// view is open. The width is the content column's own, measured.
 const contentBox = ref(null)
 const contentWidth = ref(Infinity)
-const runDocumentLayoutNow = computed(() => runDocumentLayout({
-  open: runDocumentOpen.value, mobile: mobile.value, width: contentWidth.value,
+const documentLayoutNow = computed(() => runDocumentLayout({
+  open: Boolean(viewer.doc), mobile: mobile.value, width: contentWidth.value,
 }))
-const runDocumentSide = computed(() => ['side', 'in-place'].includes(runDocumentLayoutNow.value))
-const runDocumentInPlace = computed(() => runDocumentLayoutNow.value === 'in-place')
-const runDocumentScreen = computed(() => runDocumentLayoutNow.value === 'screen')
+const documentSide = computed(() => ['side', 'in-place'].includes(documentLayoutNow.value))
+const documentInPlace = computed(() => documentLayoutNow.value === 'in-place')
+const documentScreen = computed(() => documentLayoutNow.value === 'screen')
 let contentObserver = null
 onMounted(() => {
   if (typeof ResizeObserver !== 'function' || !contentBox.value) return
@@ -368,9 +368,10 @@ onMounted(() => {
   contentObserver.observe(contentBox.value)
 })
 onUnmounted(() => contentObserver?.disconnect())
-watch(() => [view.value, selectedKey.value], () => {
-  if (viewer.place === 'run') closeDocument()
-})
+// Moving elsewhere closes it, whoever opened it; a Ratchet document also goes
+// with the project whose drawer it came from.
+watch(() => [view.value, selectedKey.value], () => closeDocument())
+watch(chatProject, () => closeDocumentsFrom('assistant'))
 
 // The override on top of main.js's `defaultTheme: 'system'`, which stays the
 // default for anyone who has never picked.
@@ -1398,10 +1399,10 @@ onUnmounted(() => {
     </v-navigation-drawer>
 
     <v-main>
-      <!-- The document viewer (issue 702) sits beside the run on a wide screen,
-           so the run column drops its 900px cap while one is open. -->
-      <div ref="contentBox" :class="{ 'with-document': runDocumentSide, 'document-in-place': runDocumentInPlace }">
-      <v-container v-show="!runDocumentInPlace" :max-width="runDocumentSide ? 'none' : 900" class="pa-3 main-column">
+      <!-- The document viewer (issues 702, 769) sits beside the content on a wide
+           screen, so the column drops its 900px cap while one is open. -->
+      <div ref="contentBox" :class="{ 'with-document': documentSide, 'document-in-place': documentInPlace }">
+      <v-container v-show="!documentInPlace" :max-width="documentSide ? 'none' : 900" class="pa-3 main-column">
         <StaleDaemon />
         <UsageStrip v-if="view === 'fleet'" :now="now" />
         <v-alert v-if="!loading && activeProject && activeProject !== unconfirmedProject && (!workspace || workspace.archived)"
@@ -1624,9 +1625,9 @@ onUnmounted(() => {
 
         </template>
       </v-container>
-      <DocumentViewer v-if="runDocumentSide" place="run" layout="side" :now="now" class="document-side" />
+      <DocumentViewer v-if="documentSide" layout="side" :now="now" class="document-side" />
       </div>
-      <DocumentViewer v-if="runDocumentScreen" place="run" layout="screen" :now="now" />
+      <DocumentViewer v-if="documentScreen" layout="screen" :now="now" />
     </v-main>
 
     <v-dialog v-model="timeEntriesOpen" class="time-entries-dialog" max-width="1100" scrollable :fullscreen="mobile"

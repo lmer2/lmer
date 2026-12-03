@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import DocumentViewer from '../src/components/DocumentViewer.vue'
 import { readFileAt } from '../src/api.js'
-import { SIDE_BY_SIDE_PX, closeDocument, openDocument, runDocumentLayout, viewer } from '../src/documentViewer.js'
+import { SIDE_BY_SIDE_PX, closeDocument, closeDocumentsFrom, openDocument, runDocumentLayout, viewer } from '../src/documentViewer.js'
 import { RENDER, mountPane } from './mount.js'
 
 // jsdom cannot lay out an SVG, so mermaid itself is stood in for; the real
@@ -46,8 +46,8 @@ function doc(name, extra = {}) {
 }
 
 async function show(entry, props = {}) {
-  wrapper = mountPane(DocumentViewer, { place: 'run', layout: 'side', ...props })
-  openDocument(entry, 'run')
+  wrapper = mountPane(DocumentViewer, { layout: 'side', ...props })
+  openDocument(entry)
   await flushPromises()
   await vi.dynamicImportSettled()
   await flushPromises()
@@ -156,12 +156,28 @@ it('close clears the document; on a phone the back gesture does', async () => {
   push.mockRestore()
 })
 
-it('a viewer shows only documents opened for its place', async () => {
+// Issue 769: one viewer for every source, so it says where the document came from.
+it('the viewer names its source, whichever opened it', async () => {
   served('text/plain; charset=utf-8', 'x')
-  wrapper = mountPane(DocumentViewer, { place: 'assistant', layout: 'pane' })
-  openDocument(doc('a.txt'), 'run')
+  await show(doc('a.txt', { source: 'assistant', owner: 'Ratchet' }))
+  expect(document.querySelector('.viewer-meta').textContent).toMatch(/^\s*from Ratchet · text/)
+  openDocument(doc('b.txt', { source: 'run', owner: 'alpha-question' }))
   await flushPromises()
-  expect(document.querySelector('.document-viewer')).toBeNull()
+  expect(document.querySelector('.viewer-source').textContent).toBe('from alpha-question')
+  openDocument(doc('c.txt'))
+  await flushPromises()
+  expect(document.querySelector('.viewer-source')).toBeNull()
+})
+
+it('closing documents from one source leaves another source\'s open', () => {
+  openDocument(doc('a.txt', { source: 'run' }))
+  closeDocumentsFrom('assistant')
+  expect(viewer.doc?.name).toBe('a.txt')
+  openDocument(doc('b.txt', { source: 'assistant', workspace: 'alpha' }))
+  closeDocumentsFrom('assistant', 'beta')
+  expect(viewer.doc?.name).toBe('b.txt')
+  closeDocumentsFrom('assistant', 'alpha')
+  expect(viewer.doc).toBeNull()
 })
 
 it('a phone viewer unmounted while open gives its history entry back', async () => {
@@ -178,7 +194,7 @@ it('a phone viewer unmounted while open gives its history entry back', async () 
 // narrower — the centre band, or Ratchet's drawer beside a desktop window — and
 // the document takes the run view's place. The width is measured, so a narrow
 // window and the band toggle land in the same place.
-it('a run document sits beside the run only where both fit, else in its place', () => {
+it('a document sits beside the content only where both fit, else in its place', () => {
   expect(runDocumentLayout({ open: false, mobile: false, width: 2000 })).toBe(null)
   expect(runDocumentLayout({ open: true, mobile: true, width: 2000 })).toBe('screen')
   expect(runDocumentLayout({ open: true, mobile: false, width: SIDE_BY_SIDE_PX })).toBe('side')

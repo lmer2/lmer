@@ -3,10 +3,13 @@
 A run can offer documents to the operator: its spec, plan and goals when it asks
 for approval, a report, a diff. The platform shows them in a strip at the top of
 the run's view, and the operator opens one in a viewer beside the run (full
-screen on a phone). Ratchet's chat has the same strip.
+screen on a phone). Ratchet's chat has the same strip, and its documents open in
+the same viewer. The operator can comment on a document and send the comments to
+the run, or to Ratchet, in one batch.
 
-Issue #702. This page covers what a session does, what the operator sees, and
-the safety rules that apply because the files are written by a worker.
+Issues #702, #769 and #770. This page covers what a session does, what the
+operator sees, and the safety rules that apply because the files are written by
+a worker.
 
 ## Offering a document (inside a session)
 
@@ -66,15 +69,26 @@ Layout constants (folder names, name rule, limits) live in
   - A run that offers nothing, or whose documents are all hidden or cleared, shows
     no strip at all. A document offered after that brings the strip back.
   - The strip refreshes every 15 s while the page is visible, and on focus.
-- **The viewer** opens beside the run on a wide screen (Vuetify's non-mobile
-  breakpoint, where the run list is a permanent drawer) when the content column
-  holds both: 420px for the run and 480px for the document. Where it does not —
-  the centre band, or Ratchet's drawer open beside a desktop window — the
-  document takes the run view's place, and closing it gives the run view back.
-  The width is measured, so a narrow window and the band behave alike. On a
-  phone it opens over the run with a back arrow, and the browser's back gesture
-  closes it. In Ratchet's drawer it opens inside the drawer. Opening a document
-  marks that version seen.
+- **The viewer** is one, whichever strip or card opened it (#769). It opens
+  beside the content on a wide screen (Vuetify's non-mobile breakpoint) when the
+  content column holds both: 420px for the content and 480px for the document.
+  Where it does not, the document takes the content's place, and closing it gives
+  the content back. Narrow places include the centre band, and Ratchet's drawer
+  open beside a desktop window (at 1440px with the navigator and the drawer open,
+  that leaves the document about 440px). The width is measured, so a narrow window
+  and the band behave alike. On a phone it opens over the window with a back
+  arrow, above Ratchet's drawer if that is open, and the browser's back gesture
+  closes it.
+  - It works over any view: a run, the fleet list, the settings views.
+  - Its title says where the document came from: "from <run name>" or
+    "from Ratchet".
+  - Moving to another view or run closes it. Switching Ratchet's project closes a
+    document from Ratchet. Closing Ratchet's drawer does not, since the document
+    no longer sits inside the drawer.
+  - Opening a document marks that version seen.
+  - When the strip lists the open document under a newer version, the viewer
+    shows the new version by itself and says "updated" in its meta line. With
+    comments pending it asks first (see Comments).
   - Markdown (`.md`, `.markdown`) is rendered, with a rendered/source switch.
     Raw HTML is never rendered. HTML comments (`<!-- … -->`) are left out of
     the rendered view, so a stamp line does not show; the source view, fences
@@ -112,6 +126,136 @@ Layout constants (folder names, name rule, limits) live in
   beside its transcript, so the strip stays readable on a finished run for as
   long as its logs are kept. Ratchet's store is per host and outlives its
   generations.
+
+## Comments
+
+The operator selects text in an offered document, writes a comment, and repeats.
+One Send delivers the document's comments to the session that offered it, as one
+message (#770). Comments are a way to ask and request changes, not notes:
+nothing stays attached to the document once they are sent.
+
+- **Where.** A document from a strip, drawn as text: rendered Markdown, the
+  Markdown source view, code and plain text. Images, binary files, files too large
+  to draw and chat attachments take no comments.
+- **Making one.**
+  - Select text in the document: a "Comment" button appears beside the selection.
+  - On a touch screen, a tap on a paragraph, list item, table row or other block
+    of the rendered view outlines it and shows a "Comment" chip. The chip opens
+    the editor for the whole block. Links keep their own taps, and a tap elsewhere
+    dismisses the chip.
+  - "Comment on document" (the speech-bubble button in the title row) needs no
+    selection.
+  - The editor saves with Save or Ctrl/Cmd+Enter. Escape cancels it without
+    closing the document.
+- **Where it sits.** Each comment carries the quoted text, the nearest heading
+  and the source lines.
+  - In the rendered view the lines come from the block the selection starts and
+    ends in. Every rendered block carries its source line range, and inside a code
+    block the lines narrow to the selected code.
+  - In the source view, code and plain text, the lines are counted exactly.
+  - Where no block carries lines (a drawn mermaid chart), the quote is looked up
+    in the source. One occurrence gives its lines. Otherwise the comment says
+    "lines not resolved" and keeps the quote and heading.
+- **Pending.** A pending comment tints its quote, using the CSS Custom
+  Highlight API; a browser without it gets a bar beside the block instead. A
+  numbered marker at the right edge opens it for editing. A tray at the bottom of
+  the viewer lists the pending comments with edit and delete, "Discard all" (asks
+  first) and Send. On a phone the tray is a bar ("N comments · Send") that expands
+  into the list.
+  - The quote is looked for in its drawn text on every render, between the
+    start of the block holding its first line and the end of the block holding
+    its last line, so a selection across paragraphs is found. The same words
+    further on in the document do not count. A comment without lines is looked
+    for anywhere.
+  - A quote made in the source view, with its markup, counts as still there
+    while the source holds it at its lines. It gets a marker without a tint.
+  - A quote that is gone, as after the text was rewritten, gets no marker and no
+    bar. The comment shows only in the tray.
+  - An edit saved after its comment was sent or removed (here, or in another tab)
+    keeps the editor open. It says so and offers to save the words as a new
+    comment.
+- **One batch per document.** Each document has its own pending comments and its
+  own Send: read, comment, send, move on.
+- **Kept on this device.** Pending comments are kept in the browser's local
+  storage under `lmer.documentComments`, per run (by run key) or per Ratchet
+  project, and document name. They survive a reload, not a change of device.
+  Nothing is stored on the server.
+  - **Other tabs:** every change re-reads storage and changes only its own
+    document's draft. A `storage` event from another tab updates this tab's
+    drafts. So two tabs never overwrite each other's comments, and comments one
+    tab sent do not come back from another.
+  - **Sending:** removes only the comments it sent. A comment added, or one
+    edited, while Send was in flight stays pending. Discarding removes the
+    document's draft.
+  - **A browser that refuses storage:** it keeps them for the page and says so.
+    The changes this tab makes while writes fail are kept in order. Each later
+    change replays them over what storage then holds, so the other tabs' changes
+    made meanwhile stay, on this document too. When a write succeeds again,
+    storage holds both.
+- **Who gets them.**
+  - A run's comments go to its live session, not to whichever session wrote the
+    file.
+  - Ratchet's comments go to the Ratchet session running now.
+  - A run that stopped on a question has nothing running to read a message, so
+    Send reads "Send as the answer to its question" and answers it through the
+    answer route. That starts the run again with the comments as the answer.
+  - A stopped run that moved to another project needs its project confirmed in
+    the answer box first. There, Send is off and says so.
+  - With no live session and no waiting question, Send is off and says why.
+  - Send is always a message, whatever the document is for. A run waiting on a
+    question receives the comments like anything else typed in its chat.
+- **What is sent.** Send first saves the batch in the session's upload store
+  (the route the chat composer uses for an attached file, as
+  `comments-<document>.txt`), then sends one message:
+
+  ```
+  Comments on spec.md (2), in document order. Also saved as
+  [lmer upload] /home/developer/.lmer-uploads/<stamp>-comments-spec.md.txt (txt, 1 KB)
+
+  ## 1. spec.md · § 2 Approach · lines 41-43
+
+  > the quoted text
+
+  The comment.
+
+  ## 2. spec.md · whole document
+
+  A comment on the whole document.
+  ```
+
+  - **Order:** comments with lines by line, then those without, then the
+    whole-document ones.
+  - **Quotes:** the saved file has them in full, and the message cuts a quote at
+    600 characters (code points, so an emoji is never split).
+  - **Quoted text is printable.** Line breaks (CR, CRLF, NEL, U+2028, U+2029)
+    become new quoted lines. Every other control character but tab is written out
+    as `\xNN`, as the bus does. A heading or a file name in a label is one line.
+    So nothing in a document can start a line of its own: not in the message, the
+    saved file or an answer.
+  - **Long batches:** a message is limited to 16,384 characters. A longer batch
+    is sent as one line per comment, pointing to the saved file. If even that is
+    too long, Send refuses and the comments stay.
+  - **The file refused:** with no upload store (409), a file over the size cap
+    (413), or a type the platform does not take (415, which includes a comment
+    holding control characters), the message goes without the file and says why.
+  - **Failures:** any other failure keeps the comments and shows the reason in the
+    tray. A retry reuses the file already stored while the batch is unchanged, so
+    a failed message leaves at most one copy.
+  - **Time tracking:** the message is an ordinary operator message, and an answer
+    is an ordinary answer, so both count as activity like any other.
+- **Offered again while comments are pending.** Words typed in an open editor
+  count as pending too. The viewer keeps the copy the comments were written on
+  and says "<name> was offered again since you commented". It offers:
+  - **Send as they are:** each comment quotes its own text.
+  - **Discard.**
+  - **Show the new version:** the comments, and an open editor with its words,
+    are kept. Their markers and tints are found again by quote where the text
+    still matches.
+
+  Cancelling an open editor with nothing saved lets the waiting version load.
+
+  Opening a document whose pending comments were written for an older version
+  shows the same notice.
 
 ## Attachments at their message
 
@@ -189,7 +333,10 @@ The files are written by a worker through an `rw` mount, so:
   - its own parser with `html: false`, images disabled at the parser, links only
     http, https and mailto (new tab, `noopener noreferrer`), no fuzzy links;
   - DOMPurify with the chat's allowlist plus `<span>` and `class`, and a hook that
-    keeps only highlight.js class names on `<span>` and `<code>`.
+    keeps only highlight.js class names on `<span>` and `<code>`;
+  - one more attribute, `data-source-lines`, the block's source line range for
+    comments. The same hook keeps it only when its value is two numbers and a
+    dash (`12-14`). The chat shapes do not allow it.
   Code is wrapped in one fence longer than any backtick run inside it, so it
   cannot close the fence and continue as markdown. Nothing is evaluated.
 - **highlight.js** (BSD-3-Clause, pinned at 11.11.1): core build and the
@@ -198,6 +345,8 @@ The files are written by a worker through an `rw` mount, so:
 
 Tests: `tests/test_lmer_signal_offer.py`, `tests/test_platform_documents.py`,
 `tests/test_platform_transcripts.py` (attachments), the vitest suites
-`DocumentRender`, `DocumentStrip`, `DocumentViewer` and `AttachmentCards`, and the
+`DocumentRender`, `DocumentStrip`, `DocumentViewer`, `AttachmentCards`,
+`AssistantChatDocuments`, `DocumentComments` and `DocumentCommentsView`, and the
 document-shape guards in `tests/test_platform_web_markdown.py`. Screenshots come
-from `web/tests/browser/run_documents.py`.
+from `web/tests/browser/run_documents.py` and
+`web/tests/browser/document_comments.py`.

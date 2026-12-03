@@ -1,6 +1,6 @@
 <script setup>
 
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import {
   mdiBellRingOutline,
   mdiClose,
@@ -27,11 +27,8 @@ import { chatShowTranscript, refreshChatSettings } from '../operatorChat.js'
 import StatusStrip from './StatusStrip.vue'
 import OperatorTasks from './OperatorTasks.vue'
 import DocumentStrip from './DocumentStrip.vue'
-import { closeDocument, viewer } from '../documentViewer.js'
+import { DOCUMENT_CONTEXT, closeDocumentsFrom } from '../documentViewer.js'
 import { assistantName, offReason } from '../ratchet.js'
-
-// Its own chunk with highlight.js (issue 702), as in App.vue.
-const DocumentViewer = defineAsyncComponent(() => import('./DocumentViewer.vue'))
 
 const props = defineProps({
   workspace: { type: Object, required: true },
@@ -71,6 +68,16 @@ const composerActive = computed(() => running.value || rotating.value)
 watch(running, active => { if (!active) waitingDraft.value = readDraft(draftKey).text })
 const sessionId = computed(() => status.value ? status.value.session_id || status.value.history_session : null)
 const busy = computed(() => starting.value || restarting.value || stopping.value)
+
+// Its documents open in App.vue's one viewer, named as this drawer's (issue 769);
+// comments on them go to the session that is running now.
+provide(DOCUMENT_CONTEXT, {
+  source: 'assistant',
+  key: `assistant:${props.workspace.id}`,
+  get owner() { return assistantName.value },
+  workspace: props.workspace.id,
+  delivery: () => ({ target: running.value ? status.value?.session_id || null : null, live: running.value, run: null }),
+})
 const queued = computed(() => status.value?.pending || 0)
 // uber lmer's own unanswered asks to the operator (issue 507), counted by the daemon
 // from the same ask channel the run view answers them in.
@@ -155,14 +162,10 @@ onMounted(() => {
   timer = setInterval(load, POLL_MS)
 })
 
-// A document opened from this drawer belongs to it: closing the drawer, or
-// switching project, closes it too.
-watch(() => props.workspace?.id, () => {
-  if (viewer.place === 'assistant') closeDocument()
-})
-
+// A document from this drawer goes with its project; closing the drawer leaves
+// it open, since it no longer sits inside the drawer (issue 769).
 onBeforeUnmount(() => {
-  if (viewer.place === 'assistant') closeDocument()
+  closeDocumentsFrom('assistant', props.workspace.id)
   disposed = true
   generation += 1
   clearInterval(timer)
@@ -305,8 +308,8 @@ onBeforeUnmount(() => {
       <OperatorTasks :workspace-id="workspace.id" :count="status?.operator_tasks || 0"
         :unreadable="status?.operator_tasks === null" :tick="pollTick"
         :sitrep="sitrep" :expand="tasksExpand" :now="now" />
-      <!-- What Ratchet offers to be read (issue 702); opens inside this drawer. -->
-      <DocumentStrip v-if="sessionId" :session-id="sessionId" :owner="assistantName" place="assistant" :now="now" />
+      <!-- What Ratchet offers to be read (issue 702); opens in the one viewer (issue 769). -->
+      <DocumentStrip v-if="sessionId" :session-id="sessionId" :owner="assistantName" :now="now" />
       <!-- A block between the alerts and the flex body: v-alert is `flex: 1 1`, so as
            a flex item it took an equal share of the pane's height with the chat. -->
       <div class="uber-notices">
@@ -399,7 +402,6 @@ onBeforeUnmount(() => {
         </Chat>
       </template>
     </div>
-    <DocumentViewer place="assistant" layout="pane" :now="now" />
   </div>
 </template>
 
