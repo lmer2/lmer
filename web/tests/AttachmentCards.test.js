@@ -40,7 +40,7 @@ it('each attachment is a card; one in the store opens in the viewer', async () =
   expect(cards[0].querySelector('img').getAttribute('src')).toBe('api/sessions/s-1/uploads/20261113-100000-strip.png')
   cards[1].click()
   expect(viewer.doc).toMatchObject({ name: 'notes.md', url: 'api/sessions/s-1/uploads/20261113-100001-notes.md', from: 'attachment' })
-  expect(viewer.place).toBe('run')
+  expect(viewer.doc).toMatchObject({ source: 'run', delivery: null })
   expect(cards[2].tagName).toBe('SPAN')
   expect(cards[2].classList.contains('unavailable')).toBe(true)
 })

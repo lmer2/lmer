@@ -190,6 +190,23 @@ documentMarkdown.inline.ruler.before('html_inline', 'document_comment', (state) 
   return true
 })
 
+// Which source lines each block of a document came from (issue 770), so a comment
+// on rendered text can say where it sits. markdown-it's `map` is 0-based and
+// end-exclusive; the attribute is 1-based and inclusive, "start-end".
+const SOURCE_LINES = 'data-source-lines'
+const SOURCE_LINES_VALUE = /^\d{1,7}-\d{1,7}$/
+const LINED_TOKENS = new Set(['fence', 'code_block', 'hr'])
+documentMarkdown.core.ruler.push('document_source_lines', (state) => {
+  // A list's last item, among others, takes the blank line after it into its map.
+  const blank = state.src.split('\n').map((line) => !/\S/.test(line))
+  for (const token of state.tokens) {
+    if (!token.map || !(token.nesting === 1 || LINED_TOKENS.has(token.type))) continue
+    let end = token.map[1]
+    while (end - 1 > token.map[0] && blank[end - 1]) end -= 1
+    token.attrSet(SOURCE_LINES, `${token.map[0] + 1}-${end}`)
+  }
+})
+
 // Every safety setting goes on both parsers, here, so a document cannot be
 // rendered by a parser that missed one.
 for (const parser of [markdown, documentMarkdown]) {
@@ -253,7 +270,9 @@ const SANITIZE = {
 const SANITIZE_DOCUMENT = {
   ...SANITIZE,
   ADD_TAGS: ['span'],
-  ADD_ATTR: ['class'],
+  ADD_ATTR: ['class', SOURCE_LINES],
+  // Its value is a line range, not a URL; the hook below holds it to that shape.
+  ADD_URI_SAFE_ATTR: [...SANITIZE.ADD_URI_SAFE_ATTR, SOURCE_LINES],
 }
 const HIGHLIGHT_CLASS = /^(?:hljs(?:-[a-z0-9_]+)*|language-[a-z0-9_+-]+|[a-z]+_{1,3})$/
 // This renderer's own instance, so the hook below applies to its output alone. On
@@ -262,6 +281,10 @@ const HIGHLIGHT_CLASS = /^(?:hljs(?:-[a-z0-9_]+)*|language-[a-z0-9_+-]+|[a-z]+_{
 const purify = typeof window === 'undefined' ? DOMPurify : DOMPurify(window)
 if (typeof purify.addHook === 'function') {
   purify.addHook('uponSanitizeAttribute', (node, data) => {
+    if (data.attrName === SOURCE_LINES) {
+      if (!SOURCE_LINES_VALUE.test(data.attrValue)) data.keepAttr = false
+      return
+    }
     if (data.attrName !== 'class') return
     const kept = ['SPAN', 'CODE'].includes(node.nodeName)
       ? data.attrValue.split(/\s+/).filter((name) => HIGHLIGHT_CLASS.test(name))

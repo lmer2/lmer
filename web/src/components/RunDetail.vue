@@ -1,5 +1,5 @@
 <script setup>
-import { computed, defineAsyncComponent, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, provide, ref, watch } from 'vue'
 import {
   mdiRobot, mdiClipboardTextOutline, mdiClockAlertOutline,
   mdiClockOutline, mdiCommentQuestionOutline, mdiConsole, mdiExitRun,
@@ -31,6 +31,7 @@ import { rememberChoice, storedChoice } from '../preferences.js'
 import { projectColor, projectTextColor } from '../projects.js'
 import { runKey as composeRunKey } from '../runref.js'
 import { assistantName } from '../ratchet.js'
+import { DOCUMENT_CONTEXT } from '../documentViewer.js'
 
 // The emulator is over half the JS in the bundle and only this view opens one, so
 // it arrives as its own chunk. It is now deferred twice over: a tab panel renders
@@ -323,6 +324,21 @@ function receiveOperatorEntries(page) {
 // it is looking at, and the fleet view is where that fact already lives — it is
 // also what decides whether the answer box is offered at all.
 const questionPending = computed(() => props.run.attention?.reason === 'question')
+
+// What the run's documents open as (issue 769) and where comments on them go: the
+// live session, or for a run stopped on a question the answer that restarts it.
+provide(DOCUMENT_CONTEXT, {
+  source: 'run',
+  // Drafts follow the run, not a session: answering a question starts another.
+  get key() { return `run:${runKey.value}` },
+  get owner() { return props.run.label || props.run.slug || 'this run' },
+  get workspace() { return props.run.workspace_id ?? null },
+  delivery: () => ({
+    target: props.run.live ? terminalSession.value : null,
+    live: !!props.run.live,
+    run: !props.run.live && questionPending.value ? props.run : null,
+  }),
+})
 
 // The other question case, and pointedly not the same one (T23): a session that
 // is *running* and waiting on its ask channel. Answering that one delivers a file
@@ -836,7 +852,7 @@ async function forget() {
          at this run" is what the alert is for. -->
     <!-- What the run offers to be read (issue 702), above the reason it is
          waiting: a spec waiting for approval sits right over the answer box. -->
-    <DocumentStrip v-if="terminalSession" :session-id="terminalSession" owner="this run" place="run" :now="now" />
+    <DocumentStrip v-if="terminalSession" :session-id="terminalSession" owner="this run" :now="now" />
 
     <v-alert
       v-if="run.attention"

@@ -1714,7 +1714,6 @@ defineExpose({ total: shown, canLoadEarlier, loadEarlier, composerOpen: computed
           <AttachmentCards
             v-if="message.attachments?.length"
             :attachments="message.attachments"
-            :place="assistantHistory ? 'assistant' : 'run'"
           />
 
           <!-- Tools are collapsed to a line each: name, what it acted on, and

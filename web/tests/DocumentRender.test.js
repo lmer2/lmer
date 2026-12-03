@@ -259,3 +259,39 @@ it('openers sharing one padded closing line render in linear time too', async ()
   expect(rendered.textContent).toContain('tail')
   expect(took).toBeLessThan(stretch(3000))
 })
+
+// Issue 770: each block says which source lines it came from, so a comment on
+// rendered text can name them. 1-based and inclusive.
+const LINED = [
+  '# Title', '', 'First paragraph', 'still first.', '', '- one', '- two', '',
+  '> quoted', '', '```python', 'print(1)', 'print(2)', '```', '', '| a | b |', '|---|---|', '| 1 | 2 |', '', '---',
+].join('\n')
+
+it('a document\'s blocks carry the source lines they came from', async () => {
+  const root = await render(LINED)
+  const lines = (selector) => [...root.querySelectorAll(selector)].map((element) => element.getAttribute('data-source-lines'))
+  expect(lines('h1')).toEqual(['1-1'])
+  expect(lines('p')).toEqual(['3-4', '9-9'])
+  expect(lines('li')).toEqual(['6-6', '7-7'])
+  expect(lines('blockquote')).toEqual(['9-9'])
+  expect(lines('pre code')).toEqual(['11-14'])
+  expect(lines('tr')).toEqual(['16-16', '18-18'])
+  expect(lines('hr')).toEqual(['20-20'])
+})
+
+it('the chat shape carries no source lines', async () => {
+  wrapper = mountPane(Markdown, { text: LINED })
+  await flushPromises()
+  expect(wrapper.element.querySelector('[data-source-lines]')).toBeNull()
+})
+
+it('raw markup naming source lines stays text, and the sanitiser keeps only a line range', async () => {
+  const escaped = await render('<p data-source-lines="javascript:1">raw</p>')
+  expect(escaped.textContent).toContain('data-source-lines="javascript:1"')
+  expect(escaped.querySelector('p').getAttribute('data-source-lines')).toBe('1-1')
+  wrapper.unmount()
+  const hostile = () => '<span data-source-lines="javascript:alert(1)">a</span><span data-source-lines="2-3">b</span>'
+  const root = await render('```python\nx\n```', { highlight: hostile })
+  const values = [...root.querySelectorAll('[data-source-lines]')].map((element) => element.getAttribute('data-source-lines'))
+  expect(values).toEqual(['1-3', '2-3'])
+})

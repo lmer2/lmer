@@ -2,21 +2,23 @@
 // The files a message carried, under its text (issue 702). A card opens the file
 // in the document viewer; one whose file is not in its session's store (a path
 // the daemon could not map) is shown, named, and not openable.
-import { computed } from 'vue'
+import { computed, inject } from 'vue'
 
 import { sessionUploadUrl } from '../api.js'
 import { humanBytes, iconFor, kindOf } from '../documentKinds.js'
-import { attachmentEntry, openDocument } from '../documentViewer.js'
+import { DOCUMENT_CONTEXT, NO_CONTEXT, attachmentEntry, openDocument } from '../documentViewer.js'
 
 const props = defineProps({
   attachments: { type: Array, default: () => [] },
-  place: { type: String, default: 'run' },
 })
+
+// The run view or Ratchet's drawer the conversation sits in (issue 769).
+const context = inject(DOCUMENT_CONTEXT, NO_CONTEXT)
 
 const cards = computed(() => props.attachments
   .filter((item) => item && typeof item.name === 'string')
   .map((item) => {
-    const entry = attachmentEntry(item)
+    const entry = attachmentEntry(item, context)
     const image = kindOf(item.name) === 'image' || String(item.media_type || '').startsWith('image/')
     return {
       item,
@@ -36,7 +38,7 @@ const cards = computed(() => props.attachments
         role="listitem"
         class="attachment-card"
         :aria-label="`open ${card.item.name}`"
-        @click="openDocument(card.entry, place)"
+        @click="openDocument(card.entry)"
       >
         <img v-if="card.thumb" :src="card.thumb" alt="" class="attachment-thumb" loading="lazy">
         <v-icon v-else :icon="iconFor(card.item.name)" color="primary" size="18" />

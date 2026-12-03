@@ -1,0 +1,4 @@
+added:
+- "Operators can comment on a document a run or Ratchet offers, then send the comments to it as one message with a saved copy."
+changed:
+- "A document opened from Ratchet's pane now opens in the same viewer and place as a run's document, and says where it came from."

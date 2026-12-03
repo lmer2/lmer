@@ -4,7 +4,7 @@ import { flushPromises } from '@vue/test-utils'
 import DocumentStrip from '../src/components/DocumentStrip.vue'
 import stripSource from '../src/components/DocumentStrip.vue?raw'
 import { fetchSessionDocuments, markSessionDocument } from '../src/api.js'
-import { closeDocument, viewer } from '../src/documentViewer.js'
+import { DOCUMENT_CONTEXT, closeDocument, viewer } from '../src/documentViewer.js'
 import { mountPane } from './mount.js'
 
 vi.mock('../src/api.js', () => ({
@@ -65,8 +65,9 @@ it('opening a document shows it in the viewer and marks that version seen', asyn
   await mountStrip({ documents: [row('spec.md')] })
   cards()[0].querySelector('.doc-open').click()
   await flushPromises()
-  expect(viewer.place).toBe('run')
-  expect(viewer.doc).toMatchObject({ session: 's-1', name: 'spec.md', url: 'api/sessions/s-1/documents/spec.md' })
+  expect(viewer.doc).toMatchObject({
+    session: 's-1', name: 'spec.md', url: 'api/sessions/s-1/documents/spec.md', source: 'run', owner: '', delivery: null,
+  })
   expect(markSessionDocument).toHaveBeenCalledWith('s-1', 'spec.md', { seen: '10-7' })
   expect(cards()[0].classList.contains('unseen')).toBe(false)
   expect(cards()[0].classList.contains('open')).toBe(true)
@@ -147,12 +148,20 @@ it('a grid where there is room, one swipeable row on a phone', () => {
   expect(stripSource).toMatch(/@container \(min-width: 600px\) \{\s*\.strip-cards \{[^}]*display: grid/)
 })
 
-it('Ratchet\'s strip opens documents in its own viewer', async () => {
-  await mountStrip({ documents: [row('checklist.md')] }, { owner: 'Ratchet', place: 'assistant' })
+// Issue 769: the strip takes its source from the view it sits in, and the entry
+// carries where comments go.
+it('a strip opens its documents as its view\'s, with that view\'s delivery', async () => {
+  const delivery = () => ({ target: 's-live', live: true, run: null })
+  fetchSessionDocuments.mockResolvedValue({ documents: [row('checklist.md')], hidden: [], hidden_count: 0 })
+  wrapper = mountPane(DocumentStrip, { sessionId: 's-1', owner: 'Ratchet', now: NOW }, {
+    global: { provide: { [DOCUMENT_CONTEXT]: { source: 'assistant', owner: 'Ratchet', workspace: 'alpha', delivery } } },
+  })
+  await flushPromises()
   expect(document.querySelector('.strip-heading').textContent).toContain('documents from Ratchet')
   cards()[0].querySelector('.doc-open').click()
   await flushPromises()
-  expect(viewer.place).toBe('assistant')
+  expect(viewer.doc).toMatchObject({ name: 'checklist.md', source: 'assistant', owner: 'Ratchet', workspace: 'alpha' })
+  expect(viewer.doc.delivery).toBe(delivery)
 })
 
 it('a slow answer for an earlier session never lands over the current one', async () => {
@@ -174,4 +183,19 @@ it('a clear the platform refused says so, and the document comes back', async ()
   await flushPromises()
   expect(cards()).toHaveLength(1)
   expect(document.querySelector('.document-strip').textContent).toContain('could not clear 1 document(s): HTTP 500')
+})
+
+// Issue 770: a refresh that lists the open document under a new version tells the
+// viewer, which keeps or replaces the copy on screen depending on pending comments.
+it('a refresh that lists the open document offered again passes the new version on', async () => {
+  const context = { source: 'run', key: 'run:h/p/a', owner: 'a', workspace: null, delivery: null }
+  fetchSessionDocuments.mockResolvedValue({ documents: [row('spec.md')], hidden: [], hidden_count: 0 })
+  wrapper = mountPane(DocumentStrip, { sessionId: 's-1', now: NOW }, { global: { provide: { [DOCUMENT_CONTEXT]: context } } })
+  await flushPromises()
+  cards()[0].querySelector('.doc-open').click()
+  await flushPromises()
+  expect(viewer.newer).toBeNull()
+  fetchSessionDocuments.mockResolvedValue({ documents: [row('spec.md', { version: '11-9', session: 's-2' })], hidden: [], hidden_count: 0 })
+  await wrapper.vm.refresh()
+  expect(viewer.newer).toMatchObject({ name: 'spec.md', version: '11-9', session: 's-2', key: 'run:h/p/a' })
 })
