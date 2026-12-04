@@ -770,6 +770,48 @@ question is answered on Slack or the platform. This is how a worker keeps a gate
 operator (issues #594 and #518). `lmer-signal list` marks such a question
 `(operator-only)`.
 
+**Once the operator has saved grants** ([People and grants](PEOPLE-AND-GRANTS.md)),
+both connectors ask the daemon about each human post in a connected thread:
+
+- **Operator-only answers.** On Slack and Matrix alike, only a person holding
+  `operator` for that place can answer an operator-only question.
+  `LMER_MATRIX_OPERATOR_USERS` is ignored.
+- **Stamps.** A post is relayed with the person's stamp,
+  `[slack · robin · authority=converse]`, which the worker reads like the
+  assistant's.
+- **People without a grant.** A post from someone without a grant there is not
+  relayed. The exception is a connection the operator made with
+  `lmer-ctl threads connect --open` (`"open": true` on
+  `POST /api/sessions/{id}/threads`, operator credential only), which relays it
+  stamped `authority=none`.
+- **Ordinary questions.** Only a post from someone holding `answer` binds as the
+  answer to an ordinary question. A question asked with `--kind` needs the
+  person scope that carries that kind (`steer`, `lifecycle`, or `answer` for
+  `answer` and `confirm`). A reply that reads as the answer from someone without
+  that scope goes in as a message, and the thread is told once per question
+  which scope answering it needs, on Slack and Matrix alike.
+- **The daemon's view.** The connectors ask `POST /api/access/poster` with this
+  host's secret.
+- **Unreachable daemon.** A post the daemon cannot answer about is held and
+  tried again no sooner than a pause that grows from one second to thirty while
+  the hold lasts: on Slack at the poll after it, on Matrix at the first sync
+  that returns after it, which in a quiet room can be up to the sync's 25 s
+  long poll. It is never relayed without its stamp, and its files are not
+  downloaded until it is. Matrix keeps syncing during a hold and queues the
+  thread's new posts behind the held ones in its connector state, so a busy room
+  cannot push them out of a sync's timeline. That queue has no cap: a hold that
+  lasts very long in a busy thread grows the connector's checkpoint, and nothing
+  is dropped to bound it. A hold longer than five minutes is logged as a
+  warning.
+- **Before the first grant** the connectors read that from the platform's own
+  state and ask the daemon nothing: a stopped daemon holds no post.
+- **A run launched from a shell** (`lmer <permalink>`, whose connector has no
+  platform session) is not under grants, by the operator's decision (#754):
+  its connector asks the daemon nothing and relays every human post unstamped,
+  as before, and on Matrix `LMER_MATRIX_OPERATOR_USERS` still decides
+  operator-only answers. Anyone in the channel reaches such a run, whatever
+  their grants.
+
 **An assistant's answer needs the scope its question names.** `lmer-signal ask
 --kind <scope>` stores `meta.question_scope` on the question. Only the agent's
 own question keeps it. With the assistant's answer the daemon sends the

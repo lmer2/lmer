@@ -82,7 +82,11 @@ class TimeTracking:
                 writer.start()
                 self.writer = writer
                 register_writer(writer)
-                activity = ActivityConsumer(config, self.tracker, Registry.from_config(config))
+                registry = Registry.from_config(config)
+                if registry.untracked:
+                    # A hand edit read at start-up turns no one off through apply().
+                    self._close_timers({person.key for person in registry.untracked})
+                activity = ActivityConsumer(config, self.tracker, registry)
                 activity.start()
                 self.activity = activity
                 register_activity(activity)

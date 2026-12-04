@@ -89,6 +89,8 @@ TERMINAL_JS = "Terminal.js"
 SKETCH_JS = "SketchPad.js"
 # The document viewer and highlight.js (issue 702).
 VIEWER_JS = "DocumentViewer.js"
+#: One-time-code enrollment and the QR encoder (issue 754).
+TOTP_JS = "TotpEnrollment.js"
 
 #: Strings that are in a chunk only if the renderer is: two of markdown-it's rule
 #: names, DOMPurify's trusted-types policy name, and two config keys that both
@@ -458,16 +460,19 @@ def test_the_terminal_chunk_is_still_split(bundle):
 def test_the_only_deliberate_splits_are_the_named_ones(bundle):
     """Every chunk is a round trip somebody has to wait for.
 
-    All four are argued for — the terminal saves 90 kB gzipped, the renderer 59
+    All five are argued for — the terminal saves 90 kB gzipped, the renderer 59
     kB, the sketch pad is a canvas editor that opens only when an operator taps
     "mark up" on an image they already attached (issue 246), and the document
     viewer carries highlight.js for the one view that opens a document a run
-    offers (issue 702) — and the vite config says as much. A fifth that nobody named is either an accident or a
+    offers (issue 702), and the one-time-code enrollment carries the QR encoder for
+    the one panel that enrolls a person for the host unlock (issue 754) — and the
+    vite config says as much. A sixth that nobody named is either an accident or a
     decision that was never written down, and both are worth a failing test.
     """
     entry = bundle.files[ENTRY_JS]
     deferred = sorted(set(re.findall(r'import\("(\./[^"]+)"\)', entry)))
-    assert deferred == [f"./{VIEWER_JS}", f"./{RENDERER_JS}", f"./{SKETCH_JS}", f"./{TERMINAL_JS}"], (
+    assert deferred == [f"./{VIEWER_JS}", f"./{RENDERER_JS}", f"./{SKETCH_JS}", f"./{TERMINAL_JS}",
+                        f"./{TOTP_JS}"], (
         f"the entry chunk defers {deferred}"
     )
     # Ratchet's condition on the dependency: highlight.js only in the viewer's chunk.

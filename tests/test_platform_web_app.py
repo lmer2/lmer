@@ -189,11 +189,16 @@ def test_dependency_set_is_minimal():
       strict security level and shown as an image, so nothing it emits runs or
       fetches in the page (src/mermaid.js). Writing a flowchart layout by hand was
       the alternative, and it would cover one diagram type of the many specs use.
+    - qrcode — the QR code of a person's one-time-code link while the operator
+      enrolls it for the host unlock (issue 754): what an authenticator app scans.
+      Pinned exactly, MIT; drawn as an SVG string into an image, and imported only
+      when enrollment begins, so no other view pays for it. A QR encoder is error
+      correction and masking, not something to write by hand for one dialog.
     """
     payload = json.loads((WEB / "package.json").read_text(encoding="utf-8"))
     assert set(payload["dependencies"]) == {
         "vue", "vuetify", "@mdi/js", "@xterm/xterm", "@xterm/addon-fit",
-        "markdown-it", "dompurify", "d3-force", "highlight.js", "mermaid",
+        "markdown-it", "dompurify", "d3-force", "highlight.js", "mermaid", "qrcode",
     }
     assert set(payload["devDependencies"]) == {
         "@vitejs/plugin-vue", "vite", "vite-plugin-vuetify",

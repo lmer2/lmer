@@ -348,7 +348,8 @@ def test_one_hostile_entry_file_does_not_stop_its_neighbours(tmp_path):
     for name in sorted(os.listdir(directory)):
         path = f"timesheet.d/alex/2026/10/{name}"
         parsed[name] = ts.parse_entry((directory / name).read_bytes(), path=path)
-    assert time.monotonic() - began < 5.0
+    # Guards against unbounded parsing (a blow-up), not speed; a loaded runner took 6.4 s.
+    assert time.monotonic() - began < 30.0
 
     assert parsed[ts.entry_path(good).name] == (good, [])
     assert all(len(problem) < 300 for _entry_, problems in parsed.values() for problem in problems)
@@ -370,7 +371,8 @@ def test_hostile_files_reach_the_platform_entries_view_as_problem_rows(tmp_path)
         timetrack_entries._file_row(path, raw, "mirror", handlers, ledgers, {})
         for path, raw in timetrack_entries._mirror_files(tmp_path, "alex")
     ]
-    assert time.monotonic() - began < 5.0
+    # Guards against unbounded parsing (a blow-up), not speed; a loaded runner took 6.4 s.
+    assert time.monotonic() - began < 30.0
     problems = {PurePosixPath(row["path"]).name: row["problems"] for row in rows}
     assert problems.pop(ts.entry_path(good).name) == []
     expected = {
@@ -869,7 +871,8 @@ def test_one_hostile_handler_does_not_stop_the_others_loading(tmp_path):
 
     began = time.monotonic()
     handlers, problems = ts.load_handlers(tmp_path)
-    assert time.monotonic() - began < 5.0
+    # Guards against unbounded parsing (a blow-up), not speed; a loaded runner took 6.4 s.
+    assert time.monotonic() - began < 30.0
 
     assert sorted(handlers) == ["timesheet", "tracker-x"]
     assert [problem.split(":", 1)[0] for problem in problems] == [

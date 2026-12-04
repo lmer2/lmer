@@ -41,21 +41,31 @@ class Settings:
         return cls(raw in {"1", "true", "yes", "on"}, backlog)
 
 
-def forward(transport: str, conversation: str, event: dict) -> dict:
-    """Ask this host's daemon to admit an event; never fall back to spawning."""
+def local_endpoint():
+    """This host's daemon, reached with its secret; ``None`` when no secret file exists."""
     # deferred: import cost — lmer_platform.config/client pull in requests, ~150 ms on a cold import here
     from lmer_platform import config
-    from lmer_platform.client import Call, Endpoint, PlatformError, request
+    from lmer_platform.client import Endpoint
 
     resolved = config.load()
     credential = config.read_secret(resolved)
     if not credential:
-        raise PlatformError("assistant routing needs the local platform daemon and its secret file")
+        return None
     address = resolved.bind_address
     if address in {"0.0.0.0", "::"}:
         address = "127.0.0.1" if address == "0.0.0.0" else "::1"
     host = f"[{address}]" if ":" in address else address
-    endpoint = Endpoint(f"http://{host}:{resolved.bind_port}", credential)
+    return Endpoint(f"http://{host}:{resolved.bind_port}", credential)
+
+
+def forward(transport: str, conversation: str, event: dict) -> dict:
+    """Ask this host's daemon to admit an event; never fall back to spawning."""
+    # deferred: import cost — lmer_platform.client pulls in requests, ~150 ms on a cold import here
+    from lmer_platform.client import Call, PlatformError, request
+
+    endpoint = local_endpoint()
+    if endpoint is None:
+        raise PlatformError("assistant routing needs the local platform daemon and its secret file")
     call = Call("POST", "/api/assistant/requests", body={
         "transport": transport, "conversation": conversation, "event": event,
     })

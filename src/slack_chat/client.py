@@ -512,6 +512,34 @@ class SlackClient:
             if not cursor:
                 return found
 
+    def find_handle(self, handle: str) -> list:
+        """Every live member whose handle (``name``) is *handle*, case-insensitively.
+
+        Unlike :meth:`find_user`, a display name never matches: anyone can set
+        theirs to another person's handle, so it cannot confirm an account.
+        Each match is the member object as Slack sent it.
+        """
+        wanted = handle.lstrip("@").casefold()
+        found, cursor = [], None
+        while True:
+            params = {"limit": 200}
+            if cursor:
+                params["cursor"] = cursor
+            data = self._request("GET", "users.list", params=params)
+            for member in data.get("members") or []:
+                if not member.get("deleted") and str(member.get("name") or "").casefold() == wanted:
+                    found.append(member)
+            cursor = ((data.get("response_metadata") or {}).get("next_cursor") or "").strip()
+            if not cursor:
+                return found
+
+    def user_info(self, user_id: str) -> Dict[str, Any]:
+        """The member object for *user_id*; ``user_not_found`` and ``missing_scope`` raise."""
+        member = self._request("GET", "users.info", params={"user": user_id}).get("user")
+        if not isinstance(member, dict) or member.get("id") != user_id:
+            raise SlackError("Slack users.info response names another user", code="user_not_found")
+        return member
+
     def find_channels(self, name: str) -> list:
         """The id of every unarchived channel named *name*, as a list for the same reason as :meth:`find_user`.
 

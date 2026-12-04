@@ -36,6 +36,7 @@ import ProjectSettings from './components/ProjectSettings.vue'
 import WorkRepoSchema from './components/WorkRepoSchema.vue'
 import ProjectSwitcher from './components/ProjectSwitcher.vue'
 import StaleDaemon from './components/StaleDaemon.vue'
+import HostStops from './components/HostStops.vue'
 import TaskChip from './components/TaskChip.vue'
 import TimeIndicator from './components/TimeIndicator.vue'
 import TimeEntries from './components/TimeEntries.vue'
@@ -1404,6 +1405,7 @@ onUnmounted(() => {
       <div ref="contentBox" :class="{ 'with-document': documentSide, 'document-in-place': documentInPlace }">
       <v-container v-show="!documentInPlace" :max-width="documentSide ? 'none' : 900" class="pa-3 main-column">
         <StaleDaemon />
+        <HostStops />
         <UsageStrip v-if="view === 'fleet'" :now="now" />
         <v-alert v-if="!loading && activeProject && activeProject !== unconfirmedProject && (!workspace || workspace.archived)"
           type="warning" class="mb-3">

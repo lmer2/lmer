@@ -346,6 +346,11 @@ class MatrixClient:
         name = body.get("displayname")
         return name if isinstance(name, str) and name.strip() else user_id
 
+    def profile(self, user_id: str) -> dict:
+        """*user_id*'s profile. Unlike :meth:`display_name` a failure raises, so
+        a 404 tells the caller that the account does not exist."""
+        return self._call("GET", f"/_matrix/client/v3/profile/{_q(user_id)}")
+
     # -- reading ---------------------------------------------------------------
 
     def sync(self, *, since: Optional[str] = None, filter_body: Optional[dict] = None,

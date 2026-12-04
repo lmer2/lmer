@@ -49,6 +49,8 @@ _HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 ROUTE_OPERATION_WAIT_SECONDS = 30.0
 #: The ``Retry-After`` an :class:`OperationBusy` reply carries.
 BUSY_RETRY_AFTER_SECONDS = 2
+#: The metadata row saving the first grant writes (lmer_platform.grants).
+GRANTS_ACTIVE = "grants_active"
 #: How often a bounded wait tries the cross-process lock again.
 _FLOCK_POLL_SECONDS = 0.05
 #: Lock order (issue #566): this lock, through :func:`operation`, is always
@@ -143,6 +145,18 @@ def enabled():
     else:
         _MIGRATED.pop(key, None)
     return migrated
+
+
+def grants_active_on_disk() -> bool:
+    """Whether grants decide, read the way :func:`enabled` reads: a plain
+    ``query_only`` connection and no schema step. For a process that may run
+    another build than the daemon (the thread connectors, #754), whose
+    :func:`reader` would rewrite the file's schema version."""
+    if not enabled():
+        return False
+    with closing(sqlite3.connect(path(), timeout=30)) as db:
+        db.execute("PRAGMA query_only = ON")
+        return db.execute("SELECT 1 FROM metadata WHERE key=?", (GRANTS_ACTIVE,)).fetchone() is not None
 
 
 def serialized(function):
@@ -279,7 +293,7 @@ def operation_held() -> bool:
 #: change**: a connection runs the setup only when the file's number differs
 #: (#561), so a new table behind an unbumped number never reaches an existing
 #: file. Older code ignores the field and runs its own setup every time.
-PROJECTS_SCHEMA = 1
+PROJECTS_SCHEMA = 4
 
 _SCHEMA = """
             CREATE TABLE IF NOT EXISTS projects (
@@ -338,6 +352,26 @@ _SCHEMA = """
                 project_id TEXT NOT NULL REFERENCES projects(id), label TEXT NOT NULL,
                 PRIMARY KEY(transport, conversation)
             );
+            CREATE TABLE IF NOT EXISTS grants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, person TEXT NOT NULL,
+                place TEXT NOT NULL CHECK (place IN ('any', 'channel')),
+                transport TEXT NOT NULL DEFAULT '', conversation TEXT NOT NULL DEFAULT '',
+                label TEXT NOT NULL, scopes TEXT NOT NULL, created_at TEXT NOT NULL,
+                UNIQUE(person, place, transport, conversation)
+            );
+            CREATE TABLE IF NOT EXISTS host_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, person TEXT NOT NULL,
+                event TEXT NOT NULL, via TEXT NOT NULL DEFAULT '', request_id TEXT,
+                method TEXT, path TEXT, status INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS person_limits (
+                person TEXT PRIMARY KEY, per_channel INTEGER, total INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS session_owners (
+                session TEXT PRIMARY KEY, person TEXT NOT NULL, transport TEXT NOT NULL,
+                conversation TEXT NOT NULL, project_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                started_at TEXT NOT NULL
+            );
 """
 
 #: Directories this process has already tightened (see :func:`_prepare`).
@@ -391,6 +425,10 @@ def _build_schema(db):
         db.execute("ALTER TABLE sessions ADD COLUMN run_key TEXT")
     if "launch" not in {row[1] for row in db.execute("PRAGMA table_info(homes)")}:
         db.execute("ALTER TABLE homes ADD COLUMN launch TEXT")
+    request_columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
+    for column in ("person", "scopes"):
+        if column not in request_columns:
+            db.execute(f"ALTER TABLE requests ADD COLUMN {column} TEXT")
 
 
 def _connect():

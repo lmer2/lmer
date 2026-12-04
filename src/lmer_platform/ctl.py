@@ -642,7 +642,7 @@ def _call_threads_connect(args) -> Call:
     return Call(
         "POST",
         f"/api/sessions/{args.session}/threads",
-        body={"permalink": _text(args.permalink)},
+        body={"permalink": _text(args.permalink), **({"open": True} if getattr(args, "open", False) else {})},
     )
 
 
@@ -917,6 +917,8 @@ def _person_body(args) -> dict:
             body[transport] = []
         elif ids is not None:
             body[transport] = ids
+    if args.track_time is not None:
+        body["track_time"] = args.track_time
     return body
 
 
@@ -929,7 +931,8 @@ def _call_time_person_set(args) -> Call:
     if args.add:
         body["add"] = args.add
     if not body:
-        raise CtlError("time person set needs --name, --slack, --matrix, --add or a --clear-* flag")
+        raise CtlError("time person set needs --name, --slack, --matrix, --add, --track, --no-track "
+                       "or a --clear-* flag")
     return Call("PATCH", f"/api/time/people/{quote(args.key, safe='')}", body=body)
 
 
@@ -1413,6 +1416,10 @@ def create_parser() -> argparse.ArgumentParser:
     )
     threads_connect.add_argument("session", help="Session id.")
     threads_connect.add_argument("permalink", help="Thread permalink.")
+    threads_connect.add_argument(
+        "--open", action="store_true",
+        help="Once grants decide, also relay posts from people without a grant, stamped authority=none.",
+    )
     threads_connect.set_defaults(call=_call_threads_connect)
     threads_open = threads_sub.add_parser(
         "open",
@@ -1943,6 +1950,13 @@ def _add_time(sub) -> None:
                             help="A Slack user id (repeatable; replaces the list).")
         parser.add_argument("--matrix", action="append", metavar="MXID",
                             help="A Matrix id, @user:server (repeatable; replaces the list).")
+        tracking = parser.add_mutually_exclusive_group()
+        tracking.add_argument("--track", dest="track_time", action="store_const", const=True, default=None,
+                              help="Track this person's time." + (
+                                  " A new person is not tracked unless this is given (the first one is)."
+                                  if action == "add" else ""))
+        tracking.add_argument("--no-track", dest="track_time", action="store_const", const=False,
+                              help="Keep this person out of time tracking on this platform.")
         if action == "set":
             parser.add_argument("--add", action="append", metavar="IDENTITY",
                                 help="Add slack:<id> or matrix:<mxid>, moving it from whoever had it.")

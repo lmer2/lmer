@@ -20,7 +20,7 @@ from typing import Callable, Optional
 import requests
 
 from ask_channel import bus
-from lmer_cli import thread_access, thread_posts
+from lmer_cli import person_access, thread_access, thread_posts
 from lmer_cli.comms import MAX_REF_CHARS, off_thread
 from lmer_cli.connector_delivery import RecoveryRequired
 from lmer_cli.connector_lifecycle import PLATFORM_SESSION_ENV, ConnectorLifecycle
@@ -223,7 +223,8 @@ def resolve_thread_root(event: dict) -> str:
 class MatrixConnector(ConnectorLifecycle):
     _scrub = staticmethod(scrub_text)
     MAX_POST_CHARS = MAX_BODY_CHARS
-    _transport_fields = ("_seen", "_next_batch", "_last_event_id", "_question_events", "_undecrypted")
+    _transport_fields = ("_seen", "_next_batch", "_last_event_id", "_question_events", "_undecrypted",
+                         "_held_events")
     _bus_poll_seconds = BUS_POLL_SECONDS
 
     def __init__(
@@ -261,6 +262,12 @@ class MatrixConnector(ConnectorLifecycle):
         self.encrypted = False
         #: questions whose one free-text chance has been used
         self._answered_freely: set = set()
+        self._holds = person_access.Holds("matrix_connector")
+        #: Human events held while the daemon cannot say who posted them (#754),
+        #: kept here because the sync token has moved past them.
+        self._held_events: list = []
+        #: questions whose thread has been told who may answer them (#754)
+        self._answer_refusals: set = set()
         #: Whether the thread has been told this connector is listening.
         self._announced = False
         #: Whether the thread has been told why no reply here answers an
@@ -536,11 +543,27 @@ class MatrixConnector(ConnectorLifecycle):
                         inbound.append((event, poster))
                     else:
                         self._undecrypted.pop(event.get("event_id"), None)
+                if self._held_events:
+                    # A hold stops relaying, not fetching (#754): new human events
+                    # queue behind the held ones, and the token keeps up.
+                    self._hold_events(event for event, poster in inbound if poster is None)
+                    inbound = [(event, poster) for event, poster in inbound if poster is not None]
                 ready = self._posters.due() + inbound
                 self._state.save()
-            posted = resumed
-            for event, poster in ready:
-                if self._post_inbound(event, poster):
+            posted = resumed + self._drain_held()
+            for index, (event, poster) in enumerate(ready):
+                try:
+                    relayed = self._post_inbound(event, poster)
+                except person_access.PosterUnknown as exc:
+                    # Held, not failed (#754): this and the later human events are
+                    # kept, in order; own posts stay with the attribution queue,
+                    # which offers them again.
+                    with self._state.lock:
+                        self._hold_events(item for item, who in ready[index:] if who is None)
+                        self._state.save()
+                    self._holds.held(exc)
+                    break
+                if relayed:
                     posted += 1
                 with self._state.lock:
                     self._posters.ack(event)
@@ -549,11 +572,46 @@ class MatrixConnector(ConnectorLifecycle):
                     self._undecrypted.pop(event.get("event_id"), None)
                     self._state.save()
             with self._state.lock:
+                # Every event of this batch is handled, queued in _held_events,
+                # or with the attribution queue: the token moves on.
                 self._next_batch = body.get("next_batch") or self._next_batch
                 self._state.save()
             return posted
         finally:
             self._posters.release()
+
+    def _hold_events(self, events) -> None:
+        """Queue human events behind the held ones, once each. Caller holds the lock."""
+        queued = {event.get("event_id") for event in self._held_events}
+        for event in events:
+            if event.get("event_id") not in queued:
+                self._held_events.append(event)
+                queued.add(event.get("event_id"))
+            self._undecrypted.pop(event.get("event_id"), None)
+
+    def _drain_held(self) -> int:
+        """Relay the held events, in order, once the hold's pause has passed;
+        each leaves the queue as soon as it is relayed."""
+        posted = 0
+        if not self._held_events or not self._holds.due():
+            return posted
+        while True:
+            with self._state.lock:
+                if not self._held_events:
+                    break
+                event = self._held_events[0]
+            try:
+                relayed = self._post_inbound(event)
+            except person_access.PosterUnknown as exc:
+                self._holds.held(exc)
+                return posted
+            with self._state.lock:
+                if self._held_events and self._held_events[0].get("event_id") == event.get("event_id"):
+                    self._held_events.pop(0)
+                self._state.save()
+            posted += int(bool(relayed))
+        self._holds.clear()
+        return posted
 
     def _readable(self, thread: list) -> list:
         """*thread* with encrypted events decrypted, plus held ones whose key
@@ -708,6 +766,12 @@ class MatrixConnector(ConnectorLifecycle):
         sender = event.get("sender")
         return sender if isinstance(sender, str) else None
 
+    def _person_access(self, event: dict):
+        """The sender's grant here, ``None`` while grants do not decide (#754).
+        Raises :class:`PosterUnknown` to hold the event for the next sync."""
+        return person_access.poster(CHANNEL, event.get("sender"), self.room_id or "",
+                                    self.config.thread_event, self.config.platform_session)
+
     def _is_operator(self, event: dict) -> bool:
         sender = event.get("sender")
         return bool(sender and sender != self.config.user_id and sender in self.config.operator_users)
@@ -725,6 +789,11 @@ class MatrixConnector(ConnectorLifecycle):
 
         def prepare():
             content = event.get("content") if isinstance(event.get("content"), dict) else {}
+            # Asked first: a dropped or held post must not bring media into the store.
+            access = self._person_access(event) if human else None
+            if access is not None and not access.relayed:
+                logger.info("matrix_connector_poster_without_grant event=%s sender=%s", event_id, event.get("sender"))
+                return None
             body, attachments = self._inbound_body(event)
             text = _with_references(body, attachments)
             if not text:
@@ -744,24 +813,40 @@ class MatrixConnector(ConnectorLifecycle):
             if question is not None:
                 relation = {"replies_to_question": related is not None,
                             "first_since_question": self._first_since(question)}
-                bound = answer_binding(text, question, **relation,
-                                       refuse_operator_only=poster is not None or not self._is_operator(event))
+                # Once grants decide, binding follows the poster's scopes (operator
+                # for an operator-only question, answer for any other) and the env
+                # list is ignored (#754); before, the list decides operator-only.
+                if access is not None and not access.may_answer(question):
+                    bound = None
+                else:
+                    operator = self._is_operator(event) if access is None else access.answers_operator_only
+                    bound = answer_binding(text, question, **relation,
+                                           refuse_operator_only=poster is not None or not operator)
                 if bound is not None:
                     kind, in_reply_to, text = "answer", question["id"], bound
                 elif human and answer_binding(text, question, **relation) is not None:
-                    refused.append(question["id"])
-            return {"question": question["id"] if question else None,
+                    refused.append((question, access is not None))
+            meta = thread_posts.relay_meta(poster, human)
+            if access is not None:
+                meta = {**(meta or {}), **access.meta()}
+            # Only a post that could have answered uses up the question's free-text slot.
+            could_answer = question is not None and (access is None or access.may_answer(question))
+            return {"question": question["id"] if could_answer else None,
                     "human_receipt": human,
                     "request": {"kind": kind, "text": text, "source": source, "in_reply_to": in_reply_to,
-                                "meta": thread_posts.relay_meta(poster, human),
+                                "meta": meta,
                                 "attachments": [{k: v for k, v in item.items() if k != "reference"} for item in attachments]}}
         posted = bool(self._post_prepared(event_id, prepare, lambda: self._accept_inbound(event_id)))
         if refused:
-            self._operator_only_refused(event, refused[0])
+            question, by_grants = refused[0]
+            if by_grants:
+                self._note_answer_refused(question, person_access.needed_scope(question))
+            else:
+                self._operator_only_refused(event, question["id"])
         return posted
 
     def _operator_only_refused(self, event: dict, question_id: str) -> None:
-        """Say why a human's reply went in as a message, not the answer.
+        """Say why a human's reply went in as a message, not the answer, before grants.
 
         An unset list refuses every reply, so the thread is told once; a
         sender missing from a set list is only logged, for a mistyped MXID.

@@ -52,6 +52,15 @@ def test_the_asker_is_listed_from_the_request_and_the_rest_is_the_operators():
     assert "Finish with one line" in prose
 
 
+def test_a_person_listed_through_chat_is_told_they_are_not_tracked_yet():
+    """#777: a new person starts not tracked, and a not-tracked asker gets no setup."""
+    prose = setup_prose()
+    assert "is not tracked until the operator turns tracking on for them, so the setup ends there" in prose
+    assert "skip steps 2 and 3" in prose
+    assert "Platform settings → People and access" in prose
+    assert "refuses them with `time_not_tracked`, stop the setup" in prose
+
+
 def test_a_handler_definition_is_written_checked_pushed_and_confirmed_from_the_mirror():
     prose = setup_prose()
     assert "timesheet.d/.handlers/<name>.yaml" in prose and "/work" in prose

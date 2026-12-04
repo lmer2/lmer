@@ -67,15 +67,20 @@ users and localpart substrings do not count. The disabled listener retains its
 legacy mention recognition. An unmentioned threaded reply can still qualify
 through the parent-matched DM route.
 
-Every assistant entry point requires the sender to pass
-`LMER_SLACK_DM_ALLOWED_USERS` or `LMER_MATRIX_ALLOWED_USERS`: top-level mentions,
-mentions inside threads and replies under assistant DM parents share the same
-admission rule. These are the same host-side lists used for outbound DMs; unset
-or empty means nobody. Slack IDs and transport-confirmed handles keep their
+Until the operator saves the first grant, every assistant entry point requires
+the sender to pass `LMER_SLACK_DM_ALLOWED_USERS` or `LMER_MATRIX_ALLOWED_USERS`.
+That covers top-level mentions, mentions inside threads and replies under
+assistant DM parents. These are the same host-side lists used for outbound DMs;
+unset or empty means nobody. Slack IDs and transport-confirmed handles keep their
 existing distinct namespaces. Refused senders are recorded in host logs without
 message text or a public reply. The established-conversation exemption for
 outbound DMs does not authorize this inbound route. Disabled-mode legacy mention
 routing continues to use the listener behavior described above.
+
+Once a grant is saved (projects mode only), mentions are admitted from
+[people and grants](PEOPLE-AND-GRANTS.md#mentions) instead, and the request
+carries the person's scopes. Replies under assistant DM parents keep the DM
+lists and carry the scopes the person holds in that project.
 
 A thread already held by a run stays with that run, including another thread in
 the same DM channel. This also covers connections the daemon has recorded whose

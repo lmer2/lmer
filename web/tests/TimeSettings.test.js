@@ -6,8 +6,7 @@ import * as api from '../src/api.js'
 import { mountPane } from './mount.js'
 
 vi.mock('../src/api.js', async importOriginal => ({
-  ...await importOriginal(), fetchTimeSettings: vi.fn(), addTimePerson: vi.fn(), updateTimePerson: vi.fn(),
-  removeTimePerson: vi.fn(), updateTimeDefaults: vi.fn(), fetchPlatformSettings: vi.fn(),
+  ...await importOriginal(), fetchTimeSettings: vi.fn(), updateTimePerson: vi.fn(), updateTimeDefaults: vi.fn(), fetchPlatformSettings: vi.fn(),
   fetchConversationRequests: vi.fn(),
 }))
 
@@ -43,7 +42,7 @@ function settings(overrides = {}) {
 beforeEach(() => {
   vi.clearAllMocks()
   api.fetchTimeSettings.mockResolvedValue(settings())
-  for (const call of ['addTimePerson', 'updateTimePerson', 'removeTimePerson', 'updateTimeDefaults']) {
+  for (const call of ['updateTimePerson', 'updateTimeDefaults']) {
     api[call].mockResolvedValue({ ...settings(), applied: 'updated' })
   }
 })
@@ -59,8 +58,8 @@ const button = (wrapper, text) => wrapper.findAll('button').find(item => item.te
 it('shows the switch, the people, where each default comes from and what each project inherits', async () => {
   const wrapper = await mounted()
   expect(wrapper.get('.time-settings-state').text()).toBe('Running.')
-  expect(wrapper.findAll('.time-person').map(row => row.attributes('data-person'))).toEqual(['pat', 'sam'])
-  expect(wrapper.get('.time-person[data-person="sam"]').text()).toContain('@sam:example.org')
+  expect(wrapper.get('.time-settings-people-moved').text()).toContain('2 listed.')
+  expect(wrapper.get('.time-settings-people-moved').text()).toContain('People and access')
   expect(wrapper.get('[data-setting="pause_hours"]').text()).toContain('LMER_PLATFORM_TIME_PAUSE_HOURS is exported and wins: 2')
   expect(wrapper.get('[data-setting="title_max_age_days"] input').element.value).toBe('30')
   expect(wrapper.get('[data-setting="idle_grace_minutes"] input').element.value).toBe('')
@@ -90,50 +89,14 @@ it('switches tracking off and says what the daemon did', async () => {
   expect(wrapper.get('.time-settings-state').text()).toContain('switched off')
 })
 
-it('adds a person with their ids', async () => {
-  const wrapper = await mounted()
-  await wrapper.get('.time-person-new').trigger('click')
-  await wrapper.get('.time-person-key input').setValue(' lee ')
-  await wrapper.getComponent('.time-person-add .v-combobox').vm.$emit('update:modelValue', ['U0LEE', ' '])
-  await wrapper.get('.time-person-add-save').trigger('click')
-  await flushPromises()
-  expect(api.addTimePerson).toHaveBeenCalledWith({ key: 'lee', name: undefined, slack: ['U0LEE'], matrix: [] })
-  expect(wrapper.find('.time-person-add').exists()).toBe(false)
-})
-
-it('edits a person in place, sending the lists as the form has them', async () => {
-  const wrapper = await mounted()
-  await wrapper.get('.time-person[data-person="pat"] .time-person-edit').trigger('click')
-  await wrapper.get('.time-person-editing input').setValue('Pat P.')
-  await wrapper.getComponent('.time-person-slack').vm.$emit('update:modelValue', ['U0PAT', 'U0PAT2'])
-  await wrapper.get('.time-person-save').trigger('click')
-  await flushPromises()
-  expect(api.updateTimePerson).toHaveBeenCalledWith('pat', { name: 'Pat P.', slack: ['U0PAT', 'U0PAT2'], matrix: [] })
-})
-
-it('asks before removing a person', async () => {
-  const wrapper = await mounted()
-  await wrapper.get('.time-person[data-person="sam"] .time-person-remove').trigger('click')
-  expect(api.removeTimePerson).not.toHaveBeenCalled()
-  expect(wrapper.get('.time-person-confirm').text()).toContain('Remove sam?')
-  await wrapper.get('.time-person-remove-confirm').trigger('click')
-  await flushPromises()
-  expect(api.removeTimePerson).toHaveBeenCalledWith('sam')
-})
-
-it('adds an unlisted id to a person in one click, or starts a new person with it', async () => {
+it('adds an unlisted id to a person in one click; new people are added under People and access', async () => {
   const wrapper = await mounted()
   await wrapper.get('.time-unmapped-add').trigger('click')
   await flushPromises()
   document.querySelector('.v-overlay .v-list-item[data-person="sam"]').click()
   await flushPromises()
   expect(api.updateTimePerson).toHaveBeenCalledWith('sam', { add: ['slack:U0NEW'] })
-
-  await wrapper.get('.time-unmapped-add').trigger('click')
-  await flushPromises()
-  document.querySelector('.v-overlay .time-unmapped-new').click()
-  await flushPromises()
-  expect(wrapper.getComponent('.time-person-add .v-combobox').props('modelValue')).toEqual(['U0NEW'])
+  expect(document.querySelector('.v-overlay .time-unmapped-new')).toBeNull()
 })
 
 it('sets the default person, and nobody clears it', async () => {
@@ -216,4 +179,26 @@ it('keeps a default typed while the save was in flight, still unsaved', async ()
   expect(api.updateTimeDefaults).toHaveBeenCalledWith({ idle_grace_minutes: '20' })
   expect(wrapper.get('[data-setting="idle_grace_minutes"] input').element.value).toBe('25')
   expect(wrapper.find('.settings-unsaved').exists()).toBe(true)
+})
+
+it('offers only tracked people as the default person, and counts the rest (#777)', async () => {
+  api.fetchTimeSettings.mockResolvedValue(settings({ people: [
+    { key: 'pat', name: 'Pat', slack: ['U0PAT'] },
+    { key: 'sam', name: 'Sam', slack: ['U0SAM'], track_time: false },
+  ] }))
+  const wrapper = await mounted()
+  const items = wrapper.getComponent('.time-settings-default').props('items').map(item => item.value)
+  expect(items).toEqual(['', 'pat'])
+  expect(wrapper.get('.time-settings-people-moved').text()).toContain('2 listed, 1 not tracked.')
+})
+
+it('still shows a hand-edited default person who is not tracked, marked so', async () => {
+  api.fetchTimeSettings.mockResolvedValue(settings({ people: [
+    { key: 'pat', name: 'Pat', slack: ['U0PAT'], track_time: false },
+    { key: 'sam', name: 'Sam', slack: ['U0SAM'] },
+  ] }))
+  const wrapper = await mounted()
+  const items = wrapper.getComponent('.time-settings-default').props('items')
+  expect(items.map(item => item.value)).toEqual(['', 'pat', 'sam'])
+  expect(items[1].title).toBe('Pat (not tracked)')
 })

@@ -1,0 +1,4 @@
+changed:
+- "With grants active, connected Slack and Matrix threads relay only posts from people with a grant there, stamped with their scopes; operator-only answers need the operator scope, a question asked with a kind needs the scope that carries it, and the thread is told once when a reply could not answer. Before the first grant nothing changes and the daemon is not asked. Runs launched from a shell are not under grants: their threads relay every post unstamped, as before."
+added:
+- "lmer-ctl threads connect --open relays posts from people without a grant too, stamped authority=none."

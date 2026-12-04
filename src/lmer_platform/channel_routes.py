@@ -124,6 +124,12 @@ def _known(spec, workspace_id=None):
     return (rows[0]["transport"], rows[0]["conversation"], rows[0]["label"]) if len(rows) == 1 else None
 
 
+def lookup(spec, env=None):
+    """``(transport, conversation, label)`` for *spec*: a stored route's own
+    identity when one matches, else a fresh :func:`resolve`."""
+    return _known(spec) or resolve(spec, env)
+
+
 def replace(workspace_id, specs, env=None):
     """Make *specs* exactly *workspace_id*'s mapped channels; never takes one from another project."""
     if not isinstance(specs, list) or len(specs) > MAX_ROUTES:
