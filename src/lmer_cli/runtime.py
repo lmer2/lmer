@@ -305,6 +305,12 @@ def _is_lmer_pyproject(path: Path) -> bool:
         return False
 
 
+#: Explicitly forces ``detect_install_mode()`` to ``installed`` or ``developer``.
+#: Used by the containerized platform running on the ``core`` image so
+#: ``repo_root_path()`` returns ``None`` instead of ``/Agents/global``.
+INSTALL_MODE_ENV = "LMER_INSTALL_MODE"
+
+
 def detect_install_mode() -> InstallMode:
     """
     Detect whether lmer is running from a git checkout or an installed package.
@@ -315,9 +321,23 @@ def detect_install_mode() -> InstallMode:
     Installed mode: No such pyproject.toml found (e.g. uv tool install
     places the package in an isolated venv).
 
+    ``LMER_INSTALL_MODE`` (``installed`` or ``developer``, case-insensitive)
+    overrides detection when set to a recognized value.
+
     Returns:
         InstallMode.DEVELOPER or InstallMode.INSTALLED
     """
+    override = os.environ.get(INSTALL_MODE_ENV, "").strip().lower()
+    if override == InstallMode.INSTALLED.value:
+        return InstallMode.INSTALLED
+    if override == InstallMode.DEVELOPER.value:
+        return InstallMode.DEVELOPER
+    if override:
+        warning(
+            f"Ignoring unrecognized {INSTALL_MODE_ENV}={override!r} "
+            "(expected 'installed' or 'developer')"
+        )
+
     p = Path(__file__).resolve()
     for parent in [p] + list(p.parents):
         pyproject = parent / "pyproject.toml"

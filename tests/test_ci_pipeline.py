@@ -258,8 +258,6 @@ def test_promote_refuses_anything_that_is_not_a_digest_before_touching_the_regis
     assert skopeo.calls == []
 
 
-
-
 @pytest.mark.parametrize(
     ("commit", "label"),
     [
@@ -310,7 +308,7 @@ CI_DIR = REPO_ROOT / "ci"
 # Literal paths, so the gate's text-diff scan can classify them
 # (tests/test_gate_text_diff_subset.py).
 CONTAINERFILE = REPO_ROOT / "Containerfile"
-PLATFORM_RECIPE = REPO_ROOT / "Dockerfile.platform"
+ADDONS_CONTAINERFILE = REPO_ROOT / "Containerfile.addons"
 MATRIX_BRIDGE_RECIPE = REPO_ROOT / "Dockerfile.matrix-bridge"
 STORAGE_CONF = CI_DIR / "buildah" / "storage.conf"
 
@@ -328,30 +326,39 @@ UNTAGGED_ALLOW_LIST = {"pytest"}
 BUILDAH_IMAGE_REPO = "quay.io/buildah/stable"
 SKOPEO_IMAGE_REPO = "quay.io/skopeo/stable"
 
-# recipe -> the one real job that builds it
+# (recipe, target) -> the one real job that builds it
 BUILDERS = {
-    "Containerfile": "build-container",
-    "Dockerfile.platform": "build-platform-container",
-    "Dockerfile.matrix-bridge": "build-matrix-bridge-container",
+    ("Containerfile", "base"): "build-container",
+    ("Containerfile", "core"): "build-core-container",
+    ("Containerfile.addons", "platform"): "build-platform-addon",
+    ("Dockerfile.matrix-bridge", None): "build-matrix-bridge-container",
 }
 BUILD_JOBS = tuple(BUILDERS.values())
 
 # publish job -> (build job it promotes from, the dotenv variable carrying the digest)
 PROMOTION = {
     "publish-container": ("build-container", "SESSION_IMAGE_DIGEST"),
-    "publish-platform-container": ("build-platform-container", "PLATFORM_IMAGE_DIGEST"),
+    "publish-core-container": ("build-core-container", "CORE_IMAGE_DIGEST"),
+    "publish-platform-addon": ("build-platform-addon", "PLATFORM_ADDON_DIGEST"),
     "promote-next-release-container": ("build-container", "SESSION_IMAGE_DIGEST"),
-    "promote-next-release-platform-container": ("build-platform-container", "PLATFORM_IMAGE_DIGEST"),
+    "promote-next-release-core-container": ("build-core-container", "CORE_IMAGE_DIGEST"),
+    "promote-next-release-platform-addon": ("build-platform-addon", "PLATFORM_ADDON_DIGEST"),
     "promote-next-release-matrix-bridge-container": (
         "build-matrix-bridge-container", "MATRIX_BRIDGE_IMAGE_DIGEST",
     ),
 }
 PUBLISH_JOBS = tuple(PROMOTION)
-# The release publishes write `<tag>` and `latest`; the next-release promotes
-# write the moving `next-release` tag and nothing else (#758).
-RELEASE_PUBLISH_JOBS = ("publish-container", "publish-platform-container")
+# The release publishes write `<tag>` and `latest` (`-core` suffixed for core);
+# the next-release promotes write the moving `next-release` tag(s) (#758).
+RELEASE_PUBLISH_JOBS = ("publish-container", "publish-core-container", "publish-platform-addon")
 NEXT_RELEASE_JOBS = tuple(job for job in PROMOTION if job.startswith("promote-next-release-"))
 NEXT_RELEASE_TAG = "next-release"
+EXPECTED_NEXT_RELEASE_TAGS = {
+    "promote-next-release-container": "next-release",
+    "promote-next-release-core-container": "next-release-core",
+    "promote-next-release-platform-addon": "next-release",
+    "promote-next-release-matrix-bridge-container": "next-release",
+}
 NEXT_RELEASE_RULE_JOB = ".next-release-branch"
 LOCAL_VERSION_LINE = 'LMER_LOCAL_VERSION=$(scripts/ci-image.sh local-version "${LMER_CI_STAMP_COMMIT:-}")'
 LOCAL_VERSION_ARG = '--build-arg "LMER_LOCAL_VERSION=${LMER_LOCAL_VERSION}"'
@@ -363,10 +370,12 @@ REHEARSAL_VARIABLE = "LMER_CI_IMAGE_REHEARSAL"
 REHEARSAL_PATH = "/rehearsal/"
 REHEARSAL_JOBS = {
     "rehearse-build-container": "build-container",
-    "rehearse-build-platform-container": "build-platform-container",
+    "rehearse-build-core-container": "build-core-container",
+    "rehearse-build-platform-addon": "build-platform-addon",
     "rehearse-build-matrix-bridge-container": "build-matrix-bridge-container",
     "rehearse-publish-container": "publish-container",
-    "rehearse-publish-platform-container": "publish-platform-container",
+    "rehearse-publish-core-container": "publish-core-container",
+    "rehearse-publish-platform-addon": "publish-platform-addon",
     # The bridge has no release publish; its promotion body is the next-release one.
     "rehearse-publish-matrix-bridge-container": "promote-next-release-matrix-bridge-container",
 }
@@ -452,14 +461,16 @@ def script_text(job):
 
 
 def builds_in(job):
-    """The recipe files a job builds, read from its `buildah build`/`docker build` commands."""
+    """The `(recipe, target)` pairs a job builds, read from `buildah build`/`docker build`."""
     text = " ".join(script_text(job).split())
     recipes = []
     for command in ("buildah build", "buildah bud", "docker build"):
         for chunk in text.split(command)[1:]:
             words = chunk.split()
             if "-f" in words:
-                recipes.append(words[words.index("-f") + 1])
+                recipe = words[words.index("-f") + 1]
+                target = words[words.index("--target") + 1] if "--target" in words else None
+                recipes.append((recipe, target))
     return recipes
 
 
@@ -564,14 +575,7 @@ def test_every_buildah_build_passes_layers(pipeline):
 
 
 def test_each_image_is_built_by_exactly_one_job(jobs):
-    """"One build per image per tag pipeline" is the other half of #189.
-
-    Counted across every real job rather than per job, because two jobs building
-    one image is precisely the shape that was wrong — and a tag pipeline runs
-    both stages, so any second build of a recipe is a second resolution of it.
-    Rehearsal twins are counted apart: they never run in the same pipeline as a
-    real job (their rule needs a hand-started pipeline no real rule matches).
-    """
+    """"One build per image per tag pipeline" is the other half of #189."""
     for recipe, builder in BUILDERS.items():
         builders = [name for name, job in jobs.items() if not is_rehearsal(name) and recipe in builds_in(job)]
         assert builders == [builder], f"{recipe} is built by {builders}"
@@ -581,10 +585,7 @@ def test_each_image_is_built_by_exactly_one_job(jobs):
 
 @pytest.mark.parametrize("job", PUBLISH_JOBS)
 def test_publish_jobs_promote_with_skopeo_and_never_build(jobs, job):
-    """The regression that is invisible in a green pipeline.
-
-    A publish job that builds its own copy produces an image nothing exercised.
-    """
+    """The regression that is invisible in a green pipeline."""
     resolved = jobs[job]
     assert image_name(resolved).startswith(SKOPEO_IMAGE_REPO + ":")
     assert builds_in(resolved) == []
@@ -602,9 +603,6 @@ def test_publish_jobs_promote_the_digest_their_build_job_recorded(jobs, job):
     assert f"ci-image.sh digest image.digest {variable}" in build, (
         f"{build_job} must write {variable}, which {job} reads"
     )
-    # `dependencies:` and not `needs:`: `needs:` would also release the publish
-    # job from waiting on the rest of the pipeline, so a release could push an
-    # image while pytest was still running.
     assert jobs[job].get("dependencies") == [build_job]
     assert "needs" not in jobs[job]
 
@@ -620,13 +618,7 @@ def test_build_jobs_carry_the_digest_forward_as_a_dotenv_report(jobs, job):
 
 
 def test_the_images_carry_their_digests_in_distinct_variables(jobs):
-    """Three images, three digests — and a dotenv variable is pipeline-global.
-
-    A copy-paste that gave the platform image the session image's variable name
-    would publish one image's bytes under the other's tags while every other
-    check in this file still passed, so the names being different is its own
-    assertion rather than an implication of the ones above.
-    """
+    """Distinct artifacts, distinct digests — and a dotenv variable is pipeline-global."""
     by_build = {}
     for build_job, variable in PROMOTION.values():
         assert by_build.setdefault(build_job, variable) == variable, f"{build_job} has two digest variables"
@@ -642,17 +634,10 @@ def test_the_images_carry_their_digests_in_distinct_variables(jobs):
 
 
 def test_release_tags_are_written_only_by_the_publish_stage(jobs):
-    """The build stage pushes the commit tag; the release tags belong to publish.
-
-    Keeping ``${CI_COMMIT_TAG}`` and ``latest`` out of every other stage is what
-    keeps the ``environment: container-registry`` record meaningful — it is the
-    job that writes the tags people pull. Read from the resolved script and
-    variables, since a destination is now a job variable.
-    """
+    """The build stage pushes the commit tag; the release tags belong to publish."""
     for name, job in jobs.items():
         written = script_text(job) + "\n" + "\n".join(str(v) for v in (job.get("variables") or {}).values())
         if is_rehearsal(name):
-            # A rehearsal writes rehearsal- tags only, in any stage.
             assert "CI_COMMIT_TAG" not in written, f"{name} must not write the release tag"
             continue
         if job.get("stage") == "publish":
@@ -669,25 +654,23 @@ def mr_changes(pipeline, job):
     )
 
 
-def test_the_platform_build_runs_on_merge_requests_that_change_how_it_is_invoked(pipeline):
-    """Otherwise a change to this job first runs after the merge.
-
-    The rule already carries that argument for the recipe and its COPY targets;
-    the job's own invocation — build args, what it pushes, the digest it records
-    — belongs in the same list, and #189 is what made that concrete.
-    """
-    changes = mr_changes(pipeline, "build-platform-container")
-    for path in (".gitlab-ci.yml", "scripts/ci-image.sh", "Dockerfile.platform"):
-        assert path in changes, f"{path} must trigger the platform build on a merge request"
+def test_the_core_and_addon_builds_run_on_merge_requests_that_change_how_they_are_invoked(pipeline):
+    """Otherwise a change to these jobs first runs after the merge (#189)."""
+    core_changes = mr_changes(pipeline, "build-core-container")
+    for path in (".gitlab-ci.yml", "scripts/ci-image.sh", "Containerfile"):
+        assert path in core_changes, f"{path} must trigger build-core-container on a merge request"
+    addon_changes = mr_changes(pipeline, "build-platform-addon")
+    for path in (".gitlab-ci.yml", "scripts/ci-image.sh", "Containerfile.addons", "Ctl/container/platform-entrypoint.sh"):
+        assert path in addon_changes, f"{path} must trigger build-platform-addon on a merge request"
 
 
-@pytest.mark.parametrize("job", ["build-platform-container", "build-matrix-bridge-container"])
+@pytest.mark.parametrize("job", ["build-core-container", "build-platform-addon", "build-matrix-bridge-container"])
 def test_merge_request_builds_run_when_the_buildah_storage_conf_changes(pipeline, job):
     """The storage configuration is an input to every build, like the recipe."""
     assert "ci/buildah/storage.conf" in mr_changes(pipeline, job)
 
 
-@pytest.mark.parametrize("job", ["build-platform-container", "build-matrix-bridge-container"])
+@pytest.mark.parametrize("job", ["build-core-container", "build-matrix-bridge-container"])
 def test_merge_request_builds_run_when_the_scripts_they_run_change(pipeline, job):
     """Both record a digest with ci-image.sh, and both recipes run the version stamp."""
     changes = mr_changes(pipeline, job)
@@ -701,11 +684,7 @@ def test_the_promotion_script_is_executable():
 
 
 def test_the_promotion_script_is_posix_sh():
-    """It runs in the buildah and skopeo job images, which promise no bash.
-
-    A bashism here fails only in a tag pipeline, which is the one pipeline that
-    cannot be re-run cheaply.
-    """
+    """It runs in the buildah and skopeo job images, which promise no bash."""
     assert CI_IMAGE_SH.read_text(encoding="utf-8").startswith("#!/bin/sh\n")
     dash = shutil.which("dash") or shutil.which("sh")
     result = subprocess.run([dash, "-n", str(CI_IMAGE_SH)], capture_output=True, text=True)
@@ -713,11 +692,6 @@ def test_the_promotion_script_is_posix_sh():
 
 
 # --- the next-release tag (#758) ----------------------------------------------
-#
-# Every push to the next-release branch builds the three images and promotes each
-# by digest to the moving `next-release` tag. The branch is named in one rule so
-# its rename is a one-line change, and the version stamp rides on that rule so it
-# is not a second place that names the branch.
 
 
 def next_release_rule(pipeline):
@@ -726,8 +700,7 @@ def next_release_rule(pipeline):
 
 
 def test_the_next_release_rule_matches_pushes_to_the_branch_and_sets_the_local_version(pipeline):
-    """Pushes only: a hand-started pipeline on the branch belongs to a rehearsal,
-    and a real job matching it would move next-release from a rehearsal."""
+    """Pushes only: a hand-started pipeline on the branch belongs to a rehearsal."""
     rule = next_release_rule(pipeline)
     terms = [term.strip() for term in rule["if"].split("&&")]
     assert terms == ['$CI_COMMIT_BRANCH == "prep-release"', '$CI_PIPELINE_SOURCE == "push"']
@@ -736,10 +709,7 @@ def test_the_next_release_rule_matches_pushes_to_the_branch_and_sets_the_local_v
 
 
 def test_the_branch_is_named_in_exactly_one_place():
-    """The rename to next-release must stay a one-line change.
-
-    Comments may mention the branch; configuration may not, outside the rule.
-    """
+    """The rename to next-release must stay a one-line change."""
     lines = [
         line for line in CI_FILE.read_text(encoding="utf-8").splitlines()
         if "prep-release" in line and not line.lstrip().startswith("#")
@@ -753,9 +723,6 @@ def test_next_release_promotes_run_only_on_the_next_release_rule(pipeline, jobs,
     assert jobs[job]["rules"] == [next_release_rule(pipeline)]
 
 
-# Rules that can never match a push to the next-release branch: a tag pipeline
-# has no branch, the default branch is not the next-release branch, and a merge
-# request pipeline is not a push.
 RULES_THAT_CANNOT_MATCH_A_BRANCH_PUSH = {
     "$CI_COMMIT_TAG",
     "$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH",
@@ -770,10 +737,6 @@ def test_every_image_is_built_on_the_next_release_branch(pipeline, jobs, job):
 
 @pytest.mark.parametrize("job", BUILD_JOBS)
 def test_no_earlier_rule_can_take_a_next_release_push(pipeline, jobs, job):
-    """GitLab applies the first rule that matches. A broader rule above the
-    next-release one would run the build without its variables, and the images
-    would silently report the plain release version — which the build's own
-    check cannot see, because it compares against that same empty label."""
     rules = jobs[job]["rules"]
     earlier = rules[:rules.index(next_release_rule(pipeline))]
     for rule in earlier:
@@ -785,7 +748,7 @@ def test_no_earlier_rule_can_take_a_next_release_push(pipeline, jobs, job):
 @pytest.mark.parametrize("job", NEXT_RELEASE_JOBS)
 def test_next_release_promotes_write_only_the_next_release_tag(jobs, job):
     resolved = jobs[job]
-    assert resolved["variables"]["LMER_CI_PROMOTE_TAGS"] == NEXT_RELEASE_TAG
+    assert resolved["variables"]["LMER_CI_PROMOTE_TAGS"] == EXPECTED_NEXT_RELEASE_TAGS[job]
     written = script_text(resolved) + "\n" + "\n".join(str(v) for v in resolved["variables"].values())
     assert "CI_COMMIT_TAG" not in written, f"{job} must not write the release tag"
     assert "latest" not in written, f"{job} must not write latest"
@@ -809,23 +772,28 @@ def test_next_release_and_release_record_separate_environments(jobs):
 
 @pytest.mark.parametrize("job", BUILD_JOBS)
 def test_every_build_derives_and_passes_the_local_version_label(jobs, job):
-    """Empty unless the next-release rule set a commit, so other builds are
-    unchanged. Derived on its own script line, before the build: a failing
-    helper there stops the job, where inside the build's arguments its status
-    would be lost."""
+    """Empty unless the next-release rule set a commit, so other builds are unchanged."""
     lines = [line.strip() for line in script_lines(jobs[job])]
     assert LOCAL_VERSION_LINE in lines
     text = " ".join(script_text(jobs[job]).split())
-    assert LOCAL_VERSION_ARG in text
     assert text.index(LOCAL_VERSION_LINE) < text.index("buildah build")
+    if job != "build-platform-addon":
+        assert LOCAL_VERSION_ARG in text
 
 
-def test_the_session_build_tags_a_stamped_image_with_its_seven_digit_sha(jobs):
-    """The tag an installed next-release lmer resolves (lmer_cli.build), on the
-    GitLab registry as well as GHCR — and the same manifest, compared."""
-    text = script_text(jobs["build-container"])
+@pytest.mark.parametrize(
+    ("job", "suffix"),
+    [
+        ("build-container", ""),
+        ("build-core-container", "-core"),
+        ("build-platform-addon", ""),
+    ],
+)
+def test_stamped_builds_tag_the_seven_digit_sha(jobs, job, suffix):
+    """The tag an installed next-release lmer resolves (#758)."""
+    text = script_text(jobs[job])
     assert 'if [ -n "${LMER_LOCAL_VERSION}" ]; then' in text
-    assert '"docker://${LMER_CI_IMAGE_REPO}:${LMER_LOCAL_VERSION#g}"' in text
+    assert f'"docker://${{LMER_CI_IMAGE_REPO}}:${{LMER_LOCAL_VERSION#g}}{suffix}"' in text
     assert '[ "$(cat image7.digest)" != "$(cat image.digest)" ]' in text
 
 
@@ -842,29 +810,57 @@ def test_only_the_next_release_rule_and_rehearsals_set_the_stamp_commit(pipeline
     assert "LMER_CI_STAMP_COMMIT" not in pipeline["variables"]
 
 
-def test_the_session_build_bakes_its_commit(jobs):
-    """Its BUILD_INFO read `unknown` while the other two images named their commit."""
-    assert "--build-arg LMER_BUILD_COMMIT=${CI_COMMIT_SHA}" in script_text(jobs["build-container"])
+@pytest.mark.parametrize("job", ["build-container", "build-core-container"])
+def test_session_and_core_builds_bake_their_commit(jobs, job):
+    """Both Containerfile stages bake LMER_BUILD_COMMIT into BUILD_INFO."""
+    assert "--build-arg LMER_BUILD_COMMIT=${CI_COMMIT_SHA}" in script_text(jobs[job])
+
+
+def _stage_slice(text: str, start_marker: str, end_marker: str) -> list[str]:
+    return text.split(start_marker, 1)[1].split(end_marker, 1)[0].splitlines()
 
 
 @pytest.mark.parametrize(
-    ("recipe", "install"),
+    ("label", "lines_loader", "install"),
     [
-        pytest.param(CONTAINERFILE, "uv sync --no-cache", id="Containerfile"),
-        pytest.param(PLATFORM_RECIPE, "pip install --no-cache-dir .", id="Dockerfile.platform"),
-        pytest.param(MATRIX_BRIDGE_RECIPE, "pip install --no-cache-dir '.[matrix]'", id="Dockerfile.matrix-bridge"),
+        pytest.param(
+            "Containerfile:core",
+            lambda: _stage_slice(
+                CONTAINERFILE.read_text(encoding="utf-8"),
+                "FROM core-os AS core",
+                "FROM core-os AS base-os",
+            ),
+            "uv sync --no-cache",
+            id="Containerfile-core",
+        ),
+        pytest.param(
+            "Containerfile:base",
+            lambda: _stage_slice(
+                CONTAINERFILE.read_text(encoding="utf-8"),
+                "FROM base-os AS base",
+                "FROM base AS dev",
+            ),
+            "uv sync --no-cache",
+            id="Containerfile-base",
+        ),
+        pytest.param(
+            "Dockerfile.matrix-bridge",
+            lambda: MATRIX_BRIDGE_RECIPE.read_text(encoding="utf-8").splitlines(),
+            "pip install --no-cache-dir '.[matrix]'",
+            id="Dockerfile.matrix-bridge",
+        ),
     ],
 )
-def test_each_recipe_stamps_the_version_before_installing_and_checks_it(recipe, install):
+def test_each_recipe_stamps_the_version_before_installing_and_checks_it(label, lines_loader, install):
     """The stamp has to land before the install reads pyproject.toml, and the
     build itself confirms the installed metadata carries the label."""
-    lines = recipe.read_text(encoding="utf-8").splitlines()
+    lines = lines_loader()
 
     def first(predicate, what):
         for number, line in enumerate(lines):
             if predicate(line):
                 return number
-        raise AssertionError(f"{recipe.name}: no {what}")
+        raise AssertionError(f"{label}: no {what}")
 
     arg = first(lambda line: line.strip() == "ARG LMER_LOCAL_VERSION=", "ARG LMER_LOCAL_VERSION=")
     stamp = first(
@@ -874,23 +870,16 @@ def test_each_recipe_stamps_the_version_before_installing_and_checks_it(recipe, 
     )
     installed = first(lambda line: install in line, install)
     assert arg < stamp < installed
-    # A FROM in between starts a stage where the ARG is not declared, so the
-    # stamp would read an empty label and every check after it would pass.
     assert not any(line.startswith("FROM ") for line in lines[arg:installed]), (
-        f"{recipe.name}: a stage boundary separates ARG LMER_LOCAL_VERSION from the install"
+        f"{label}: a stage boundary separates ARG LMER_LOCAL_VERSION from the install"
     )
-    check = "\n".join(lines[installed:installed + 3])
+    check = "\n".join(lines[installed:installed + 4])
     assert 'm.version("lmer")' in check and '"${LMER_LOCAL_VERSION}"' in check, (
-        f"{recipe.name}: the install is not followed by the installed-version check"
+        f"{label}: the install is not followed by the installed-version check"
     )
 
 
 # --- rehearsal guards ---------------------------------------------------------
-#
-# A rehearsal pipeline is started by hand on a feature branch and writes real
-# images, so what it may touch is the whole safety argument: scratch
-# repositories and rehearsal- tags only, no deployment record, and nothing a
-# real job reads.
 
 
 def test_the_rehearsal_jobs_are_exactly_the_named_twins(jobs):
@@ -918,9 +907,7 @@ def test_a_rehearsal_promotes_only_rehearsal_tags(jobs, name):
 
 
 def test_destination_variables_carry_the_project_prefix():
-    """A project, group or instance CI/CD variable outranks a job variable, so a
-    generic destination name defined upstairs would redirect a build or a
-    rehearsal into a real repository without any change to this file."""
+    """A project, group or instance CI/CD variable outranks a job variable."""
     text = CI_FILE.read_text(encoding="utf-8")
     bare = re.findall(r"(?<![A-Z_])(?:IMAGE_REPO|IMAGE_TAG|PROMOTE_REPO|PROMOTE_TAGS)\b", text)
     assert not bare, f"un-prefixed destination variables in {CI_FILE.name}: {sorted(set(bare))}"
@@ -938,11 +925,6 @@ def test_a_rehearsal_jobs_only_rule_is_the_rehearsal_rule(pipeline, jobs, name):
 
 
 def test_the_rehearsal_rule_keeps_tags_and_the_default_branch_out(pipeline):
-    """The bare $CI_COMMIT_BRANCH term is what keeps tag pipelines out.
-
-    That variable is not set in a tag pipeline, so whatever the rehearsal
-    variable says, a release can never also run a rehearsal.
-    """
     (rule,) = pipeline[".rehearsal"]["rules"]
     expression = rule["if"]
     terms = [term.strip() for term in expression.split("&&")]
@@ -955,7 +937,6 @@ def test_the_rehearsal_rule_keeps_tags_and_the_default_branch_out(pipeline):
 
 
 def test_no_real_job_mentions_the_rehearsal(jobs):
-    """The real jobs never read the rehearsal variable or write under its path."""
     for name, job in jobs.items():
         if is_rehearsal(name):
             continue
@@ -967,7 +948,6 @@ def test_no_real_job_mentions_the_rehearsal(jobs):
 
 @pytest.mark.parametrize("name", sorted(REHEARSAL_JOBS))
 def test_a_rehearsal_runs_the_same_body_as_its_real_twin(jobs, name):
-    """Otherwise a green rehearsal says nothing about the real job."""
     twin = REHEARSAL_JOBS[name]
     for key in ("script", "image", "before_script", "artifacts", "tags"):
         assert jobs[name].get(key) == jobs[twin].get(key), f"{name} differs from {twin} in {key}"
@@ -982,15 +962,7 @@ def test_a_rehearsal_publish_depends_only_on_its_rehearsal_build(jobs, name):
 
 
 # --- the top level and auto-cancel --------------------------------------------
-#
-# The gate's CI baseline pins the pre-commit and pytest definitions, and a pin
-# also covers the top-level variables, default and workflow blocks. Any change
-# there moves the pin and needs the operator's re-audit before the baseline can
-# be trusted again (docs/CI.md), so these guards make such a change deliberate.
 
-# sha256 of the parsed blocks as JSON with sorted keys, recorded from
-# prep-release when auto-cancel was added. A change to either moves the gate's
-# baseline pin: update the digest only together with that re-audit and re-pin.
 FROZEN_BLOCKS = {
     "pytest": "d26dfa83ba66816090339fdf94051b961e8c60cfe0f8098e944f7828fab227f2",
     "variables": "cfa57ffabb97df08ac2105eb6c7c5de27402bbd9d236c534f905f1342ee0153f",
@@ -1016,13 +988,10 @@ def test_default_holds_only_its_image_and_interruptible(pipeline):
 
 
 def test_workflow_holds_only_the_auto_cancel_setting(pipeline):
-    """No rules (they would decide whether a pipeline exists at all), no variables,
-    and no cancelling on job failure."""
     assert pipeline["workflow"] == {"auto_cancel": {"on_new_commit": "interruptible"}}
 
 
 def test_only_publish_jobs_are_protected_from_auto_cancel(pipeline, jobs):
-    """A release must not be cut off halfway; everything else may be superseded."""
     publish = []
     for name, job in jobs.items():
         interruptible = job.get("interruptible", pipeline["default"]["interruptible"])
@@ -1036,7 +1005,6 @@ def test_only_publish_jobs_are_protected_from_auto_cancel(pipeline, jobs):
 
 
 def test_no_job_sets_interruptible_inside_a_rule(pipeline):
-    """A rule-level interruptible would escape the check above."""
     for name, definition in pipeline.items():
         if not isinstance(definition, dict):
             continue

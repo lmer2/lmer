@@ -271,7 +271,7 @@ Volume=%h/.lmer/platform:/home/bridge/.lmer/platform:rw
 # root-owned inside while the image runs as uid 1000. config.json is mode 0600
 # and the platform dir is 0700, so without this the bridge cannot read its own
 # config. This is what `lmer` passes for sessions (`lmer_cli/runtime.py`) and
-# what `scripts/platform-container-run.sh` passes for the platform container.
+# what `lmer platform --container` passes for the platform container.
 #
 # NEEDS PODMAN >= 4.3: plain `keep-id` is much older, but the uid=/gid=
 # parameters are not, and on an older podman this line fails at unit start.
@@ -281,7 +281,7 @@ UserNS=keep-id:uid=1000,gid=1000
 # No `,Z` on the volume above: relabelling writes a container-private SELinux
 # category onto the operator's own home tree, and a second container mounting
 # the same paths would take them away from this one.
-# `scripts/platform-container-run.sh` refuses `,z` here for that reason and
+# `lmer platform --container` refuses `,z` here for that reason and
 # disables labelling instead; this is the quadlet equivalent.
 SecurityLabelDisable=true
 
@@ -416,8 +416,8 @@ released tag for it to follow, and `next-release` moves with every push to an
 unreleased branch, which a deployed bridge should not track unattended. If the operator approves
 the container shape, the follow-up is a `publish-matrix-bridge-container` job
 promoting the built image **by digest** to the release tag and `latest`, exactly
-as `publish-platform-container` does — at which point `AutoUpdate=registry`
-against `:latest` becomes meaningful and belongs here. That job is deliberately
+as `publish-core-container` and `publish-platform-addon` do — at which point
+`AutoUpdate=registry` against `:latest` becomes meaningful and belongs here. That job is deliberately
 not in this MR: it is release-pipeline surface for an artifact whose existence
 is still the operator's call.
 

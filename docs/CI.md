@@ -34,16 +34,15 @@ from the parent file, so it must carry the tag itself.
 
 ## How images are built and published
 
-There are three images: the session image (`Containerfile`), the platform
-image (`Dockerfile.platform`) and the Matrix bridge (`Dockerfile.matrix-bridge`).
+There are four container targets across three recipes: the session image (`Containerfile` `--target base`), the minimal `core` platform runtime (`Containerfile` `--target core`), the `platform` OCI overlay addon (`Containerfile.addons` `--target platform`), and the Matrix bridge (`Dockerfile.matrix-bridge`).
 
-**Build stage.** Each image is built once per pipeline with buildah, in the
+**Build stage.** Each artifact is built once per pipeline with buildah, in the
 pinned image `quay.io/buildah/stable:v<version>-immutable`, with
 `buildah build --layers` (one layer per instruction, as docker builds them) and
 `BUILDAH_FORMAT=docker` (a docker v2 manifest, as before). The job pushes the
 commit-tagged image with `buildah push --digestfile`, and
 `scripts/ci-image.sh digest` turns that file into a dotenv line
-(`SESSION_IMAGE_DIGEST`, `PLATFORM_IMAGE_DIGEST`, `MATRIX_BRIDGE_IMAGE_DIGEST`)
+(`SESSION_IMAGE_DIGEST`, `CORE_IMAGE_DIGEST`, `PLATFORM_ADDON_DIGEST`, `MATRIX_BRIDGE_IMAGE_DIGEST`)
 for the publish stage.
 
 **Publish stage** (tag pipelines, and the next-release branch — see
@@ -57,9 +56,9 @@ line is how a release shows it published exactly what the build stage built
 (#189; see also [RELEASE-FLOW.md](RELEASE-FLOW.md) step 7).
 
 Each image job's body (tool image, settings, login, script) lives in a hidden
-job: `.build-session-image`, `.build-platform-image`,
-`.build-matrix-bridge-image`, `.promote-session-image`,
-`.promote-platform-image`, `.promote-matrix-bridge-image`. The real job extends it and sets only its stage,
+job: `.build-session-image`, `.build-core-image`, `.build-platform-addon`,
+`.build-matrix-bridge-image`, `.promote-session-image`, `.promote-core-image`,
+`.promote-platform-addon`, `.promote-matrix-bridge-image`. The real job extends it and sets only its stage,
 rules, `dependencies:`, `environment:` and destination (`LMER_CI_IMAGE_REPO`
 and `LMER_CI_IMAGE_TAG` for a build, `LMER_CI_PROMOTE_REPO` and
 `LMER_CI_PROMOTE_TAGS` for a promotion).
@@ -73,13 +72,15 @@ test fails if a job sets one of the old bare names again.
 ## The next-release tag
 
 Every push to the next-release branch (today `prep-release`; a merge is a push)
-runs a pipeline of six jobs: the three build jobs, then
-`promote-next-release-container`, `promote-next-release-platform-container`
-and `promote-next-release-matrix-bridge-container`. Each promote job copies its
-build job's digest to the moving tag `next-release` with
+runs a pipeline of eight jobs: the four build jobs, then
+`promote-next-release-container`, `promote-next-release-core-container`,
+`promote-next-release-platform-addon` and
+`promote-next-release-matrix-bridge-container`. Each promote job copies its
+build job's digest to the moving tag (`next-release-core` for `core`, and
+`next-release` for the session image, `platform` addon, and Matrix bridge) with
 `scripts/ci-image.sh promote`, exactly as a release publishes `latest`, and logs
-one `ci-image.sh: OK <repo>:next-release  built=<digest>  published=<digest>`
-line. A host pulls `<repo>:next-release` to run what is about to be released.
+one `ci-image.sh: OK <repo>:<tag>  built=<digest>  published=<digest>`
+line. A host pulls the `next-release` (`next-release-core` for `core`) tags to run what is about to be released.
 
 - **Never a release tag.** The promote jobs write `next-release` only, never
   `latest` or `<tag>`, and record their deployments in the `next-release`
@@ -112,8 +113,11 @@ line. A host pulls `<repo>:next-release` to run what is about to be released.
   registry always names a next-release (or rehearsal) build. **A next-release
   host must therefore set `LMER_REGISTRY` to this project's GitLab registry**
   (`${CI_REGISTRY_IMAGE}`, the repository `build-container` pushes to);
-  `scripts/platform-container-run.sh` passes it into the platform container.
-  Left at the GHCR default, starting a session fails to pull `lmer:<sha7>`:
+  `lmer platform --container` forwards it into the platform container (and if
+  pulling the `platform` addon from GitLab, set
+  `LMER_ADDON_REGISTRY=${CI_REGISTRY_IMAGE}/addons` alongside a local or GHCR
+  `service` addon). Left at the GHCR default, starting a session fails to pull
+  `lmer:<sha7>`:
   the GitHub workflow (`.github/workflows/container.yml`) would build
   prep-release, but the GitHub mirror does not receive the prep-release branch,
   so GHCR has no prep-release session images.
@@ -135,7 +139,7 @@ Renaming it is a change to that one `if:` line. It is not in the top-level
 test fails if the name appears anywhere else in the file.
 
 The first real exercise of the rule is the first push to the branch after the
-change merges: check that all six jobs ran and each promote logged its `OK` line.
+change merges: check that all eight jobs ran and each promote logged its `OK` line.
 
 ### The buildah storage.conf workaround
 
@@ -200,22 +204,24 @@ rehearsal jobs exist only when all of these hold:
 
 On a tag or the default branch they are never in the pipeline, whatever the
 variable says. No real job's rule matches such a pipeline (the next-release
-jobs run on pushes only), so it holds the six `rehearse-*` jobs and nothing
+jobs run on pushes only), so it holds the eight `rehearse-*` jobs and nothing
 else: no `pytest`, no `publish-pypi`, no `next-release` promotion.
 
 **What it writes.** Only under `${CI_REGISTRY_IMAGE}/rehearsal/` (repositories
-`session`, `platform`, `matrix-bridge`): the build jobs push
-`:<short sha>`, and the publish jobs promote to `rehearsal-<short sha>` and
-`rehearsal-latest`. No deployment is recorded. Nothing cleans that path up
+`session`, `core`, `platform-addon`, `matrix-bridge`): the build jobs push
+`:<short sha>` (`:<short sha>-core` for `core`), and the publish jobs promote to
+`rehearsal-<short sha>` and `rehearsal-latest` (`-core` suffixed for `core`). No deployment is recorded. Nothing cleans that path up
 automatically. The rehearsal builds set `LMER_CI_STAMP_COMMIT`, so they also
 exercise the next-release version stamp: each build log shows a
 `stamp-version.sh: … -> <release>+g<sha7>` line and the installed-version
-check after it, and `rehearse-build-container` pushes the extra
-`rehearsal/session:<sha7>` tag with its `OK … digest=` line. The empty-label path, which every other build takes, is then
+check after it, and `rehearse-build-container` / `rehearse-build-core-container`
+/ `rehearse-build-platform-addon` push the extra seven-character sha tag (`:<sha7>`
+/ `:<sha7>-core`) with their `OK … digest=` line. The empty-label path, which
+every other build takes, is then
 first exercised by the default-branch pipeline after the merge — still before
 any release tag.
 
-**How to read the result.** All six jobs green. In each of
+**How to read the result.** All eight jobs green. In each of
 `rehearse-build-*`, the job duration against the 60-minute cap. In each
 `rehearse-publish-*`, one
 `ci-image.sh: OK … built=<digest> published=<digest>` line per tag, with the
@@ -230,8 +236,8 @@ cancels the first one's build jobs (see auto-cancel below).
 `auto_cancel: on_new_commit: interruptible`. When a new commit starts a
 pipeline on a ref, GitLab cancels the running and waiting interruptible jobs of
 the older pipelines on that ref. The publish jobs (`publish-pypi`,
-`publish-container`, `publish-platform-container`, the three
-`promote-next-release-*` jobs and the three rehearsal publish jobs) say
+`publish-container`, `publish-core-container`, `publish-platform-addon`, the four
+`promote-next-release-*` jobs and the four rehearsal publish jobs) say
 `interruptible: false`: a promotion must not stop halfway.
 
 - **Merge requests:** a push to the merge request stops the previous

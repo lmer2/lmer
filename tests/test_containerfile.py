@@ -218,9 +218,10 @@ class TestCodexManagedHooks:
             "/etc/codex/requirements.toml"
             in content
         )
-        assert content.index("/etc/codex/requirements.toml") < content.index(
+        base_os = content.split("FROM core-os AS base-os")[1].split("FROM base-os AS base")[0]
+        assert base_os.index("USER root") < base_os.index("/etc/codex/requirements.toml") < base_os.index(
             "USER developer"
-        ), "system requirements must be installed while the image is still root"
+        ), "system requirements must be installed while base-os is still root"
 
     def test_requirements_enable_only_the_lmer_ask_guard(self, project_root):
         path = project_root / "agent-files" / "codex" / "requirements.toml"
@@ -283,18 +284,43 @@ class TestContainerfileSizeHygiene:
             )
 
     def test_multistage_targets_and_python_314(self, project_root):
-        """Containerfile defines base, dev, browser, default(base) stages on Python 3.14; base stays minimal."""
+        """Containerfile defines uv-builder, core-os, core, base-os, base, dev, browser, default(base) stages."""
         content = (project_root / "Containerfile").read_text(encoding="utf-8")
-        assert "FROM oraclelinux:9-slim-fips AS base" in content
+        assert "FROM oraclelinux:9-slim-fips AS uv-builder" in content
+        assert "FROM oraclelinux:9-slim-fips AS core-os" in content
+        assert "FROM core-os AS core" in content
+        assert "FROM core-os AS base-os" in content
+        assert "FROM base-os AS base" in content
         assert "FROM base AS dev" in content
         assert "FROM dev AS browser" in content
         assert content.rstrip().splitlines()[-1] == "FROM base AS default"
         assert "python3.14" in content
-        base_section = content.split("FROM base AS dev")[0]
+
+        core_os_and_core = content.split("FROM oraclelinux:9-slim-fips AS core-os")[1].split(
+            "FROM core-os AS base-os"
+        )[0]
+        for excluded_from_core in (
+            "/usr/local/bin/gh",
+            "/usr/local/bin/glab",
+            "/etc/sudoers",
+            "NOPASSWD",
+            "entrypoint.sh",
+            "gcc-c++",
+            "podman-remote",
+            "playwright",
+        ):
+            assert excluded_from_core not in core_os_and_core, (
+                f"core stages must stay minimal and unprivileged (found {excluded_from_core})"
+            )
+        assert "procps-ng" in core_os_and_core
+
+        base_section = content.split("FROM core-os AS base-os")[1].split("FROM base AS dev")[0]
         for bloated in ("gcc-c++", "xorg-x11-server-Xvfb", "podman-remote", "playwright"):
             assert bloated not in base_section, f"base stage must stay minimal (found {bloated})"
         assert "/usr/local/bin/gh" in base_section
         assert "/usr/local/bin/glab" in base_section
+        assert "/opt/tools/bin/ /opt/tools/bin/" in base_section
+        assert "/etc/sudoers" in base_section
         # gh/glab bytes are pinned per arch in the Containerfile, not taken from
         # the release's own checksum file (a re-uploaded asset must fail the build).
         for arg in ("GH_SHA256_AMD64", "GH_SHA256_ARM64", "GLAB_SHA256_AMD64", "GLAB_SHA256_ARM64"):

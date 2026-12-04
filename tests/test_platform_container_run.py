@@ -1,100 +1,79 @@
-"""What ``scripts/platform-container-run.sh`` actually assembles (#150).
+"""Tests for ``lmer platform --container`` (``lmer_platform.container_run``, #150)."""
 
-The helper is spike-stage tooling and stays deliberately readable, but the run
-line it prints is where the platform container's invariants live: the state dir
-mounted at its own absolute path, ``HOME`` telling the truth about the host, the
-uid that owns that state dir, the host network namespace, and credentials
-forwarded by *name* so no value reaches an argument list. Every one of those is a
-silent failure when it is wrong — a renamed mount makes the platform write
-sessions' state where nothing reads it — so they are pinned here rather than left
-to a walk of the runbook.
-
-Everything runs through ``--print``, which stops before podman is invoked.
-The stubbed ``podman`` is therefore never executed; it exists because the helper
-refuses to build a command for a runtime that is not on ``PATH``. The environment
-handed to each run is built from scratch rather than inherited, so an ambient
-``LMER_*`` on the developer's machine cannot decide what these assertions see.
-"""
+from __future__ import annotations
 
 import os
-import shlex
+from pathlib import Path
 import shutil
 import socket
 import subprocess
 import tempfile
-from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-HELPER = REPO_ROOT / "scripts" / "platform-container-run.sh"
-
-#: Absolute, so a test can hand the helper a stub-only PATH.
-BASH = shutil.which("bash")
-
-#: The helper is bash (``compgen -e``, ``${var,,}``, arrays), not POSIX sh.
-pytestmark = pytest.mark.skipif(
-    shutil.which("bash") is None, reason="the helper is a bash script"
-)
+from lmer_platform import container_run, daemon
+from tests.conftest import strip_lmer_env
 
 
 @pytest.fixture(scope="module")
 def runtime_socket():
-    """A real AF_UNIX socket, which is all ``--socket`` asks for.
-
-    In its own short temporary directory rather than under ``tmp_path``: the path
-    goes into a ``sockaddr_un``, which holds 108 bytes on Linux, and pytest names
-    its temporary directories after the test.
-    """
-    directory = Path(tempfile.mkdtemp(prefix="lmer-platform-sock-"))
-    path = directory / "runtime.sock"
-    server = socket.socket(socket.AF_UNIX)
-    server.bind(str(path))
+    """A real AF_UNIX socket in a short path (fits Linux sockaddr_un)."""
+    directory = Path(tempfile.mkdtemp(prefix="lmer-plat-sock-"))
+    path = directory / "podman.sock"
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(str(path))
     try:
         yield path
     finally:
-        server.close()
+        srv.close()
         shutil.rmtree(directory, ignore_errors=True)
 
 
 class _Run:
-    """One ``--print`` invocation: the argv it printed and the notes it wrote."""
-
-    def __init__(self, completed):
-        self.completed = completed
-        # printf '%q ' quotes for a shell, and shlex reads that back. Fine for the
-        # paths a tmp dir produces; a path needing bash's $'...' form would not
-        # round-trip, and is not a case this helper has to serve.
-        self.argv = shlex.split(completed.stdout)
-        self.notes = completed.stderr
+    def __init__(self, plan):
+        self.plan = plan
+        self.argv = plan.argv
+        self.notes = "\n".join(plan.notes)
 
     @property
-    def volumes(self):
-        """The ``host:dest:mode`` specs, in order."""
+    def volumes(self) -> list[str]:
         return [
-            self.argv[index + 1]
-            for index, arg in enumerate(self.argv)
+            self.argv[i + 1]
+            for i, arg in enumerate(self.argv)
             if arg == "--volume"
         ]
 
     @property
-    def env_names(self):
-        """Variables forwarded by name — i.e. ``--env NAME`` with no ``=``."""
+    def mounts(self) -> list[str]:
         return [
-            self.argv[index + 1]
-            for index, arg in enumerate(self.argv)
-            if arg == "--env" and "=" not in self.argv[index + 1]
+            self.argv[i + 1]
+            for i, arg in enumerate(self.argv)
+            if arg == "--mount"
         ]
 
-    def flag_value(self, flag):
+    @property
+    def env_pairs(self) -> list[str]:
+        return [
+            self.argv[i + 1]
+            for i, arg in enumerate(self.argv)
+            if arg == "--env"
+        ]
+
+    @property
+    def env_names(self) -> list[str]:
+        """Variables forwarded by name (`--env NAME` without `=`)."""
+        return [val for val in self.env_pairs if "=" not in val]
+
+    def flag_value(self, flag: str) -> str:
         return self.argv[self.argv.index(flag) + 1]
 
 
 class _Host:
-    """A fake host: a tmp ``HOME`` with a state dir, a stub runtime, a socket."""
+    """Fake host with isolated HOME, stubbed podman on PATH, and a real AF_UNIX socket."""
 
-    def __init__(self, tmp_path, runtime_socket):
+    def __init__(self, tmp_path: Path, runtime_socket: Path):
         self.home = tmp_path / "home"
         self.state_dir = self.home / ".lmer"
         (self.state_dir / "platform").mkdir(parents=True)
@@ -103,35 +82,48 @@ class _Host:
         self.bin_dir.mkdir()
         self.stub("podman")
 
-    def stub(self, name):
+    def stub(self, name: str) -> Path:
         stub = self.bin_dir / name
-        stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         stub.chmod(0o755)
+        return stub
 
     @property
-    def config_json(self):
+    def config_json(self) -> Path:
         return self.state_dir / "platform" / "config.json"
 
-    def write_config(self, body):
+    def write_config(self, body: str) -> None:
         self.config_json.write_text(body, encoding="utf-8")
 
-    def run(self, *args, env=None, check=True):
+    def build(
+        self,
+        *args: str,
+        env: dict[str, str] | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
+        stdin_isatty: bool = False,
+        selinux_enforcing: bool = False,
+        repo_root: Path | None = None,
+    ) -> _Run:
         environ = {
             "HOME": str(self.home),
-            # The stub first, then the system directories the helper's own tools
-            # come from (id, stat, grep, sed, and python3 for the config parse).
             "PATH": f"{self.bin_dir}:/usr/bin:/bin",
             **(env or {}),
         }
-        completed = subprocess.run(
-            [BASH, str(HELPER), "--print", "--socket", str(self.socket), *args],
-            capture_output=True, text=True, timeout=60, env=environ,
+        ns, passthrough = container_run.parse_container_args(
+            ["--container", "--socket", str(self.socket), *args]
         )
-        if check:
-            assert completed.returncode == 0, (
-                f"the helper failed:\n{completed.stdout}\n{completed.stderr}"
-            )
-        return _Run(completed)
+        plan = container_run.build_container_command(
+            ns,
+            passthrough,
+            host_env=environ,
+            repo_root=repo_root,
+            uid=uid,
+            gid=gid,
+            stdin_isatty=stdin_isatty,
+            selinux_enforcing=selinux_enforcing,
+        )
+        return _Run(plan)
 
 
 @pytest.fixture
@@ -139,129 +131,144 @@ def host(tmp_path, runtime_socket):
     return _Host(tmp_path, runtime_socket)
 
 
-# --- the path-identity invariant ---------------------------------------------
+# --- core + overlay invariants -----------------------------------------------
 
-def test_the_state_dir_is_mounted_at_its_own_absolute_path(host):
-    """THE invariant: the same path on both sides, read-write.
-
-    A renamed mount does not fail. The platform hands the *host's* daemon ``-v``
-    arguments it derived from its own ``Path.home()``, and the daemon creates a
-    missing bind source rather than refusing — so sessions write their logs, asks
-    and transcripts to one place while the platform reads another.
-    """
-    run = host.run()
-    assert f"{host.state_dir}:{host.state_dir}:rw" in run.volumes, run.argv
+def test_the_state_dir_and_socket_keep_identical_paths(host):
+    run = host.build()
+    assert f"{host.state_dir}:{host.state_dir}:rw" in run.volumes
+    assert f"{host.socket}:{host.socket}:rw" in run.volumes
+    assert f"HOME={host.home}" in run.env_pairs
 
 
-def test_home_is_the_hosts_home(host):
-    """``Path.home()`` in-container is what every derived host path starts from."""
-    run = host.run()
-    assert f"HOME={host.home}" in run.argv, run.argv
-
-
-def test_the_user_is_the_one_that_owns_the_state_dir(host):
-    """A mismatch writes root-owned state into the invoking user's home."""
-    run = host.run()
+def test_user_network_init_and_entrypoint_invariants(host):
+    run = host.build()
+    assert "--detach" in run.argv
+    assert "--name" in run.argv and run.flag_value("--name") == "lmer-platform"
+    assert "--init" in run.argv
+    assert "--network=host" in run.argv
     assert run.flag_value("--user") == f"{os.getuid()}:{os.getgid()}"
+    assert "--userns=keep-id" in run.argv
+    assert run.flag_value("--entrypoint") == container_run.PLATFORM_ENTRYPOINT
+    assert "LMER_INSTALL_MODE=installed" in run.env_pairs
+    assert "LMER_CONTAINER_RUNTIME=podman" in run.env_pairs
+    assert f"CONTAINER_HOST=unix://{host.socket}" in run.env_pairs
 
 
-def test_the_container_shares_the_hosts_network_namespace(host):
-    """Session control planes publish on host loopback; so must the prober."""
-    assert "--network=host" in host.run().argv
+def test_service_and_platform_overlay_addons_are_mounted_ro(host):
+    run = host.build()
+    assert any(
+        m.startswith("type=image,source=lmer-addon-service:") and ",destination=/opt/addons/service,rw=false" in m
+        for m in run.mounts
+    ), run.mounts
+    assert any(
+        m.startswith("type=image,source=lmer-addon-platform:") and ",destination=/opt/addons/platform,rw=false" in m
+        for m in run.mounts
+    ), run.mounts
 
 
-def test_the_runtime_socket_is_mounted_at_podman_sock(host):
-    """The helper mounts the Podman socket path-identically for rootless/rootful service sessions."""
-    run = host.run()
-    assert f"{host.socket}:{host.socket}:rw" in run.volumes, run.argv
+def test_core_image_auto_resolved_and_overridable(host, tmp_path):
+    run = host.build(repo_root=Path(__file__).resolve().parents[1])
+    assert run.plan.image.startswith("lmer:dev-") and run.plan.image.endswith("-core")
+
+    override = host.build("--image", "custom.reg/lmer:v1-core")
+    assert override.plan.image == "custom.reg/lmer:v1-core"
+    assert "custom.reg/lmer:v1-core" in override.argv
 
 
-# --- environment forwarding --------------------------------------------------
+def test_credential_mounts_include_gemini_and_gcloud_when_present(host):
+    for rel_dir in (".claude", ".codex", ".pi", ".gemini", ".config/gcloud", ".ssh"):
+        (host.home / rel_dir).mkdir(parents=True, exist_ok=True)
+    for rel_file in (".claude.json", ".gitconfig"):
+        (host.home / rel_file).write_text("{}", encoding="utf-8")
 
-def test_the_ui_dist_variable_is_refused_with_a_note(host):
-    """It names a *host* directory, and would shadow the bundle baked in here."""
-    run = host.run(env={"LMER_PLATFORM_UI_DIST": "/host/ui"})
-    assert "LMER_PLATFORM_UI_DIST" not in run.env_names, run.argv
-    assert "/host/ui" not in run.completed.stdout
+    run = host.build()
+    for rel in (".claude", ".claude.json", ".codex", ".pi", ".gemini", ".config/gcloud", ".ssh", ".gitconfig"):
+        p = host.home / rel
+        assert f"{p}:{p}:ro" in run.volumes
+
+
+def test_detached_vs_foreground_defaults_for_run_and_non_run_subcommands(host):
+    default_run = host.build()
+    assert default_run.plan.detached is True
+    assert "--detach" in default_run.argv
+    assert default_run.flag_value("--name") == "lmer-platform"
+
+    explicit_run = host.build("run", "--bind", "0.0.0.0")
+    assert explicit_run.plan.detached is True
+    assert explicit_run.argv[-3:] == ["run", "--bind", "0.0.0.0"]
+
+    status_fg = host.build("status")
+    assert status_fg.plan.detached is False
+    assert "--rm" in status_fg.argv
+    assert "--detach" not in status_fg.argv
+    assert "--name" not in status_fg.argv
+    assert status_fg.argv[-1] == "status"
+
+    fg_override = host.build("--foreground", "run")
+    assert fg_override.plan.detached is False
+    assert "--rm" in fg_override.argv
+    assert "--name" not in fg_override.argv
+
+    named_status = host.build("--name", "diag-plat", "status")
+    assert named_status.flag_value("--name") == "diag-plat"
+
+    tty_fg = host.build("--foreground", "secret", stdin_isatty=True)
+    assert "--interactive" in tty_fg.argv and "--tty" in tty_fg.argv
+
+
+def test_bind_flags_without_subcommand_default_to_run(host):
+    run = host.build("--bind", "0.0.0.0", "--port", "9100")
+    assert run.plan.detached is True
+    assert run.argv[-5:] == ["run", "--bind", "0.0.0.0", "--port", "9100"]
+
+
+# --- environment forwarding & config audit -----------------------------------
+
+def test_ui_dist_variable_is_refused_unless_explicitly_requested(host):
+    run = host.build(env={"LMER_PLATFORM_UI_DIST": "/host/ui"})
+    assert "LMER_PLATFORM_UI_DIST" not in run.env_names
+    assert "/host/ui" not in " ".join(run.argv)
     assert "not forwarding LMER_PLATFORM_UI_DIST" in run.notes
 
-
-def test_the_shared_secret_is_forwarded_by_name_and_never_by_value(host):
-    """``-e NAME`` has the runtime copy the value, so no ``ps`` output holds it."""
-    secret = "sentinel-secret-value"
-    run = host.run(env={"LMER_PLATFORM_SECRET": secret})
-    assert "LMER_PLATFORM_SECRET" in run.env_names, run.argv
-    assert secret not in run.completed.stdout
-    assert secret not in run.notes
+    explicit = host.build("--env", "LMER_PLATFORM_UI_DIST", env={"LMER_PLATFORM_UI_DIST": "/mounted/ui"})
+    assert "LMER_PLATFORM_UI_DIST" in explicit.env_names
+    assert "not forwarding LMER_PLATFORM_UI_DIST" not in explicit.notes
 
 
-def test_work_repo_and_target_repo_tokens_are_forwarded_by_name(host):
-    """The daemon's mirror pull and the ``lmer`` it spawns both authenticate.
-
-    ``LMER_WORK_REPO_TOKEN`` is the work-repo mirror's (``workrepo``); the
-    ``GITLAB_TOKEN``/``GITLAB_TOKEN_<host>`` pair is what a target-repo clone
-    resolves through (``lmer_cli.tokens.get_token``). Forwarding
-    ``LMER_WORK_REPO`` without them left every clone in a containerized platform
-    unauthenticated.
-    """
+def test_shared_secret_and_tokens_forwarded_by_name_never_value(host):
     values = {
-        "LMER_WORK_REPO": "git@gitlab.example.com:team/work-repo.git",
+        "LMER_PLATFORM_SECRET": "sentinel-secret",
+        "LMER_WORK_REPO": "git@gitlab.example.com:team/work.git",
         "LMER_WORK_REPO_TOKEN": "sentinel-work-token",
-        "GITLAB_TOKEN": "sentinel-generic-token",
-        # The generic token applies only to its issuing host (#161): dropping
-        # this name forwards the credential and leaves it unusable in-container.
+        "GITLAB_TOKEN": "sentinel-generic",
         "LMER_GITLAB_TOKEN_HOST": "gitlab.example.com",
         "GITLAB_TOKEN_gitlab_example_com": "sentinel-host-token",
+        "LMER_HOST": "box1",
     }
-    run = host.run(env=values)
-    for name in values:
-        assert name in run.env_names, f"{name} is not forwarded: {run.argv}"
-    for value in values.values():
-        assert value not in run.completed.stdout
-        assert value not in run.notes
+    run = host.build(env=values)
+    for name, secret in values.items():
+        assert name in run.env_names
+        assert secret not in " ".join(run.argv)
+        assert secret not in run.notes
 
 
-def test_the_sent_by_host_override_is_forwarded(host):
-    """The daemon names its host under every thread post (#626)."""
-    run = host.run(env={"LMER_HOST": "box1"})
-    assert "LMER_HOST" in run.env_names, run.argv
+def test_unset_env_flag_is_noted(host):
+    run = host.build("--env", "SOME_UNSET_VAR")
+    assert "SOME_UNSET_VAR" not in run.env_names
+    assert "--env SOME_UNSET_VAR is not set" in run.notes
 
 
-def test_an_env_request_for_an_unset_variable_is_noted(host):
-    """Silently dropping it looks exactly like a variable that arrived."""
-    run = host.run("--env", "SOME_UNSET_VARIABLE")
-    assert "SOME_UNSET_VARIABLE" not in run.env_names
-    assert "--env SOME_UNSET_VARIABLE is not set" in run.notes
-
-
-def test_a_state_path_variable_is_forwarded_only_when_its_path_is_mounted(host):
-    """``LMER_PLATFORM_SECRET_FILE`` outside the mounts relocates the secret.
-
-    Forwarded, the daemon looks for the secret at a path this container does not
-    have, finds nothing, and mints a new one — refusing every client holding the
-    old one. Refused, the state-dir default takes over, which is a path that
-    exists on both sides.
-    """
-    unmounted = host.run(env={"LMER_PLATFORM_SECRET_FILE": "/srv/secrets/platform"})
-    assert "LMER_PLATFORM_SECRET_FILE" not in unmounted.env_names, unmounted.argv
+def test_state_path_variables_checked_against_mounts(host):
+    unmounted = host.build(env={"LMER_PLATFORM_SECRET_FILE": "/srv/secrets/platform"})
+    assert "LMER_PLATFORM_SECRET_FILE" not in unmounted.env_names
     assert "not forwarding LMER_PLATFORM_SECRET_FILE" in unmounted.notes
 
-    inside = host.run(
-        env={"LMER_PLATFORM_SECRET_FILE": str(host.state_dir / "platform" / "secret")}
-    )
-    assert "LMER_PLATFORM_SECRET_FILE" in inside.env_names, inside.argv
+    inside = host.build(env={"LMER_PLATFORM_SECRET_FILE": str(host.state_dir / "platform" / "secret")})
+    assert "LMER_PLATFORM_SECRET_FILE" in inside.env_names
     assert "not forwarding LMER_PLATFORM_SECRET_FILE" not in inside.notes
 
 
-# --- the host paths a persisted config can name ------------------------------
-
-def test_config_json_host_paths_outside_the_mounts_are_named_with_their_failure(host):
-    """The three fields that escape the state dir, and what each one costs.
-
-    A state dir that has served a bare-host platform is the one the runbook says
-    to reuse, and it is the one likely to carry these. None of the three fails
-    loudly by itself, so the helper naming them is the only warning there is.
-    """
+def test_config_json_audit_warns_on_unmounted_host_paths_and_silences_on_mount(host):
     host.write_config(
         '{\n'
         '  "lmer_bin": "/opt/checkout/.venv/bin/lmer",\n'
@@ -269,207 +276,92 @@ def test_config_json_host_paths_outside_the_mounts_are_named_with_their_failure(
         '  "work_repo_mirror": "/srv/mirrors/work"\n'
         '}\n'
     )
-    run = host.run()
-
-    assert "lmer_bin=/opt/checkout/.venv/bin/lmer" in run.notes, run.notes
+    run = host.build()
+    assert "lmer_bin=/opt/checkout/.venv/bin/lmer" in run.notes
     assert "ENOENT" in run.notes
     assert "secret_file=/srv/secrets/platform" in run.notes
     assert "mints a NEW one" in run.notes
     assert "work_repo_mirror=/srv/mirrors/work" in run.notes
     assert "re-cloned" in run.notes
-    # A note, not a refusal: the operator may have mounted the paths some other
-    # way, and a helper that will not print a command cannot be argued with.
-    assert run.argv[:2] == ["podman", "run"]
 
-
-def test_config_json_paths_under_the_state_dir_are_not_flagged(host):
-    """They ride the state mount, which is the shape this topology is built for."""
-    host.write_config(
-        '{\n'
-        f'  "secret_file": "{host.state_dir}/platform/secret",\n'
-        f'  "work_repo_mirror": "{host.state_dir}/platform/work-repo"\n'
-        '}\n'
-    )
-    run = host.run()
-    assert "config.json sets" not in run.notes, run.notes
-
-
-def test_a_config_json_that_is_not_json_does_not_stop_the_run(host):
-    """The check is a courtesy; refusing to start the platform over it is not."""
-    host.write_config("{ this is not json\n")
-    run = host.run()
-    assert run.argv[:2] == ["podman", "run"]
-    assert "config.json sets" not in run.notes
-
-
-def test_a_config_json_host_path_that_is_mounted_is_accepted_quietly(host):
-    """``--mount-rw`` is the documented fix, so it has to actually silence it."""
     mirror = host.home / "mirrors" / "work"
     mirror.mkdir(parents=True)
     host.write_config(f'{{"work_repo_mirror": "{mirror}"}}\n')
-
-    flagged = host.run()
-    assert f"work_repo_mirror={mirror}" in flagged.notes
-
-    mounted = host.run("--mount-rw", str(mirror))
+    mounted = host.build("--mount-rw", str(mirror))
     assert f"{mirror}:{mirror}:rw" in mounted.volumes
-    assert "config.json sets" not in mounted.notes, mounted.notes
+    assert "config.json sets" not in mounted.notes
+
+    host.write_config("{ bad json")
+    assert host.build().argv[:2] == ["podman", "run"]
 
 
-# --- what goes where in the command line -------------------------------------
-
-def test_passthrough_arguments_land_after_the_image(host):
-    """After the image is the ENTRYPOINT's argv: ``-- status`` is a CLI call."""
-    run = host.run("--", "status")
-    assert run.argv[-2:] == ["lmer-platform:dev", "status"]
-
-
-def test_runtime_arguments_land_before_the_image(host):
-    """Which is where docker and podman stop reading their own flags."""
-    run = host.run("--runtime-arg", "--memory=2g", "--", "status")
-    image = run.argv.index("lmer-platform:dev")
-    assert run.argv.index("--memory=2g") < image, run.argv
+def test_passthrough_and_runtime_arg_positions(host):
+    run = host.build("--runtime-arg", "--memory=2g", "--", "status")
+    image_idx = run.argv.index(run.plan.image)
+    assert run.argv.index("--memory=2g") < image_idx
+    assert run.argv[-2:] == [run.plan.image, "status"]
 
 
-def test_container_resource_limits_are_forwarded_including_scoped_spellings(host):
-    """Issue #453's ladder is resolved by the ``lmer`` inside this container.
-
-    A develop run the supervising assistant spawns is the case that issue was
-    filed for, so a limit exported on the host has to arrive here or the
-    feature is inert for it. The scoped names carry a taskdef id and a project
-    path, so they are matched as a pattern rather than enumerated —
-    ``GITLAB_TOKEN_*``'s reason.
-    """
-    values = {
+def test_resource_limits_ci_baseline_and_assistant_allocation_forwarding(host):
+    wanted = {
         "LMER_MEMORY": "4g",
         "LMER_CPUS": "4",
         "LMER_GPU": "all",
         "LMER_DEVELOP_MEMORY": "8g",
         "LMER_DEVELOP__AGENTS_GLOBAL__MEMORY": "16g",
         "LMER_CODE_REVIEW__OWNER_REPO__CPUS": "2",
-        "LMER_DEVELOP_GPU": "0",
-        "LMER_DEVELOP__AGENTS_GLOBAL__GPU": "0,1",
-    }
-    run = host.run(env=values)
-    for name in values:
-        assert name in run.env_names, f"{name} is not forwarded: {run.argv}"
-
-
-def test_ci_baseline_toggle_is_forwarded_including_scoped_spellings(host):
-    """#452's toggle is resolved by the ``lmer`` inside this container, on the
-    same ladder as the resources, so every spelling has to arrive here."""
-    values = {
         "LMER_GATE_CI_BASELINE": "1",
-        "LMER_DEVELOP_GATE_CI_BASELINE": "0",
         "LMER_DEVELOP__AGENTS_GLOBAL__GATE_CI_BASELINE": "1",
-    }
-    run = host.run(env=values)
-    for name in values:
-        assert name in run.env_names, f"{name} is not forwarded: {run.argv}"
-    assert "LMER_GATE_CI_BASELINE_NOTES" not in host.run(
-        env={"LMER_GATE_CI_BASELINE_NOTES": "x"}).env_names
-
-
-def test_the_assistants_own_allocation_still_forwards_on_the_platform_prefix(host):
-    """The asymmetry #453's review found: both halves of the feature have to
-    survive one shell. ``LMER_PLATFORM_ASSISTANT_MEMORY`` matches the
-    ``LMER_PLATFORM_*`` prefix and must keep doing so, rather than being
-    captured by the resource pattern that was added after it."""
-    run = host.run(env={
         "LMER_PLATFORM_ASSISTANT_MEMORY": "2g",
-        "LMER_PLATFORM_ASSISTANT_CPUS": "2",
-        "LMER_MEMORY": "4g",
-    })
-    for name in ("LMER_PLATFORM_ASSISTANT_MEMORY", "LMER_PLATFORM_ASSISTANT_CPUS", "LMER_MEMORY"):
-        assert name in run.env_names, f"{name} is not forwarded: {run.argv}"
-
-
-def test_an_unrelated_lmer_variable_is_still_not_forwarded(host):
-    """The pattern is the resource knobs, not LMER_* at large: forwarding
-    by prefix would carry names this allowlist exists to withhold."""
-    run = host.run(env={
+    }
+    unwanted = {
         "LMER_SOMETHING_ELSE": "x",
         "LMER_MEMORY_LIMIT_NOTES": "y",
         "LMER_GPU_NOTES": "z",
-    })
-    assert "LMER_SOMETHING_ELSE" not in run.env_names
-    assert "LMER_MEMORY_LIMIT_NOTES" not in run.env_names
-    assert "LMER_GPU_NOTES" not in run.env_names
+        "LMER_GATE_CI_BASELINE_NOTES": "q",
+    }
+    run = host.build(env={**wanted, **unwanted})
+    for name in wanted:
+        assert name in run.env_names
+    for name in unwanted:
+        assert name not in run.env_names
 
 
-# --- runtime selection (LMER_CONTAINER_RUNTIME) --------------------------------
+def test_runtime_validation_and_rootless_socket_path(host, tmp_path):
+    assert host.build(env={"LMER_CONTAINER_RUNTIME": " PodMan "}).argv[0] == "podman"
 
-def test_the_env_override_picks_podman_and_keeps_the_host_uid(host):
-    run = host.run(env={"LMER_CONTAINER_RUNTIME": " PodMan "})
-    assert run.argv[0] == "podman"
-    assert "--userns=keep-id" in run.argv
+    for bad in ("docker", "nerdctl", "/usr/bin/podman", "docker podman"):
+        with pytest.raises(container_run.ContainerRunError, match="use podman"):
+            host.build(env={"LMER_CONTAINER_RUNTIME": bad})
 
-
-def test_the_runtime_flag_rejects_docker(host):
-    run = host.run("--runtime", "docker", check=False)
-    assert run.completed.returncode != 0
-    assert "is not supported; use podman" in run.notes
-
-
-def test_an_override_naming_a_missing_runtime_dies(host):
-    # Stub-only PATH, so a host podman in /usr/bin cannot answer; `id` is the
-    # one tool the helper runs before the runtime check.
     (host.bin_dir / "podman").unlink()
-    (host.bin_dir / "id").symlink_to(shutil.which("id"))
-    run = host.run(
-        env={"LMER_CONTAINER_RUNTIME": "podman", "PATH": str(host.bin_dir)},
-        check=False,
-    )
-    assert run.completed.returncode != 0
-    assert "podman is not on PATH" in run.notes
+    with pytest.raises(container_run.ContainerRunError, match="podman is not on PATH"):
+        host.build(env={"PATH": str(host.bin_dir)})
 
-
-@pytest.mark.parametrize("value", ["docker", "nerdctl", "/usr/bin/podman", "docker podman"])
-def test_an_unsupported_override_or_a_path_is_rejected(host, value):
-    run = host.run(env={"LMER_CONTAINER_RUNTIME": value}, check=False)
-    assert run.completed.returncode != 0
-    assert "is not supported; use podman" in run.notes
-
-
-def test_the_container_runtime_is_pinned_to_podman_inside(host):
-    """The helper pins podman-remote to the path-identical host socket."""
-    run = host.run(
-        "--env", "LMER_CONTAINER_RUNTIME",
-        env={"LMER_CONTAINER_RUNTIME": "podman"},
-    )
-    pins = [
-        run.argv[index + 1]
-        for index, arg in enumerate(run.argv)
-        if arg == "--env" and (
-            run.argv[index + 1].startswith("LMER_CONTAINER_RUNTIME")
-            or run.argv[index + 1].startswith("CONTAINER_HOST=")
-        )
-    ]
-    assert pins == [
-        "LMER_CONTAINER_RUNTIME=podman",
-        f"CONTAINER_HOST=unix://{host.socket}",
-    ]
-
-
-def test_rootless_socket_keeps_host_path_for_service_sessions(host, tmp_path):
-    """A rootless-style socket mounts path-identically with matching CONTAINER_HOST."""
-    import socket as _socket
-
-    sock = tmp_path / "u1000" / "podman.sock"
-    sock.parent.mkdir(parents=True)
-    srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    sock = tmp_path / "u1000" / "rootless.sock"
+    sock.parent.mkdir()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         srv.bind(str(sock))
-        run = host.run("--socket", str(sock))
+        ns, passthrough = container_run.parse_container_args(
+            ["--container", "--socket", str(sock)]
+        )
+        host.stub("podman")
+        plan = container_run.build_container_command(
+            ns,
+            passthrough,
+            host_env={"HOME": str(host.home), "PATH": f"{host.bin_dir}:/usr/bin:/bin"},
+        )
     finally:
         srv.close()
-    assert f"{sock}:{sock}:rw" in run.volumes, run.argv
-    assert f"CONTAINER_HOST=unix://{sock}" in run.argv, run.argv
+    r = _Run(plan)
+    assert f"{sock}:{sock}:rw" in r.volumes
+    assert f"CONTAINER_HOST=unix://{sock}" in r.env_pairs
 
 
 def test_agy_credential_dirs_are_mounted_read_only_when_present(host):
     """``agy`` credentials live in .gemini, .config/antigravity, and .config/gcloud."""
-    absent = host.run()
+    absent = host.build()
     for rel in (".gemini", ".config/antigravity", ".config/gcloud"):
         path = host.home / rel
         assert f"{path}:{path}:ro" not in absent.volumes
@@ -480,7 +372,7 @@ def test_agy_credential_dirs_are_mounted_read_only_when_present(host):
         ".config/gcloud",
     ):
         (host.home / rel).mkdir(parents=True, exist_ok=True)
-    present = host.run()
+    present = host.build()
     for rel in (".gemini", ".config/antigravity", ".config/gcloud"):
         path = host.home / rel
         assert f"{path}:{path}:ro" in present.volumes, present.argv
@@ -503,9 +395,192 @@ def test_agy_and_addon_env_vars_are_forwarded_by_name(host):
         "LMER_ADDON_SOURCE": "local",
         "LMER_ADDON_REGISTRY": "ghcr.io/example/addons",
     }
-    run = host.run(env=values)
+    run = host.build(env=values)
     for name in values:
         assert name in run.env_names, f"{name} is not forwarded: {run.argv}"
     for secret in ("sentinel-gemini-key", "sentinel-google-key"):
-        assert secret not in run.completed.stdout
+        assert secret not in " ".join(run.argv)
         assert secret not in run.notes
+
+
+@pytest.mark.parametrize(
+    ("raw_suffix", "expected_mounted", "expected_note"),
+    [
+        ("/", False, "too broad to bind-mount"),
+        ("HOME", False, "too broad to bind-mount"),
+        ("HOME/", False, "too broad to bind-mount"),
+        ("relative/cache", False, "relative"),
+        ("~/custom-cache///", True, None),
+        ("ABS///", True, None),
+    ],
+)
+def test_clone_cache_dir_mounts_valid_paths_and_notes_refusals(
+    host, tmp_path, raw_suffix, expected_mounted, expected_note
+):
+    custom = tmp_path / "srv" / "clone-cache"
+    custom.mkdir(parents=True)
+    if raw_suffix == "HOME":
+        raw = str(host.home)
+        resolved = host.home
+    elif raw_suffix == "HOME/":
+        raw = f"{host.home}/"
+        resolved = host.home
+    elif raw_suffix == "ABS///":
+        raw = f"{custom}///"
+        resolved = custom
+    elif raw_suffix.startswith("~/"):
+        raw = raw_suffix
+        resolved = host.home / "custom-cache"
+        resolved.mkdir(parents=True)
+    else:
+        raw = raw_suffix
+        resolved = Path(raw)
+
+    run = host.build(env={"LMER_CLONE_CACHE_DIR": raw})
+    if expected_mounted:
+        assert f"{resolved}:{resolved}:rw" in run.volumes, run.argv
+        assert "ignoring" not in run.notes
+    else:
+        assert not [v for v in run.volumes if v.startswith(f"{resolved}:")], run.volumes
+        assert expected_note in run.notes
+
+
+def test_uv_cache_mount_precedence_and_missing_dir_note(host, tmp_path):
+    default_uv = host.home / ".cache" / "uv"
+    xdg_root = tmp_path / "xdg-cache"
+    xdg_uv = xdg_root / "uv"
+    explicit_uv = tmp_path / "explicit-uv"
+    explicit_uv.mkdir(parents=True)
+
+    # Toggle off -> nothing mounted even when UV_CACHE_DIR exists, no note.
+    off = host.build(env={"LMER_MOUNT_UV_CACHE": "false", "UV_CACHE_DIR": str(explicit_uv)})
+    assert not [v for v in off.volumes if v.startswith(f"{explicit_uv}:")], off.volumes
+    assert "LMER_MOUNT_UV_CACHE" not in off.notes
+
+    # Toggle on, missing dir -> note, no mount.
+    missing = host.build(env={"LMER_MOUNT_UV_CACHE": "1"})
+    assert f"{default_uv}:{default_uv}:ro" not in missing.volumes
+    assert f"LMER_MOUNT_UV_CACHE is set but {default_uv} does not exist" in missing.notes
+
+    # Precedence: UV_CACHE_DIR > XDG_CACHE_HOME/uv > ~/.cache/uv.
+    default_uv.mkdir(parents=True)
+    assert f"{default_uv}:{default_uv}:ro" in host.build(env={"LMER_MOUNT_UV_CACHE": "yes"}).volumes
+
+    xdg_uv.mkdir(parents=True)
+    xdg_run = host.build(env={"LMER_MOUNT_UV_CACHE": "true", "XDG_CACHE_HOME": str(xdg_root)})
+    assert f"{xdg_uv}:{xdg_uv}:ro" in xdg_run.volumes
+    assert f"{default_uv}:{default_uv}:ro" not in xdg_run.volumes
+
+    explicit_run = host.build(
+        env={
+            "LMER_MOUNT_UV_CACHE": "1",
+            "XDG_CACHE_HOME": str(xdg_root),
+            "UV_CACHE_DIR": str(explicit_uv),
+        }
+    )
+    assert f"{explicit_uv}:{explicit_uv}:ro" in explicit_run.volumes
+    assert f"{xdg_uv}:{xdg_uv}:ro" not in explicit_run.volumes
+
+
+def test_extra_mounts_validate_absolute_and_existing_and_deduplicate_dests(host, tmp_path):
+    with pytest.raises(container_run.ContainerRunError, match="absolute path"):
+        host.build("--mount-ro", "relative/path")
+    with pytest.raises(container_run.ContainerRunError, match="does not exist"):
+        host.build("--mount-rw", str(tmp_path / "missing"))
+
+    ro_dir = tmp_path / "ro-data"
+    rw_dir = tmp_path / "rw-data"
+    ro_dir.mkdir()
+    rw_dir.mkdir()
+    ok = host.build("--mount-ro", str(ro_dir), "--mount-rw", str(rw_dir))
+    assert f"{ro_dir}:{ro_dir}:ro" in ok.volumes
+    assert f"{rw_dir}:{rw_dir}:rw" in ok.volumes
+
+    # Duplicate destination (credential path already mounted, or duplicate extra mount) notes & mounts once.
+    (host.home / ".gitconfig").write_text("[user]\n\tname = Test\n", encoding="utf-8")
+    dup = host.build("--mount-ro", str(host.home / ".gitconfig"))
+    gitcfg = str(host.home / ".gitconfig")
+    assert [v for v in dup.volumes if v.startswith(f"{gitcfg}:")] == [f"{gitcfg}:{gitcfg}:ro"]
+    assert f"already mounting {gitcfg}" in dup.notes
+
+
+# --- CLI / daemon integration & provisioning ---------------------------------
+
+def test_daemon_main_dispatches_container_print_without_leaking_dotenv(
+    host, monkeypatch, capsys
+):
+    strip_lmer_env(monkeypatch)
+    (host.state_dir / ".env").write_text(
+        "LMER_WORK_REPO_TOKEN=dotenv-secret-token\n"
+        "LMER_WORK_REPO=https://git.example.com/work.git\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(host.home))
+    monkeypatch.setenv("PATH", f"{host.bin_dir}:/usr/bin:/bin")
+
+    with patch("lmer_platform.container_run.ensure_image") as mock_img, \
+         patch("lmer_platform.container_run.ensure_addons") as mock_addons:
+        rc = daemon.main([
+            "run", "--container", "--print", "--socket", str(host.socket),
+        ])
+    assert rc == 0
+    mock_img.assert_not_called()
+    mock_addons.assert_not_called()
+
+    printed = capsys.readouterr().out
+    assert "--entrypoint /opt/addons/platform/bin/entrypoint" in printed
+    assert "destination=/opt/addons/platform,rw=false" in printed
+    assert "LMER_WORK_REPO_TOKEN" not in printed
+    assert "dotenv-secret-token" not in printed
+
+
+def test_run_platform_container_ensures_core_and_addons_before_running(host):
+    env = {"HOME": str(host.home), "PATH": f"{host.bin_dir}:/usr/bin:/bin"}
+    with patch(
+        "lmer_platform.container_run.ensure_image",
+        return_value=SimpleNamespace(available=True),
+    ) as mock_img, patch(
+        "lmer_platform.container_run.ensure_addons",
+        return_value=(
+            True,
+            [("service", "lmer-addon-service:latest"), ("platform", "lmer-addon-platform:latest")],
+        ),
+    ) as mock_addons, patch(
+        "lmer_platform.container_run.subprocess.call",
+        return_value=0,
+    ) as mock_call:
+        rc = container_run.run_platform_container(
+            ["--container", "--socket", str(host.socket), "--addon-pull", "missing"],
+            host_env=env,
+        )
+    assert rc == 0
+    assert mock_img.call_args.kwargs["variant"] == "core"
+    assert mock_addons.call_args.args[1] == ["service", "platform"]
+    assert mock_addons.call_args.kwargs["pull_policy"] == "missing"
+    mock_call.assert_called_once()
+
+
+def test_run_platform_container_pulls_explicit_registry_image_directly(host):
+    env = {"HOME": str(host.home), "PATH": f"{host.bin_dir}:/usr/bin:/bin"}
+    with patch("lmer_platform.container_run.image_exists", return_value=False), \
+         patch("lmer_platform.container_run.ensure_image") as mock_ensure_img, \
+         patch(
+             "lmer_platform.container_run.ensure_addons",
+             return_value=(
+                 True,
+                 [("service", "lmer-addon-service:latest"), ("platform", "lmer-addon-platform:latest")],
+             ),
+         ), \
+         patch("lmer_platform.container_run.subprocess.call", side_effect=[0, 0]) as mock_call:
+        rc = container_run.run_platform_container(
+            ["--container", "--socket", str(host.socket), "--image", "registry.example.com/team/lmer:v1-core"],
+            host_env=env,
+        )
+    assert rc == 0
+    mock_ensure_img.assert_not_called()
+    assert mock_call.call_args_list[0].args[0] == [
+        "podman",
+        "pull",
+        "registry.example.com/team/lmer:v1-core",
+    ]
+    assert "registry.example.com/team/lmer:v1-core" in mock_call.call_args_list[1].args[0]

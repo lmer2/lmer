@@ -253,3 +253,39 @@ RUN set -eu; \
 
 FROM scratch AS service
 COPY --from=service-builder /opt/addons/service /
+
+# ------------------------------------------------------------------------------
+# Addon: platform (prebuilt Vue control UI + platform entrypoint on `core`)
+#
+# The Node version here MUST match lmer_platform.ui_build.NODE_VERSION, minus its
+# leading "v". That pin is the toolchain the UI is reviewed and built with
+# everywhere else (`lmer platform setup-ui` verifies the archive's SHA-256 against
+# NODE_CHECKSUMS before extracting it). Bumping one means bumping both in the
+# same commit; tests/test_platform_image.py asserts they agree.
+# ------------------------------------------------------------------------------
+FROM node:24.18.0 AS platform-builder
+
+ARG PLATFORM_CACHE_BUST=0
+
+WORKDIR /build/web
+
+# Manifests first so `npm ci` re-runs only when lockfile/manifest change.
+COPY web/package.json web/package-lock.json ./
+RUN echo "PLATFORM_CACHE_BUST=${PLATFORM_CACHE_BUST}" >/dev/null && \
+    npm ci --no-audit --no-fund && \
+    rm -rf /root/.npm /tmp/npm-*
+
+# Sources are built inside this stage; web/dist is excluded by .dockerignore and
+# never copied from the host build context.
+COPY web/ ./
+RUN npm run build && test -f dist/index.html
+
+COPY Ctl/container/platform-entrypoint.sh /opt/addons/platform/bin/entrypoint
+
+RUN mkdir -p /opt/addons/platform/ui && \
+    cp -a dist/. /opt/addons/platform/ui/ && \
+    chmod 0755 /opt/addons/platform/bin/entrypoint && \
+    chmod -R a+rX /opt/addons/platform
+
+FROM scratch AS platform
+COPY --from=platform-builder /opt/addons/platform /

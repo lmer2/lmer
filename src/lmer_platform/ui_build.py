@@ -54,10 +54,11 @@ after it is location-independent.
 
 Where a bundle can come from instead
 ------------------------------------
-The follow-up named above — shipping prebuilt assets — arrives as an image rather
-than as a wheel: ``Dockerfile.platform`` builds the UI during the image build and
-points :data:`ENV_UI_DIST` at the result (issue #150), so a deployment that pulls
-that image needs neither Node nor a checkout nor ``setup-ui``. The variable is
+The follow-up named above — shipping prebuilt assets — arrives as an OCI overlay
+addon rather than as a wheel: the ``platform`` target in ``Containerfile.addons``
+builds the UI during the image build and sets :data:`ENV_UI_DIST` via its
+entrypoint (issue #150), so a deployment that pulls that addon needs neither
+Node nor a checkout nor ``setup-ui``. The variable is
 read here and not in :mod:`lmer_platform.config`, for the same reason
 :data:`ENV_WEB_DIR` is: it names *where files are* for one function, not a setting
 the operator configures through the UI and persists in ``config.json``.
@@ -190,8 +191,9 @@ def node_dir() -> Path:
 ENV_WEB_DIR = "LMER_PLATFORM_WEB_DIR"
 
 #: Absolute path to an already-built bundle to serve, for a deployment that has
-#: one and no Node toolchain: the platform container image builds the UI at image
-#: build time and sets this to it (``Dockerfile.platform``, issue #150). Read
+#: one and no Node toolchain: the ``platform`` addon (``Containerfile.addons``)
+#: builds the UI at image build time and sets this via its entrypoint
+#: (``Ctl/container/platform-entrypoint.sh``, issue #150). Read
 #: here rather than mapped into :class:`lmer_platform.config.PlatformConfig` —
 #: see the module docstring for that and for why it is the first candidate
 #: :func:`dist_dir` tries. Unset changes nothing.

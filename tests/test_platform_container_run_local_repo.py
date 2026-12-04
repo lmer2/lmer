@@ -1,6 +1,6 @@
-"""The platform-container helper and a local work repo (#726).
+"""``lmer platform --container`` and a local work repo (#726).
 
-Through ``--print``, with the harness of tests/test_platform_container_run.py.
+Uses ``build_container_command`` via the harness of ``tests/test_platform_container_run.py``.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ def test_a_local_work_repo_outside_the_state_dir_is_mounted_path_identically(hos
         "localhost-url": f"file://localhost{repo}",
     }[spelling]
 
-    run = host.run(env={"LMER_WORK_REPO": value})
+    run = host.build(env={"LMER_WORK_REPO": value})
 
     assert f"{repo}:{repo}:rw" in run.volumes, run.argv
 
@@ -34,7 +34,7 @@ def test_a_tilde_work_repo_outside_the_state_dir_is_expanded_and_mounted(host):
     repo = host.home / "repos" / "work.git"
     repo.mkdir(parents=True)
 
-    run = host.run(env={"LMER_WORK_REPO": "~/repos/work.git"})
+    run = host.build(env={"LMER_WORK_REPO": "~/repos/work.git"})
 
     assert f"{repo}:{repo}:rw" in run.volumes, run.argv
 
@@ -43,7 +43,7 @@ def test_the_default_local_work_repo_rides_the_state_mount(host):
     repo = host.state_dir / "work.git"
     repo.mkdir()
 
-    run = host.run(env={"LMER_WORK_REPO": str(repo)})
+    run = host.build(env={"LMER_WORK_REPO": str(repo)})
 
     assert not [v for v in run.volumes if v.startswith(f"{repo}:")], run.volumes
     assert "work.git" not in run.notes
@@ -52,15 +52,15 @@ def test_the_default_local_work_repo_rides_the_state_mount(host):
 def test_a_missing_local_work_repo_is_named_with_the_init_command(host, tmp_path):
     repo = tmp_path / "absent.git"
 
-    run = host.run(env={"LMER_WORK_REPO": str(repo)})
+    run = host.build(env={"LMER_WORK_REPO": str(repo)})
 
     assert not [v for v in run.volumes if v.startswith(f"{repo}:")]
     assert f"lmer work-repo init {repo}" in run.notes
 
 
 def test_a_hosted_work_repo_adds_no_mount(host):
-    before = host.run().volumes
-    run = host.run(env={"LMER_WORK_REPO": "https://gitlab.example.com/me/work.git"})
+    before = host.build().volumes
+    run = host.build(env={"LMER_WORK_REPO": "https://gitlab.example.com/me/work.git"})
     assert run.volumes == before
 
 
@@ -69,7 +69,7 @@ def test_a_config_json_local_work_repo_outside_the_mounts_is_noted(host, tmp_pat
     repo = tmp_path / "srv" / "work.git"
     host.write_config(f'{{"work_repo_url": "{prefix}{repo}"}}\n')
 
-    run = host.run()
+    run = host.build()
 
     assert f"work_repo_url={repo}" in run.notes, run.notes
     assert "cannot serve, mirror or write this local work repo" in run.notes
@@ -77,7 +77,7 @@ def test_a_config_json_local_work_repo_outside_the_mounts_is_noted(host, tmp_pat
 
 def test_a_config_json_hosted_work_repo_is_not_noted(host):
     host.write_config('{"work_repo_url": "https://gitlab.example.com/me/work.git"}\n')
-    run = host.run()
+    run = host.build()
     assert "config.json sets" not in run.notes
 
 
@@ -87,7 +87,7 @@ def test_a_percent_encoded_local_work_repo_is_decoded_as_lmer_decodes_it(host, t
     repo.mkdir(parents=True)
     encoded = str(repo).replace(" ", "%20")
 
-    run = host.run(env={"LMER_WORK_REPO": f"{prefix}{encoded}"})
+    run = host.build(env={"LMER_WORK_REPO": f"{prefix}{encoded}"})
 
     assert f"{repo}:{repo}:rw" in run.volumes, run.argv
     assert "work-repo init" not in run.notes
@@ -98,6 +98,6 @@ def test_a_percent_encoded_config_json_work_repo_is_noted_by_its_decoded_path(ho
     encoded = str(repo).replace(" ", "%20")
     host.write_config(f'{{"work_repo_url": "file://{encoded}"}}\n')
 
-    run = host.run()
+    run = host.build()
 
     assert f"work_repo_url={repo}" in run.notes, run.notes
