@@ -49,8 +49,9 @@ Contents:
    time-tracking bar and the entries page are part of the UI bundle, so an
    upgraded daemon still serves the old UI until the bundle is rebuilt:
    - on a bare host, run `lmer platform setup-ui` from the new lmer checkout;
-   - with the platform container, pull or build a new platform image
-     (`Dockerfile.platform` builds the bundle into the image);
+   - with the platform container, pull or build an updated `core` image and
+     `platform` addon (`lmer build --variant core --addon platform --addon service`,
+     or restart `lmer platform --container`);
    - or point `LMER_PLATFORM_UI_DIST` at a freshly built `dist/`.
 
    The daemon reads the bundle on each request, so a browser reload picks up

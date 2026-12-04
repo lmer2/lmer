@@ -12,6 +12,7 @@ from lmer_cli.build import (
     DEFAULT_VARIANT,
     DEV_IMAGE_BUILD_INPUTS,
     IMAGE_VARIANTS,
+    SESSION_IMAGE_VARIANTS,
     UnknownVariantError,
     build_image,
     build_image_local,
@@ -580,30 +581,43 @@ class TestBuildProvenance:
 
 
 class TestImageVariants:
-    """Multi-stage Containerfile variants (base, dev, browser)."""
+    """Multi-stage Containerfile variants (core, base, dev, browser)."""
 
     def test_resolve_variant_precedence_and_validation(self, monkeypatch):
         import pytest
 
         monkeypatch.delenv("LMER_IMAGE_VARIANT", raising=False)
         assert DEFAULT_VARIANT == "base"
-        assert IMAGE_VARIANTS == ("base", "dev", "browser")
+        assert IMAGE_VARIANTS == ("core", "base", "dev", "browser")
+        assert SESSION_IMAGE_VARIANTS == ("base", "dev", "browser")
         assert resolve_variant() == "base"
+        assert resolve_variant("core") == "core"
         monkeypatch.setenv("LMER_IMAGE_VARIANT", "  DEV ")
         assert resolve_variant() == "dev"
         assert resolve_variant("browser") == "browser"
         with pytest.raises(UnknownVariantError):
             resolve_variant("slim")
+        with pytest.raises(UnknownVariantError):
+            resolve_variant("core", session_only=True)
 
     def test_resolve_image_tag_suffixes_non_default_variants(self, tmp_path):
         _make_dev_checkout(tmp_path)
+        (tmp_path / "src" / "pkg").mkdir(parents=True)
+        (tmp_path / "src" / "pkg" / "mod.py").write_text("x = 1\n")
         base_tag = resolve_image_tag(tmp_path, variant="base")
+        core_tag = resolve_image_tag(tmp_path, variant="core")
         dev_tag = resolve_image_tag(tmp_path, variant="dev")
         browser_tag = resolve_image_tag(tmp_path, variant="browser")
         assert base_tag is not None and base_tag.startswith("lmer:dev-")
         assert not base_tag.endswith("-base")
+        assert core_tag is not None and core_tag.startswith("lmer:dev-") and core_tag.endswith("-core")
         assert dev_tag == f"{base_tag}-dev"
         assert browser_tag == f"{base_tag}-browser"
+
+        # Editing src/ updates core tag (which bakes source) without invalidating base tag.
+        (tmp_path / "src" / "pkg" / "mod.py").write_text("x = 2\n")
+        assert resolve_image_tag(tmp_path, variant="base") == base_tag
+        assert resolve_image_tag(tmp_path, variant="core") != core_tag
 
     def test_build_image_local_passes_target_variant(self, tmp_path):
         with patch("lmer_cli.build.subprocess.call", return_value=0) as mock_call, \

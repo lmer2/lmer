@@ -1,7 +1,8 @@
 # The lmer Matrix bridge as a container image (#327).
 #
-# A third artifact of this repository, beside Containerfile (the *session* image
-# agents work in) and Dockerfile.platform (the control plane). This one runs one
+# A third artifact of this repository, beside Containerfile (which provides both
+# the `base` agent session image and the `core` platform runtime image) and the
+# `platform` addon in Containerfile.addons (the control UI + entrypoint). This one runs one
 # process — `lmer-matrix-bridge run` — which is a plain network service: it
 # accepts appservice transactions from a homeserver over HTTP and calls the lmer
 # platform daemon's API over HTTP. It needs no container runtime, no git, no

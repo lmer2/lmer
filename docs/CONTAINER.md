@@ -68,15 +68,15 @@ LMER uses **Podman** exclusively:
 2. **Podman found**: Uses `podman`
 3. **Not found**: Shows an error message asking you to install Podman
 
-If you have an older `~/.lmer/.env` or shell profile that sets `LMER_CONTAINER_RUNTIME=docker`, remove it or change it to `podman`. Host runtime selection does not propagate into session containers (`LMER_CONTAINER_RUNTIME` is stripped from container env), while the platform container sets `LMER_CONTAINER_RUNTIME=podman` and a `CONTAINER_HOST` for its `podman-remote` client: `scripts/platform-container-run.sh` mounts the host's Podman socket at its host path and sets `CONTAINER_HOST=unix://<that path>` (on a rootless host, `/run/user/<uid>/podman/podman.sock`); the image's `CONTAINER_HOST=unix:///run/podman/podman.sock` is only the fallback for a hand-run container.
+If you have an older `~/.lmer/.env` or shell profile that sets `LMER_CONTAINER_RUNTIME=docker`, remove it or change it to `podman`. Host runtime selection does not propagate into session containers (`LMER_CONTAINER_RUNTIME` is stripped from container env), while the platform container sets `LMER_CONTAINER_RUNTIME=podman` and `CONTAINER_HOST` for `podman-remote` (from the `service` addon): `lmer platform --container` mounts the host's Podman socket at its host path and sets `CONTAINER_HOST=unix://<that path>` (on a rootless host, `/run/user/<uid>/podman/podman.sock`); the image's `CONTAINER_HOST=unix:///run/podman/podman.sock` is only the fallback for a hand-run container.
 
 ### Implementation
 
 All entrypoints require `podman` and honor `LMER_CONTAINER_RUNTIME` under the same rule (`podman` only):
 
 - **Makefile**: Uses `podman` (override via `RUNTIME=podman`). Invalid `LMER_CONTAINER_RUNTIME` values fail runtime targets (`build`, `build-nocache`, `fips-check`, `info`, and `security-scan`)
-- **Python (`src/lmer_cli/runtime.py`)**: `detect_runtime()` checks `shutil.which("podman")` and rejects non-`podman` `LMER_CONTAINER_RUNTIME`
-- **Shell scripts** (`bin/lmer-reset`, `scripts/platform-container-run.sh`): Require `podman` on `PATH` and reject non-`podman` overrides
+- **Python (`src/lmer_cli/runtime.py`, `src/lmer_platform/container_run.py`)**: `detect_runtime()` and `lmer platform --container` check `shutil.which("podman")` and reject non-`podman` `LMER_CONTAINER_RUNTIME`
+- **Shell scripts** (`bin/lmer-reset`): Require `podman` on `PATH` and reject non-`podman` overrides
 
 ## FIPS Compliance
 

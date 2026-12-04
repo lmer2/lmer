@@ -14,6 +14,7 @@ from lmer_cli.addons import (
     ADDONS_MOUNT_ROOT,
     DAILY_PULL_MAX_AGE_SECONDS,
     UnknownAddonError,
+    addon_input_hash,
     addon_is_stale,
     build_addon_local,
     build_addon_mounts,
@@ -27,6 +28,7 @@ from lmer_cli.addons import (
     registry_addon_image,
     resolve_addon_pull_policy,
     resolve_addon_source_mode,
+    resolve_addon_tag,
     resolve_addons,
 )
 from lmer_cli.harness import HARNESSES
@@ -47,7 +49,10 @@ class TestAddonRegistry:
             "agy",
             "chromium",
             "service",
+            "platform",
         }
+        assert ADDONS["platform"].depends_on == ("service",)
+        assert ADDONS["platform"].versioned is True
 
     def test_dependencies_exist_and_mount_points_well_formed(self):
         for name, spec in ADDONS.items():
@@ -502,3 +507,111 @@ class TestCliVariantAndAddonFlags:
         text = ENTRYPOINT.read_text(encoding="utf-8")
         assert not re.search(r"\bmise\b", text, re.I)
         assert ".npm-global" not in text
+
+
+class TestVersionedPlatformAddon:
+    def test_resolve_addon_tag_pins_platform_in_registry_mode(self, tmp_path):
+        (tmp_path / "Containerfile.addons").write_text("FROM scratch AS platform\n")
+        assert resolve_addon_tag("platform", tmp_path, source_mode="auto") == "latest"
+        assert resolve_addon_tag("pi", None, source_mode="registry") == "latest"
+
+        dist = MagicMock()
+        dist.read_text.return_value = '{"vcs_info": {"commit_id": "abc1234deadbeef"}}'
+        with patch("lmer_cli.build.importlib.metadata.distribution", return_value=dist):
+            assert resolve_addon_tag("platform", None, source_mode="registry") == "abc1234"
+            assert local_addon_image("platform", tag="abc1234") == "lmer-addon-platform:abc1234"
+            assert registry_addon_image("platform", tag="abc1234") == "ghcr.io/lmer2/lmer-addon-platform:abc1234"
+
+        # Next-release builds (#758) strip the +g<sha7> local label via the shared helper.
+        dist_none = MagicMock()
+        dist_none.read_text.return_value = None
+        with patch("lmer_cli.build.importlib.metadata.distribution", return_value=dist_none), \
+             patch("lmer_cli.build.importlib.metadata.version", return_value="0.14.0+g1a2b3c4"):
+            assert resolve_addon_tag("platform", None, source_mode="registry") == "1a2b3c4"
+
+    def test_platform_web_walker_prunes_node_modules_and_dist_before_descending(self, tmp_path):
+        from lmer_cli.addons import _iter_platform_web_files
+
+        web_dir = tmp_path / "web"
+        (web_dir / "src").mkdir(parents=True)
+        (web_dir / "src" / "App.vue").write_text("<template/>\n")
+        (web_dir / "node_modules" / "pkg").mkdir(parents=True)
+        (web_dir / "node_modules" / "pkg" / "index.js").write_text("x\n")
+        (web_dir / "dist").mkdir(parents=True)
+        (web_dir / "dist" / "bundle.js").write_text("x\n")
+
+        import os as _os
+        visited_dirs: list[str] = []
+        real_walk = _os.walk
+
+        def spying_walk(*args, **kwargs):
+            for root, dirs, files in real_walk(*args, **kwargs):
+                visited_dirs.append(Path(root).name)
+                yield root, dirs, files
+
+        with patch("lmer_cli.addons.os.walk", side_effect=spying_walk):
+            collected = [p.relative_to(web_dir).as_posix() for p in _iter_platform_web_files(web_dir)]
+
+        assert collected == ["src/App.vue"]
+        assert "node_modules" not in visited_dirs
+        assert "dist" not in visited_dirs
+
+    def test_platform_input_hash_tracks_web_and_entrypoint_but_ignores_dist_and_node_modules(
+        self, tmp_path
+    ):
+        (tmp_path / "Containerfile.addons").write_text("FROM scratch AS platform\n")
+        ep = tmp_path / "Ctl" / "container" / "platform-entrypoint.sh"
+        ep.parent.mkdir(parents=True)
+        ep.write_text("#!/bin/sh\nexec lmer platform \"$@\"\n")
+        web_src = tmp_path / "web" / "src" / "App.vue"
+        web_src.parent.mkdir(parents=True)
+        web_src.write_text("<template>v1</template>\n")
+
+        h1 = addon_input_hash(tmp_path, name="platform")
+
+        # node_modules and dist under web/ must not move the input hash.
+        nm = tmp_path / "web" / "node_modules" / "pkg" / "index.js"
+        nm.parent.mkdir(parents=True)
+        nm.write_text("ignored\n")
+        dist_file = tmp_path / "web" / "dist" / "index.html"
+        dist_file.parent.mkdir(parents=True)
+        dist_file.write_text("ignored\n")
+        assert addon_input_hash(tmp_path, name="platform") == h1
+
+        # web/ source and entrypoint edits DO move the hash.
+        web_src.write_text("<template>v2</template>\n")
+        h2 = addon_input_hash(tmp_path, name="platform")
+        assert h2 != h1
+
+        ep.write_text("#!/bin/sh\n# changed\nexec lmer platform \"$@\"\n")
+        assert addon_input_hash(tmp_path, name="platform") != h2
+
+    def test_ensure_addons_platform_skips_daily_timer_but_rebuilds_on_web_drift(
+        self, tmp_path
+    ):
+        (tmp_path / "Containerfile.addons").write_text("FROM scratch AS platform\n")
+        ep = tmp_path / "Ctl" / "container" / "platform-entrypoint.sh"
+        ep.parent.mkdir(parents=True)
+        ep.write_text("#!/bin/sh\n")
+        web_file = tmp_path / "web" / "src" / "main.ts"
+        web_file.parent.mkdir(parents=True)
+        web_file.write_text("console.log(1);\n")
+
+        # Stale >24h build marker with matching input hash -> versioned addon skips daily rebuild.
+        record_addon_local_build(
+            "platform", tmp_path, now=time.time() - DAILY_PULL_MAX_AGE_SECONDS - 10
+        )
+        with patch("lmer_cli.addons.image_exists", return_value=True), \
+             patch("lmer_cli.addons.build_addon_local", return_value=0) as mock_build:
+            ok, resolved = ensure_addons("podman", ["platform"], tmp_path, pull_policy="daily")
+        assert ok is True
+        assert resolved == [("platform", "lmer-addon-platform:latest")]
+        mock_build.assert_not_called()
+
+        # web/ source edit -> rebuilds locally.
+        web_file.write_text("console.log(2);\n")
+        with patch("lmer_cli.addons.image_exists", return_value=True), \
+             patch("lmer_cli.addons.build_addon_local", return_value=0) as mock_build:
+            ok, _ = ensure_addons("podman", ["platform"], tmp_path, pull_policy="daily")
+        assert ok is True
+        mock_build.assert_called_once_with("podman", "platform", tmp_path, bust_cache=False)

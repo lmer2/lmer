@@ -1,5 +1,5 @@
 """The shell-side readers of ``LMER_CONTAINER_RUNTIME``: the Makefile and
-``bin/lmer-reset`` (``scripts/platform-container-run.sh`` is covered in
+``bin/lmer-reset`` (``lmer platform --container`` is covered in
 ``test_platform_container_run.py``).
 
 Each must accept exactly what ``lmer_cli.runtime.detect_runtime()`` accepts —

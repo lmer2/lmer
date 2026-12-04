@@ -301,11 +301,11 @@ differences across podman releases without hardcoding versions). The existing
 differences (podman's `--userns=keep-id`, and inspect field spellings) stay
 where they were.
 
-The platform-container topology drives `podman-remote` against the host's
-Podman socket. `scripts/platform-container-run.sh` mounts the socket at its
-host path and sets `CONTAINER_HOST=unix://<that path>`; the image's
-`CONTAINER_HOST=unix:///run/podman/podman.sock` is only the fallback for a
-hand-run container (see [PLATFORM-CONTAINER.md](PLATFORM-CONTAINER.md)).
+The platform-container topology drives `podman-remote` (from the `service`
+addon) against the host's Podman socket. `lmer platform --container` mounts the
+socket at its host path and sets `CONTAINER_HOST=unix://<that path>`; the
+`core` image's `CONTAINER_HOST=unix:///run/podman/podman.sock` is only the
+fallback for a hand-run container (see [PLATFORM-CONTAINER.md](PLATFORM-CONTAINER.md)).
 
 ## macOS
 

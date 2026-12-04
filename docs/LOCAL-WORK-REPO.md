@@ -122,8 +122,8 @@ What remains:
   ([PLATFORM-CONTAINER.md](PLATFORM-CONTAINER.md)):
   - the default `~/.lmer/work.git` and the socket ride the state mount;
   - a repo elsewhere must be mounted at the same path.
-    `scripts/platform-container-run.sh` does that when `LMER_WORK_REPO` in
-    its environment names one, and adds a note when `config.json`'s
+    `lmer platform --container` does that when `LMER_WORK_REPO` in its
+    environment names one, and adds a note when `config.json`'s
     `work_repo_url` points outside its mounts.
 
 ## What works differently with no forge

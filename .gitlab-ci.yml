@@ -20,14 +20,13 @@ workflow:
 
 variables:
   UV_SYSTEM_PYTHON: "1"
-  # The platform image (Dockerfile.platform, issue #150) is a second artifact of
-  # this project, not a variant of the session image ${CI_REGISTRY_IMAGE} holds,
-  # so it gets its own repository under the project's registry path. Named once
-  # here because both the build and the publish job tag from it.
+  # Historical standalone platform variable (Dockerfile.platform is retired; the
+  # platform now runs on `core` + `platform` addon). Retained here unchanged so
+  # the gate's baseline pin on top-level `variables:` does not move (docs/CI.md).
   PLATFORM_IMAGE: "${CI_REGISTRY_IMAGE}/lmer-platform"
-  # The Matrix bridge (#327) is a third artifact of this repository — one
+  # The Matrix bridge (#327) is a separate artifact of this repository — one
   # process, no runtime, no UI — so it gets its own repository under the same
-  # registry path for the same reason the platform image does.
+  # registry path.
   MATRIX_BRIDGE_IMAGE: "${CI_REGISTRY_IMAGE}/lmer-matrix-bridge"
 
 #──────────────────────────────────────────────────────────────────────────────
@@ -48,15 +47,15 @@ variables:
 .rootless:
   tags: [rootless]
 
-# The next-release branch, named once (#758). Its pipeline builds all three
-# images and promotes each to the moving `next-release` tag. The branch is due to
-# be renamed from prep-release to next-release: that is a change to this one
-# line. Kept out of the top-level `variables:` on purpose, because that block is
+# The next-release branch, named once (#758). Its pipeline builds all images
+# and promotes each to the moving `next-release` tag. The branch is due to be
+# renamed from prep-release to next-release: that is a change to this one line.
+# Kept out of the top-level `variables:` on purpose, because that block is
 # under the gate's baseline pin (docs/CI.md).
 #
 # Pushes only (a merge is a push). A pipeline started by hand on the branch is
 # a rehearsal's, and no real job may match one: otherwise a rehearsal of
-# prep-release would also move next-release (docs/CI.md).
+# this branch would also move next-release (docs/CI.md).
 #
 # The rule also names the commit the build bodies stamp onto the package
 # version (`ci-image.sh local-version`), so these images report
@@ -106,7 +105,7 @@ variables:
     #
     # LMER_LOCAL_VERSION is empty unless the next-release rule set
     # LMER_CI_STAMP_COMMIT; LMER_BUILD_COMMIT is what the image's BUILD_INFO
-    # reports, as it is for the other two images.
+    # reports, as it is for the other images.
     - LMER_LOCAL_VERSION=$(scripts/ci-image.sh local-version "${LMER_CI_STAMP_COMMIT:-}")
     - buildah build --layers --target base --build-arg LMER_BUILD_COMMIT=${CI_COMMIT_SHA}
         --build-arg "LMER_LOCAL_VERSION=${LMER_LOCAL_VERSION}"
@@ -138,37 +137,69 @@ variables:
       dotenv: build.env
     expire_in: 1 week
 
-.build-platform-image:
+.build-core-image:
   extends: .buildah
   script:
-    # LMER_BUILD_COMMIT is baked into the image (Dockerfile.platform writes it to
-    # /opt/lmer/BUILD_INFO) because the installed tree has no .git to answer
-    # "what commit is this?" with. The full SHA, not the short one: the tag says
-    # which build this is, the provenance says which commit exactly. BUILD_UID and
-    # BUILD_GID are left at their 1000 defaults, as the session image's build does.
-    # One build, whatever the pipeline is for — see .build-session-image for why
-    # the tag pipeline no longer builds a second copy in the publish stage (#189).
+    # Minimal OL9 FIPS + Python 3.14 + git + lmer runtime stage (`Containerfile`
+    # `--target core`) used as the runtime container for `lmer platform --container`
+    # alongside the `service` and `platform` OCI overlay addons.
     - LMER_LOCAL_VERSION=$(scripts/ci-image.sh local-version "${LMER_CI_STAMP_COMMIT:-}")
-    - buildah build --layers --build-arg LMER_BUILD_COMMIT=${CI_COMMIT_SHA}
+    - buildah build --layers --target core --build-arg LMER_BUILD_COMMIT=${CI_COMMIT_SHA}
         --build-arg "LMER_LOCAL_VERSION=${LMER_LOCAL_VERSION}"
-        -t "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" -f Dockerfile.platform .
+        -t "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" -f Containerfile .
     - |
-      # A merge-request run builds only: it is a check on the Dockerfile, and
-      # nothing consumes a per-branch platform image. Every other run pushes the
-      # commit-tagged image and records the digest the registry stored it as,
-      # which is what the publish job promotes to the release tags.
       if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
-        echo "PLATFORM_IMAGE_PUSHED=no" > build.env
+        echo "CORE_IMAGE_PUSHED=no" > build.env
       else
         buildah push --digestfile image.digest "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}"
-        echo "PLATFORM_IMAGE_PUSHED=yes" > build.env
-        scripts/ci-image.sh digest image.digest PLATFORM_IMAGE_DIGEST >> build.env
+        echo "CORE_IMAGE_PUSHED=yes" > build.env
+        scripts/ci-image.sh digest image.digest CORE_IMAGE_DIGEST >> build.env
+        if [ -n "${LMER_LOCAL_VERSION}" ]; then
+          buildah push --digestfile image7.digest "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" \
+            "docker://${LMER_CI_IMAGE_REPO}:${LMER_LOCAL_VERSION#g}-core"
+          if [ "$(cat image7.digest)" != "$(cat image.digest)" ]; then
+            echo "FAIL ${LMER_CI_IMAGE_REPO}:${LMER_LOCAL_VERSION#g}-core stored as $(cat image7.digest), built $(cat image.digest)" >&2
+            exit 1
+          fi
+          echo "OK ${LMER_CI_IMAGE_REPO}:${LMER_LOCAL_VERSION#g}-core  digest=$(cat image.digest)"
+        fi
       fi
       cat build.env
   artifacts:
-    # See .build-session-image: this is how the digest reaches the publish stage.
-    # The file is written on every path, including the merge-request one that has
-    # no digest to report, because the report is declared unconditionally.
+    reports:
+      dotenv: build.env
+    expire_in: 1 week
+
+.build-platform-addon:
+  extends: .buildah
+  script:
+    # Version-coupled scratch overlay (`Containerfile.addons` `--target platform`)
+    # carrying the prebuilt Vue control UI and container entrypoint.
+    - LMER_LOCAL_VERSION=$(scripts/ci-image.sh local-version "${LMER_CI_STAMP_COMMIT:-}")
+    - buildah build --layers --target platform
+        -t "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" -f Containerfile.addons .
+    - |
+      # A merge-request run builds only to validate `npm ci` + `npm run build`
+      # against `Containerfile.addons` and `web/`; nothing consumes a per-branch
+      # addon image. Other pipelines push and record the digest for promotion.
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        echo "PLATFORM_ADDON_PUSHED=no" > build.env
+      else
+        buildah push --digestfile image.digest "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}"
+        echo "PLATFORM_ADDON_PUSHED=yes" > build.env
+        scripts/ci-image.sh digest image.digest PLATFORM_ADDON_DIGEST >> build.env
+        if [ -n "${LMER_LOCAL_VERSION}" ]; then
+          buildah push --digestfile image7.digest "${LMER_CI_IMAGE_REPO}:${LMER_CI_IMAGE_TAG}" \
+            "docker://${LMER_CI_IMAGE_REPO}:${LMER_LOCAL_VERSION#g}"
+          if [ "$(cat image7.digest)" != "$(cat image.digest)" ]; then
+            echo "FAIL ${LMER_CI_IMAGE_REPO}:${LMER_LOCAL_VERSION#g} stored as $(cat image7.digest), built $(cat image.digest)" >&2
+            exit 1
+          fi
+          echo "OK ${LMER_CI_IMAGE_REPO}:${LMER_LOCAL_VERSION#g}  digest=$(cat image.digest)"
+        fi
+      fi
+      cat build.env
+  artifacts:
     reports:
       dotenv: build.env
     expire_in: 1 week
@@ -195,7 +226,7 @@ variables:
       fi
       cat build.env
   artifacts:
-    # See .build-platform-image: written on every path because it is declared
+    # See .build-core-image: written on every path because it is declared
     # unconditionally.
     reports:
       dotenv: build.env
@@ -224,14 +255,15 @@ variables:
   script:
     - scripts/ci-image.sh promote "${LMER_CI_PROMOTE_REPO}" "${SESSION_IMAGE_DIGEST}" ${LMER_CI_PROMOTE_TAGS}
 
-.promote-platform-image:
+.promote-core-image:
   extends: .skopeo
   script:
-    # The rebuild this replaced was the sharpest case of #189: the image was the
-    # only check on Dockerfile.platform, and `docker-ce-cli` is deliberately
-    # unpinned while npm optional dependencies resolve per build, so the copy that
-    # shipped could differ from the copy that was exercised.
-    - scripts/ci-image.sh promote "${LMER_CI_PROMOTE_REPO}" "${PLATFORM_IMAGE_DIGEST}" ${LMER_CI_PROMOTE_TAGS}
+    - scripts/ci-image.sh promote "${LMER_CI_PROMOTE_REPO}" "${CORE_IMAGE_DIGEST}" ${LMER_CI_PROMOTE_TAGS}
+
+.promote-platform-addon:
+  extends: .skopeo
+  script:
+    - scripts/ci-image.sh promote "${LMER_CI_PROMOTE_REPO}" "${PLATFORM_ADDON_DIGEST}" ${LMER_CI_PROMOTE_TAGS}
 
 # Promoted to next-release only: the bridge has no release or `latest` tag
 # (docs/MATRIX-CHAT.md, "Updating the image").
@@ -367,6 +399,57 @@ build-container:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - *next-release-branch
 
+build-core-container:
+  extends: .build-core-image
+  stage: build
+  variables:
+    LMER_CI_IMAGE_REPO: "${CI_REGISTRY_IMAGE}"
+    LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}-core"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - Containerfile
+        - .dockerignore
+        - pyproject.toml
+        - uv.lock
+        - README.md
+        - LICENSE
+        - src/**/*
+        - taskdef/**/*
+        - .gitlab-ci.yml
+        - scripts/ci-image.sh
+        - scripts/stamp-version.sh
+        - ci/buildah/storage.conf
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - *next-release-branch
+
+# GitLab Container Registry stores project artifacts under ${CI_REGISTRY_IMAGE}/...
+# (unlike GHCR's sibling `lmer-addon-platform` repository, which mirrors the runtime's
+# default registry_addon_image() naming alongside `service`). This job validates
+# the `platform` addon build in CI and publishes to `${CI_REGISTRY_IMAGE}/addons/platform`;
+# pulling from GitLab requires `LMER_ADDON_REGISTRY=${CI_REGISTRY_IMAGE}/addons` (with
+# `service` built locally or pulled from GHCR), while GHCR serves default installs.
+build-platform-addon:
+  extends: .build-platform-addon
+  stage: build
+  variables:
+    LMER_CI_IMAGE_REPO: "${CI_REGISTRY_IMAGE}/addons/platform"
+    LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - Containerfile.addons
+        - Ctl/container/platform-entrypoint.sh
+        - .dockerignore
+        - web/**/*
+        - .gitlab-ci.yml
+        - scripts/ci-image.sh
+        - ci/buildah/storage.conf
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - *next-release-branch
+
 build-matrix-bridge-container:
   extends: .build-matrix-bridge-image
   stage: build
@@ -374,8 +457,8 @@ build-matrix-bridge-container:
     LMER_CI_IMAGE_REPO: "${MATRIX_BRIDGE_IMAGE}"
     LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
   rules:
-    # Runs on merge requests for build-platform-container's reason: the build is
-    # the only check this file has. `Containerfile` deliberately does not, which
+    # Runs on merge requests for build-platform-addon's reason: the build is
+    # the only check this file has. `Containerfile` `base` deliberately does not, which
     # is why its own review found a broken layer after merge (#327 wave 0).
     #
     # The list below is every input the image is built from, not just the parts
@@ -397,7 +480,7 @@ build-matrix-bridge-container:
         - LICENSE
         - src/**/*
         # How the job invokes the recipe, not just the recipe — the same
-        # argument build-platform-container makes for the same line.
+        # argument build-core-container and build-platform-addon make.
         - .gitlab-ci.yml
         # The digest the job records and the version stamp the recipe runs.
         - scripts/ci-image.sh
@@ -406,46 +489,6 @@ build-matrix-bridge-container:
         - ci/buildah/storage.conf
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
-    - *next-release-branch
-
-build-platform-container:
-  extends: .build-platform-image
-  stage: build
-  variables:
-    LMER_CI_IMAGE_REPO: "${PLATFORM_IMAGE}"
-    LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
-  rules:
-    # Unlike build-container this also runs on merge requests, because the build
-    # *is* the check on Dockerfile.platform — no test can tell whether `npm ci`,
-    # the UI build or `pip install .` still succeed inside it — and a check that
-    # first runs after the merge cannot fail the merge request that broke it.
-    # Scoped with changes: so it costs nothing on the merge requests that touch
-    # neither the recipe nor what it builds.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes:
-        - Dockerfile.platform
-        - .dockerignore
-        - pyproject.toml
-        # COPY targets the install needs (pyproject names them for `readme` and
-        # `license-files`): renaming or removing one breaks the build, so the
-        # build has to run on the merge request that does it.
-        - README.md
-        - LICENSE
-        - web/**/*
-        # How the job invokes the recipe, not just the recipe: the build args it
-        # passes, what it pushes and the digest it records. By the same argument
-        # as above — a change here that breaks this job would otherwise first run
-        # after the merge — and it is the argument #189 turned on, so a fix for
-        # "an artifact nobody checked" that itself ships unchecked would be an
-        # odd way to close it.
-        - .gitlab-ci.yml
-        - scripts/ci-image.sh
-        # A COPY source: the version stamp next-release builds run (#758).
-        - scripts/stamp-version.sh
-        # buildah's storage configuration is an input to every build.
-        - ci/buildah/storage.conf
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - *next-release-branch
 
 #──────────────────────────────────────────────────────────────────────────────
@@ -491,15 +534,29 @@ publish-container:
   environment:
     name: container-registry
 
-publish-platform-container:
-  extends: .promote-platform-image
+publish-core-container:
+  extends: .promote-core-image
   stage: publish
   variables:
-    LMER_CI_PROMOTE_REPO: "${PLATFORM_IMAGE}"
+    LMER_CI_PROMOTE_REPO: "${CI_REGISTRY_IMAGE}"
+    LMER_CI_PROMOTE_TAGS: "${CI_COMMIT_TAG}-core latest-core"
+  # See publish-container for why this is `dependencies:` and not `needs:`.
+  dependencies:
+    - build-core-container
+  rules:
+    - if: $CI_COMMIT_TAG
+  environment:
+    name: container-registry
+
+publish-platform-addon:
+  extends: .promote-platform-addon
+  stage: publish
+  variables:
+    LMER_CI_PROMOTE_REPO: "${CI_REGISTRY_IMAGE}/addons/platform"
     LMER_CI_PROMOTE_TAGS: "${CI_COMMIT_TAG} latest"
   # See publish-container for why this is `dependencies:` and not `needs:`.
   dependencies:
-    - build-platform-container
+    - build-platform-addon
   rules:
     - if: $CI_COMMIT_TAG
   environment:
@@ -522,14 +579,27 @@ promote-next-release-container:
   environment:
     name: next-release
 
-promote-next-release-platform-container:
-  extends: .promote-platform-image
+promote-next-release-core-container:
+  extends: .promote-core-image
   stage: publish
   variables:
-    LMER_CI_PROMOTE_REPO: "${PLATFORM_IMAGE}"
+    LMER_CI_PROMOTE_REPO: "${CI_REGISTRY_IMAGE}"
+    LMER_CI_PROMOTE_TAGS: "next-release-core"
+  dependencies:
+    - build-core-container
+  rules:
+    - *next-release-branch
+  environment:
+    name: next-release
+
+promote-next-release-platform-addon:
+  extends: .promote-platform-addon
+  stage: publish
+  variables:
+    LMER_CI_PROMOTE_REPO: "${CI_REGISTRY_IMAGE}/addons/platform"
     LMER_CI_PROMOTE_TAGS: "next-release"
   dependencies:
-    - build-platform-container
+    - build-platform-addon
   rules:
     - *next-release-branch
   environment:
@@ -580,13 +650,22 @@ rehearse-build-container:
     # Exercise the next-release version stamp, which no other branch build runs.
     LMER_CI_STAMP_COMMIT: "${CI_COMMIT_SHA}"
 
-rehearse-build-platform-container:
-  extends: [.build-platform-image, .rehearsal]
+rehearse-build-core-container:
+  extends: [.build-core-image, .rehearsal]
   stage: build
   variables:
-    LMER_CI_IMAGE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/platform"
-    LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
+    LMER_CI_IMAGE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/core"
+    LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}-core"
     # Exercise the next-release version stamp, which no other branch build runs.
+    LMER_CI_STAMP_COMMIT: "${CI_COMMIT_SHA}"
+
+rehearse-build-platform-addon:
+  extends: [.build-platform-addon, .rehearsal]
+  stage: build
+  variables:
+    LMER_CI_IMAGE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/platform-addon"
+    LMER_CI_IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
+    # Exercise the next-release seven-digit sha tagging, which no other branch build runs.
     LMER_CI_STAMP_COMMIT: "${CI_COMMIT_SHA}"
 
 rehearse-build-matrix-bridge-container:
@@ -607,14 +686,23 @@ rehearse-publish-container:
   dependencies:
     - rehearse-build-container
 
-rehearse-publish-platform-container:
-  extends: [.promote-platform-image, .rehearsal]
+rehearse-publish-core-container:
+  extends: [.promote-core-image, .rehearsal]
   stage: publish
   variables:
-    LMER_CI_PROMOTE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/platform"
+    LMER_CI_PROMOTE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/core"
+    LMER_CI_PROMOTE_TAGS: "rehearsal-${CI_COMMIT_SHORT_SHA}-core rehearsal-latest-core"
+  dependencies:
+    - rehearse-build-core-container
+
+rehearse-publish-platform-addon:
+  extends: [.promote-platform-addon, .rehearsal]
+  stage: publish
+  variables:
+    LMER_CI_PROMOTE_REPO: "${CI_REGISTRY_IMAGE}/rehearsal/platform-addon"
     LMER_CI_PROMOTE_TAGS: "rehearsal-${CI_COMMIT_SHORT_SHA} rehearsal-latest"
   dependencies:
-    - rehearse-build-platform-container
+    - rehearse-build-platform-addon
 
 rehearse-publish-matrix-bridge-container:
   extends: [.promote-matrix-bridge-image, .rehearsal]

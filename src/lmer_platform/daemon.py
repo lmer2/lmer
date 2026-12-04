@@ -105,6 +105,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Run and inspect the lmer orchestrator platform.",
     )
     sub = parser.add_subparsers(dest="command")
+    # Help-only flag for `--help` discoverability; main() intercepts `--container`
+    # before parse_args() so dotenv loading does not run host-side in container mode.
+    parser.add_argument(
+        "--container",
+        action="store_true",
+        help="Run the platform inside the core container image with platform + service addons",
+    )
     parser.add_argument("--workspace-id", default=os.environ.get("LMER_WORKSPACE_ID"),
                         help="Named project identity for new work (distinct from repository).")
 
@@ -120,6 +127,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="Serve the control plane (default)")
     add_bind_flags(run)
+    # Help-only flag for `--help` discoverability (main() intercepts `--container` first).
+    run.add_argument(
+        "--container",
+        action="store_true",
+        help="Run the platform inside the core container image with platform + service addons",
+    )
     run.add_argument(
         "--log-level", default="info",
         help="uvicorn log level (default: info)",
@@ -990,10 +1003,27 @@ def _load_env_files() -> None:
         logger.debug("platform_env_files_loaded vars=%d", len(loaded))
 
 
+def _container_mode_requested(argv: list[str]) -> bool:
+    """Return True when ``--container`` appears before any ``--`` separator."""
+    for token in argv:
+        if token == "--":
+            return False
+        if token == "--container":
+            return True
+    return False
+
+
 def main(argv: Optional[list] = None) -> int:
+    raw_argv = list(argv if argv is not None else sys.argv[1:])
+    if _container_mode_requested(raw_argv):
+        # deferred: import cost — only --container needs lmer_cli.addons and lmer_cli.build
+        from . import container_run
+
+        return container_run.main(raw_argv, host_env=dict(os.environ))
+
     _load_env_files()
     parser = build_arg_parser()
-    args = parser.parse_args(argv if argv is not None else sys.argv[1:])
+    args = parser.parse_args(raw_argv)
     command = args.command or "run"
     if command == "run" and not hasattr(args, "log_level"):
         # `lmer platform` with no subcommand: fill in run's defaults.

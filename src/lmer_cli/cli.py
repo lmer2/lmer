@@ -104,6 +104,7 @@ from .build import (
     DEFAULT_IMAGE,
     DEFAULT_VARIANT,
     IMAGE_VARIANTS,
+    SESSION_IMAGE_VARIANTS,
     VARIANT_ENV,
     UnknownVariantError,
     build_image,
@@ -186,6 +187,7 @@ from .runtime import (
     env_file_disagreements,
     gpu_grant_plan,
     gpu_remediation,
+    INSTALL_MODE_ENV,
     engine_is_rootless,
     is_root_container_user,
     keep_id_applies,
@@ -742,7 +744,7 @@ def parse_args(
     parser.add_argument("--allow-unsigned-source", dest="allow_unsigned_source", metavar="SESSION_UID", help="Explicitly continue fresh when the selected schema-2 source has no final session_end. Must exactly equal --session, so the decision authorizes only that source; omit it to cancel/wait after a refusal.")
     parser.add_argument("--no-supervisor", dest="no_supervisor", action="store_true", help="Bypass lmer-supervisor and exec the harness directly (debug aid for rendering issues)")
     parser.add_argument("--harness", dest="harness", help=f"Agent harness to run in the container (default: claude, or LMER_HARNESS; when neither is set, LMER_LLM_NAME can imply one, e.g. gpt-* selects codex). Known: {', '.join(sorted(known_harnesses()))} (incl. any user-installed harnesses from ~/.lmer/harnesses; see docs/HARNESSES.md)")
-    parser.add_argument("--variant", dest="variant", choices=IMAGE_VARIANTS, help=f"Container image variant ({', '.join(IMAGE_VARIANTS)}; default: {DEFAULT_VARIANT}; env: {VARIANT_ENV})")
+    parser.add_argument("--variant", dest="variant", choices=SESSION_IMAGE_VARIANTS, help=f"Container image variant ({', '.join(SESSION_IMAGE_VARIANTS)}; default: {DEFAULT_VARIANT}; env: {VARIANT_ENV})")
     parser.add_argument("--addon", action="append", metavar="NAME", dest="addons", help=f"Runtime OCI overlay addon to mount read-only at /opt/addons/<name>. Repeatable (env: {ADDONS_ENV}). Known: {', '.join(sorted(ADDONS))}")
     parser.add_argument("--no-addon", action="append", metavar="NAME", dest="no_addons", help=f"Disable an auto-selected runtime addon. Repeatable (env: {NO_ADDONS_ENV}). Known: {', '.join(sorted(ADDONS))}")
     parser.add_argument("--addon-pull", dest="addon_pull", choices=ADDON_PULL_POLICIES, help=f"Freshness policy for registry addon pulls ({', '.join(ADDON_PULL_POLICIES)}; default: daily; env: {ADDON_PULL_ENV})")
@@ -3116,7 +3118,7 @@ def main(argv: list[str] | None = None) -> int:
     # Resolve image variant, addon pull policy, and runtime OCI addons.
     # Validated early (before runtime detection) so unknown names fail fast.
     try:
-        image_variant = resolve_variant(ns.variant)
+        image_variant = resolve_variant(ns.variant, session_only=True)
         addon_pull_policy = resolve_addon_pull_policy(ns.addon_pull)
     except (UnknownVariantError, ValueError) as exc:
         error(f"❌ {exc}")
@@ -3967,6 +3969,10 @@ def main(argv: list[str] | None = None) -> int:
         # Names the *host's* runtime; the session image ships only podman-remote.
         # Seeded None so neither .env nor preset seeding forwards it.
         "LMER_CONTAINER_RUNTIME": None,
+        # Host-only override used inside the containerized platform on the `core`
+        # image so repo_root_path() returns None instead of /Agents/global.
+        # Must never propagate into spawned agent session containers.
+        INSTALL_MODE_ENV: None,
         DEFAULT_SOURCES_ENV: None,
         "LMER_QUICK_GATE_COMMIT": os.environ.get("LMER_QUICK_GATE_COMMIT"),
         "LMER_GATE_CI_BASELINE": ci_baseline[0],

@@ -37,24 +37,56 @@ jobs:
           set -euo pipefail
           short_sha="$(git rev-parse --short=7 HEAD)"
           image="${REGISTRY}/${IMAGE_NAME}"
+          platform_addon="${image}-addon-platform"
+          service_addon="${image}-addon-service"
           tags="${image}:${short_sha}"
+          core_tags="${image}:${short_sha}-core"
+          platform_tags="${platform_addon}:${short_sha}"
+          service_tags="${service_addon}:${short_sha}"
 
           ref_type="${GITHUB_REF_TYPE:-}"
           ref_name="${GITHUB_REF_NAME:-}"
           if [ "${ref_type}" = "branch" ]; then
             # Convenience moving tag for the branch tip
             tags="${tags},${image}:${ref_name}"
+            core_tags="${core_tags},${image}:${ref_name}-core"
+            platform_tags="${platform_tags},${platform_addon}:${ref_name}"
+            service_tags="${service_tags},${service_addon}:${ref_name}"
+            if [ "${ref_name}" = "main" ]; then
+              service_tags="${service_tags},${service_addon}:latest"
+            fi
           elif [ "${ref_type}" = "tag" ]; then
             # Release tags like v0.2.0 → also publish 0.2.0 to match
             # resolve_image_tag() returning the PyPI-style version.
             version="${ref_name#v}"
             tags="${tags},${image}:${version}"
+            core_tags="${core_tags},${image}:${version}-core"
+            platform_tags="${platform_tags},${platform_addon}:${version}"
+            service_tags="${service_tags},${service_addon}:latest"
           fi
           echo "tags=${tags}" >> "${GITHUB_OUTPUT}"
+          echo "core_tags=${core_tags}" >> "${GITHUB_OUTPUT}"
+          echo "platform_tags=${platform_tags}" >> "${GITHUB_OUTPUT}"
+          echo "service_tags=${service_tags}" >> "${GITHUB_OUTPUT}"
           echo "short_sha=${short_sha}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+
+      - name: Build and push core
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Containerfile
+          target: core
+          push: true
+          tags: ${{ steps.tags.outputs.core_tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            BUILD_UID=1000
+            BUILD_GID=1000
+            LMER_BUILD_COMMIT=${{ github.sha }}
 
       - name: Build and push
         uses: docker/build-push-action@v5
@@ -71,3 +103,26 @@ jobs:
           build-args: |
             BUILD_UID=1000
             BUILD_GID=1000
+            LMER_BUILD_COMMIT=${{ github.sha }}
+
+      - name: Build and push platform addon
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Containerfile.addons
+          target: platform
+          push: true
+          tags: ${{ steps.tags.outputs.platform_tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push service addon
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Containerfile.addons
+          target: service
+          push: true
+          tags: ${{ steps.tags.outputs.service_tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

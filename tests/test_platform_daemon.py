@@ -1032,3 +1032,16 @@ def test_main_loads_env_files_before_dispatch(tmp_path, monkeypatch, platform_ro
     )
     daemon.main(["status"])
     assert seen["port"] == 9123
+
+
+def test_arg_parser_exposes_container_flag():
+    parser = daemon.build_arg_parser()
+    top = parser.parse_args(["--container"])
+    assert top.container is True
+    sub = parser.parse_args(["run", "--container"])
+    assert sub.container is True
+
+
+def test_double_dash_stops_container_mode_detection():
+    assert daemon._container_mode_requested(["--container", "--", "status"]) is True
+    assert daemon._container_mode_requested(["--", "--container"]) is False

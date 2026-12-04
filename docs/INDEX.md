@@ -77,11 +77,13 @@ understanding why sessions survive a platform restart.
 ---
 
 ### [PLATFORM-CONTAINER.md](./PLATFORM-CONTAINER.md)
-**Platform Container Image**
+**Platform Container Topology (`core` + OCI Overlay Addons)**
 
-Running the orchestrator platform (control plane + UI) as a container image
-built from `Dockerfile.platform`, instead of installing it on the host:
-- What the image is, against the session image and against a bare-host install
+Running the orchestrator platform (control plane + UI) in the minimal `core`
+container image with the `platform` and `service` OCI overlay addons via
+`lmer platform --container`:
+- What each artifact holds (`Containerfile` `--target core` vs `base`, and
+  `Containerfile.addons` `--target platform` + `--target service`)
 - The path-identity invariant (`$HOME/.lmer` mounted at the identical absolute
   path) and exactly what a renamed mount breaks
 - What to mount, including the credential paths that live outside `~/.lmer`
@@ -90,8 +92,8 @@ built from `Dockerfile.platform`, instead of installing it on the host:
   re-attach limitation that is still open
 - Spike runbook: build, run, spawn, restart, and the predictions to confirm
 
-**Best for**: Deploying the platform as a pull rather than a Node build, and
-walking the container-platform spike.
+**Best for**: Running the platform as a pull/overlay rather than a bare-host
+install + Node build, and walking the container-platform spike.
 
 ---
 

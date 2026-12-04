@@ -23,26 +23,32 @@ from .runtime import ambient_container_user, is_root_container_user
 
 DEFAULT_IMAGE = "lmer"
 DEFAULT_REGISTRY = "ghcr.io/lmer2/lmer"
-IMAGE_VARIANTS = ("base", "dev", "browser")
+SESSION_IMAGE_VARIANTS = ("base", "dev", "browser")
+IMAGE_VARIANTS = ("core", *SESSION_IMAGE_VARIANTS)
 DEFAULT_VARIANT = "base"
 VARIANT_ENV = "LMER_IMAGE_VARIANT"
 
 
 class UnknownVariantError(ValueError):
-    """Raised when an image variant name is not in :data:`IMAGE_VARIANTS`."""
+    """Raised when an image variant name is not in the allowed variant set."""
 
-    def __init__(self, name: str):
-        known = ", ".join(IMAGE_VARIANTS)
+    def __init__(self, name: str, allowed: tuple[str, ...] = IMAGE_VARIANTS):
+        known = ", ".join(allowed)
         super().__init__(f"Unknown image variant {name!r} (expected one of: {known})")
         self.name = name
 
 
-def resolve_variant(explicit: str | None = None) -> str:
-    """Resolve image variant: ``--variant`` flag > ``LMER_IMAGE_VARIANT`` > ``base``."""
+def resolve_variant(explicit: str | None = None, *, session_only: bool = False) -> str:
+    """Resolve image variant: ``--variant`` flag > ``LMER_IMAGE_VARIANT`` > ``base``.
+
+    When *session_only* is True, only session-capable variants
+    (:data:`SESSION_IMAGE_VARIANTS`) are accepted (``core`` is rejected).
+    """
+    allowed = SESSION_IMAGE_VARIANTS if session_only else IMAGE_VARIANTS
     raw = explicit if explicit is not None else os.environ.get(VARIANT_ENV, "")
     variant = raw.strip().lower() or DEFAULT_VARIANT
-    if variant not in IMAGE_VARIANTS:
-        raise UnknownVariantError(raw.strip() or variant)
+    if variant not in allowed:
+        raise UnknownVariantError(raw.strip() or variant, allowed=allowed)
     return variant
 
 # Files whose content is baked into the image AND consumed at runtime without
@@ -64,8 +70,29 @@ DEV_IMAGE_BUILD_INPUTS = (
     "agent-files/codex/requirements.toml",
 )
 
+# Inputs baked into the ``core`` image that actually run the containerized
+# platform (no dev bind mounts override /Agents/global inside the platform).
+CORE_IMAGE_BUILD_INPUTS = (
+    "Containerfile",
+    "pyproject.toml",
+    "uv.lock",
+    "src",
+    "taskdef",
+)
 
-def dev_image_input_hash(repo_root: Path) -> str:
+_IGNORED_INPUT_PARTS = ("__pycache__",)
+_IGNORED_INPUT_SUFFIXES = (".pyc", ".pyo")
+
+
+def _skip_hash_entry(rel_path: Path) -> bool:
+    """Ignore Python bytecode and egg-info noise when hashing source directories."""
+    parts = rel_path.parts
+    if any(part in _IGNORED_INPUT_PARTS or part.endswith(".egg-info") for part in parts):
+        return True
+    return rel_path.suffix in _IGNORED_INPUT_SUFFIXES
+
+
+def dev_image_input_hash(repo_root: Path, variant: str = DEFAULT_VARIANT) -> str:
     """Content hash of the declared developer-mode build inputs.
 
     Deterministic for absent/unreadable entries (hashed as a marker) so a
@@ -74,6 +101,11 @@ def dev_image_input_hash(repo_root: Path) -> str:
     absent-marker for it would contribute a constant and never move the
     tag, silently reusing a stale image when the directory's contents
     change (MR !249 review).
+
+    For ``variant == "core"``, hashes :data:`CORE_IMAGE_BUILD_INPUTS` (ignoring
+    bytecode and ``*.egg-info`` metadata) so ``lmer_platform``/``lmer_cli``
+    code or taskdef changes refresh the platform runtime image without bumping
+    session image tags.
     """
     h = hashlib.sha256()
 
@@ -82,7 +114,11 @@ def dev_image_input_hash(repo_root: Path) -> str:
         h.update(b"\0")
         try:
             if path.is_dir():
-                for sub in sorted(p for p in path.rglob("*") if p.is_file()):
+                for sub in sorted(
+                    p
+                    for p in path.rglob("*")
+                    if p.is_file() and not _skip_hash_entry(p.relative_to(path))
+                ):
                     add(f"{rel}/{sub.relative_to(path)}", sub)
             else:
                 h.update(path.read_bytes())
@@ -90,7 +126,8 @@ def dev_image_input_hash(repo_root: Path) -> str:
             h.update(b"<absent>")
         h.update(b"\0")
 
-    for rel in DEV_IMAGE_BUILD_INPUTS:
+    inputs = CORE_IMAGE_BUILD_INPUTS if variant == "core" else DEV_IMAGE_BUILD_INPUTS
+    for rel in inputs:
         add(rel, repo_root / rel)
     return h.hexdigest()[:12]
 
@@ -221,6 +258,33 @@ def _image_tag_for_version(version: str) -> str:
     return match.group(1) if match else version
 
 
+def resolve_installed_image_tag() -> str | None:
+    """Resolve the image tag for an installed ``lmer`` package (no variant suffix).
+
+    Shared by :func:`resolve_image_tag` (``core`` / session images) and
+    :func:`lmer_cli.addons.resolve_addon_tag` (versioned ``platform`` addon)
+    so both pin the exact same PEP 610 commit or PEP 440 version tag.
+    """
+    try:
+        dist = importlib.metadata.distribution("lmer")
+        raw = dist.read_text("direct_url.json")
+        if raw:
+            data = json.loads(raw)
+            commit = data.get("vcs_info", {}).get("commit_id", "")
+            if commit:
+                return commit[:7]
+    except Exception:
+        pass
+
+    try:
+        version = importlib.metadata.version("lmer")
+        return _image_tag_for_version(version)
+    except Exception:
+        pass
+
+    return None
+
+
 def resolve_image_tag(repo_root: Path | None, variant: str = DEFAULT_VARIANT) -> str | None:
     """Derive a versioned image name based on install method and variant.
 
@@ -249,7 +313,7 @@ def resolve_image_tag(repo_root: Path | None, variant: str = DEFAULT_VARIANT) ->
         and (repo_root / ".git").exists()
         and (repo_root / "Containerfile").exists()
     ):
-        return f"{DEFAULT_IMAGE}:dev-{dev_image_input_hash(repo_root)}{suffix}"
+        return f"{DEFAULT_IMAGE}:dev-{dev_image_input_hash(repo_root, variant=target_variant)}{suffix}"
 
     # 2. Developer mode without a Containerfile: git short SHA
     if repo_root is not None and (repo_root / ".git").exists():
@@ -266,24 +330,10 @@ def resolve_image_tag(repo_root: Path | None, variant: str = DEFAULT_VARIANT) ->
         except (subprocess.TimeoutExpired, FileNotFoundError):
             pass
 
-    # 3. Git install: PEP 610 direct_url.json has commit SHA
-    try:
-        dist = importlib.metadata.distribution("lmer")
-        raw = dist.read_text("direct_url.json")
-        if raw:
-            data = json.loads(raw)
-            commit = data.get("vcs_info", {}).get("commit_id", "")
-            if commit:
-                return f"{DEFAULT_IMAGE}:{commit[:7]}{suffix}"
-    except Exception:
-        pass
-
-    # 4. Version from package metadata (PyPI install)
-    try:
-        version = importlib.metadata.version("lmer")
-        return f"{DEFAULT_IMAGE}:{_image_tag_for_version(version)}{suffix}"
-    except Exception:
-        pass
+    # 3 & 4. Installed package (PEP 610 direct_url.json commit, or PyPI / next-release version).
+    installed_tag = resolve_installed_image_tag()
+    if installed_tag:
+        return f"{DEFAULT_IMAGE}:{installed_tag}{suffix}"
 
     # No fallback — caller must handle None
     return None

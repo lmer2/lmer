@@ -207,6 +207,41 @@ class TestDetectInstallMode:
         with patch("lmer_cli.runtime.detect_install_mode", return_value=InstallMode.INSTALLED):
             assert repo_root_path() is None
 
+    def test_env_override_forces_installed_or_developer_and_warns_on_bogus(self, monkeypatch):
+        """LMER_INSTALL_MODE=installed forces INSTALLED even inside a checkout."""
+        monkeypatch.setenv("LMER_INSTALL_MODE", " INSTALLED ")
+        assert detect_install_mode() == InstallMode.INSTALLED
+        assert repo_root_path() is None
+
+        monkeypatch.setenv("LMER_INSTALL_MODE", "developer")
+        assert detect_install_mode() == InstallMode.DEVELOPER
+        assert repo_root_path() is not None
+
+        with patch("lmer_cli.runtime.warning") as mock_warn:
+            monkeypatch.setenv("LMER_INSTALL_MODE", "bogus")
+            assert detect_install_mode() == InstallMode.DEVELOPER
+            mock_warn.assert_called_once()
+
+    def test_install_mode_env_is_stripped_from_spawned_sessions(self, tmp_path, monkeypatch):
+        from tests.test_lmer_cli_slack_target import _make_main_mocks
+        from lmer_cli import cli
+
+        captured_env: dict = {}
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("LMER_PUSH_ALLOW_LIST", raising=False)
+        with patch.dict(
+            os.environ,
+            {
+                "LMER_IMAGE": "lmer-test-image:latest",
+                "LMER_WORK_REPO": "https://github.com/owner/work.git",
+                "LMER_INSTALL_MODE": "installed",
+            },
+        ):
+            with _make_main_mocks(captured_env=captured_env):
+                rc = cli.main(["develop", "https://github.com/owner/repo.git"])
+        assert rc == 0
+        assert captured_env.get("LMER_INSTALL_MODE") is None
+
 
 class TestRepoRootPath:
     """Test repository root path detection"""
