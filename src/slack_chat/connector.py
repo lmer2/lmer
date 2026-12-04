@@ -958,7 +958,14 @@ class SlackConnector(ConnectorLifecycle):
             if exc.code == BUDGET_WAIT_CANCELLED and self._stop.is_set():
                 return  # stopping, not failing
             raise
-        if watch is not None and watch.missed(self._polled_humans):
+        try:
+            missed = watch is not None and watch.missed(self._polled_humans)
+        except Exception as exc:
+            # The poll has delivered: a miss that cannot be recorded is not a failed poll.
+            logger.warning("slack_push_miss_record_failed channel=%s error=%s",
+                           self.config.channel, type(exc).__name__)
+            missed = False
+        if missed:
             logger.warning(
                 "slack_push_missed channel=%s: a reply arrived that Socket Mode did not push; "
                 "the channel polls until a pushed reply arrives again", self.config.channel,

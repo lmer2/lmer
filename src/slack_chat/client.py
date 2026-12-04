@@ -37,8 +37,10 @@ MAX_SECTION_CHARS = 3000
 _FENCE = "```"
 #: Room kept in each piece to close a code fence it leaves open.
 _FENCE_ROOM = len(_FENCE) + 1
-#: What a section cut must not split: a link, an entity, a backtick run.
-_UNCUTTABLE = re.compile(r"<[^<>\n]*>|&#?\w+;|`+")
+#: What a section cut must not split: a link, an entity, an inline code span, a backtick run.
+#: A span starts and ends on a non-space, so a stray backtick earlier on the
+#: line (``it`s``) does not pair with the next span's opening one.
+_UNCUTTABLE = re.compile(r"<[^<>\n]*>|&#?\w+;|`[^\s`](?:[^`\n]*[^\s`])?`|`+")
 # files.completeUploadExternal's documented errors that refuse the request; the
 # share step also takes verified_rejection's. Left out: internal_error and
 # fatal_error ("part of the operation may have succeeded"), the temporary ones,
@@ -85,8 +87,9 @@ def recent_calls(endpoint: str, window: float = CALL_WINDOW_SECONDS) -> int:
 
 def _cut_at(line: str, limit: int) -> int:
     """Where to cut an over-long *line*: never inside a ``<url|label>``, an
-    ``&amp;`` or a run of backticks, which a cut would leave as raw characters
-    or as a fence nobody opened. Only a span longer than a whole piece is cut."""
+    ``&amp;``, an inline code span or a run of backticks, which a cut would
+    leave as raw characters or as a fence nobody opened. Only a span longer
+    than a whole piece is cut."""
     spans = [match.span() for match in _UNCUTTABLE.finditer(line)]
     cut = limit
     while True:

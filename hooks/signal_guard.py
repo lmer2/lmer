@@ -104,7 +104,8 @@ PUSH_RESULTS_DIR_ENV = "LMER_GATE_PUSH_RESULTS_DIR"
 PUSH_RESULTS_DEFAULT_DIR = "/tmp/lmer-gate-push"
 PUSH_RESULT_FILE_TEMPLATE = "{session}.jsonl"
 PUSH_PUSHED = "pushed"
-PUSH_RESULTS = (PUSH_PUSHED, "blocked", "failed")
+PUSH_BLOCKED = "blocked"
+PUSH_RESULTS = (PUSH_PUSHED, PUSH_BLOCKED, "failed")
 
 # Session-scoped marker: which milestones this session was already nudged
 # about, how many nudges it has spent, and the signal id that was newest the
@@ -593,13 +594,16 @@ def _same_target(later: dict, record: dict) -> bool:
     """Whether *later* is a push to the destination *record* tried.
 
     The destination is the ref plus the push URLs (``dest``): the remote
-    name alone means something else in another checkout. Without both URL
-    sets the remote name is all there is; without a ref, any ref matches.
+    name alone means something else in another checkout. Without *record*'s
+    URLs the remote name is all there is; without its ref, any ref matches.
+    A later record without ``dest`` (refused before the URLs resolved)
+    cannot show it reached *record*'s URLs, so it never matches one that has
+    them.
     """
     if record.get("ref") and later.get("ref") != record.get("ref"):
         return False
-    if record.get("dest") and later.get("dest"):
-        return later["dest"] == record["dest"]
+    if record.get("dest"):
+        return later.get("dest") == record["dest"]
     return later.get("remote") == record.get("remote")
 
 
@@ -609,20 +613,26 @@ def open_push_records(records: list[dict], signal_times: list) -> list[dict]:
     A ``pushed`` record is accounted for by any later signal. A ``blocked``
     or ``failed`` one only by a later record for the same target: a signal
     cannot clear it, because its text may well say "pushed". A later
-    ``pushed`` record clears it and a later refusal replaces it, so retries
-    owe one reminder, not one each. A signal time of ``None`` cannot be
-    placed, so it accounts for nothing.
+    ``pushed`` record clears it and a later ``failed`` one replaces it, so
+    retries owe one reminder, not one each. A later ``blocked`` one replaces
+    only a ``blocked`` one: a refusal pushed nothing, so it leaves open
+    whether an earlier ``failed`` push landed. A signal time of ``None``
+    cannot be placed, so it accounts for nothing.
     """
     def at(record):
         return parse_timestamp(record["ts"])
+
+    def supersedes(later, record):
+        if later["result"] == PUSH_BLOCKED and record["result"] != PUSH_BLOCKED:
+            return False
+        return at(later) > at(record) and _same_target(later, record)
 
     open_records = []
     for record in records:
         if record["result"] == PUSH_PUSHED:
             if any(t is not None and t > at(record) for t in signal_times):
                 continue
-        elif any(at(other) > at(record) and _same_target(other, record)
-                 for other in records):
+        elif any(supersedes(other, record) for other in records):
             continue
         open_records.append(record)
     return sorted(open_records, key=at)
@@ -1177,6 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
     push_outcome = None
     ends_signalled = False
     has_signal = False
+    signal_coverable = []
     transcript_path = payload.get("transcript_path")
     if isinstance(transcript_path, str) and transcript_path.strip():
         try:
@@ -1187,11 +1198,18 @@ def main(argv: list[str] | None = None) -> int:
                 walk["pending"], walk["pending_at"], pushes, keys)
             ends_signalled = walk["ends_signalled"] and not pushes
             has_signal = walk["has_signal"]
+            # What a channel-dir signal accounts for: everything a signal can
+            # clear, i.e. not a blocked or failed push.
+            signal_coverable = [push_milestone(r)[1] for r in pushes
+                                if r["result"] == PUSH_PUSHED]
+            if walk["pending"]:
+                signal_coverable.append(walk["pending"][1])
         except Exception:
             transcript_milestone = None
             push_outcome = None
             ends_signalled = False
             has_signal = False
+            signal_coverable = []
 
     # Facts side: corroboration for milestones the patterns cannot see (a run
     # completed through a wrapper, a resumed session). Only worth a subprocess
@@ -1238,7 +1256,15 @@ def main(argv: list[str] | None = None) -> int:
 
     # Bookkeeping BEFORE blocking: a nudge whose marker cannot be recorded
     # would repeat on every stop, so it is dropped instead (fail open).
-    if not record(keys + [verdict["key"]], nudges + 1):
+    #
+    # A new channel-dir signal that could not silence this nudge (a push that
+    # did not push) still covered what a signal can clear. record() moves the
+    # baseline past it, so unless those keys are accounted now, the next stop
+    # reminds about work the signal already reported.
+    accounted = keys + [verdict["key"]]
+    if signal_seen and not has_signal:
+        accounted += [k for k in signal_coverable if k not in accounted]
+    if not record(accounted, nudges + 1):
         return 0
 
     json.dump({"decision": "block", "reason": verdict["reason"]}, sys.stdout)

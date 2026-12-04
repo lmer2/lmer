@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lmer_cli import connector_lifecycle, thread_access, thread_posts
+from lmer_cli import comms, connector_lifecycle, thread_access, thread_posts
 from lmer_cli.connector_delivery import RecoveryRequired
 from lmer_cli.connector_recovery import Recovery
 from lmer_cli.thread_access import (
@@ -275,6 +275,25 @@ class TestSpeakerLine:
             "📎 `data.csv` withheld: Slack refused the upload (restricted_action)\nSent by run-a",
         ]
         assert rig.connector._state.data["pending"] is None, "the record finished"
+
+    @pytest.mark.parametrize("refused_share", [False, True], ids=["before-upload", "refused-share"])
+    def test_a_relayed_records_withheld_note_names_nobody(self, rig, store, speaker, refused_share):
+        """The note is about the relayed record's file, so it is signed as the
+        record is: by nobody here."""
+        if refused_share:
+            (store / "data.csv").write_bytes(b"a,b\n")
+
+            def refuse(*args, **kwargs):
+                raise SlackError("Slack API error: restricted_action", code="restricted_action")
+
+            rig.slack.complete_upload = refuse
+        rig.log.append(kind="message", text="see", source=comms.Source(comms.CHANNEL_UBER),
+                       attachments=[_item("data.csv")])
+        rig.connector._outbound_once()
+        notes = [text for text in _texts(rig) if "withheld" in text]
+        assert len(notes) == 1 and notes[0].startswith("📎 `data.csv` withheld: ")
+        assert not any("Sent by" in text for text in _texts(rig))
+        assert bool(rig.slack.uploads) == refused_share
 
 
 class TestPostThread:

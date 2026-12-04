@@ -177,6 +177,18 @@ def test_a_refused_lease_ends_with_blocked(push, capsys):
     assert "dest" not in record
 
 
+@pytest.mark.parametrize("dest", ["feature", "refs/tags/v1"])
+def test_a_refused_lease_with_a_malformed_dest_records_no_ref(push, capsys, dest):
+    # Not the ref a retry would push, so it must not pin the record to one:
+    # without a ref, the next push to this remote clears it.
+    rc = push.module.gate_push(force_with_lease=(dest, "a" * 40))
+
+    assert rc == 1
+    assert _last_line(capsys).startswith("GATE-PUSH: BLOCKED (Force push blocked.")
+    record = _assert_one_record(push, "blocked", 1)
+    assert record.get("ref") is None
+
+
 def test_an_approved_lease_clears_the_refused_one(push, capsys, monkeypatch):
     remote_head = push.head
     git(push.source, "push", "origin", "HEAD:refs/heads/feature")

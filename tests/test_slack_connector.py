@@ -1636,10 +1636,11 @@ class TestPushHints:
         """Through the wait itself: no hint, a slow interval, and the safety poll still reads."""
         monkeypatch.setattr(push, "SAFETY_POLL_SECONDS", HANDOFF)
         self._watch(rig)
-        self._slow(rig)
-        self._pushing()
+        self._slow(rig, HANDOFF + JOIN + 1)  # past the bound below: a fallback to the interval fails it
+        publisher, _ = self._pushing()
         rig.connector._inbound_once()
         rig.slack.human_says("never pushed")
+        publisher.heartbeat()  # as the daemon does: a slow run must not let push go stale
         assert HANDOFF <= self._timed_wait(rig.connector) < HANDOFF + JOIN
         rig.connector._inbound_once()
         assert self._texts(rig).count("never pushed") == 1
@@ -1651,10 +1652,12 @@ class TestPushHints:
         fresh._ensure_ready()
         return fresh
 
-    def test_a_hint_written_before_a_restart_that_beat_the_poll_delivers_once(self, rig):
+    def test_a_hint_written_before_a_restart_that_beat_the_poll_delivers_once(self, rig, monkeypatch):
         """G4: the connector dies between the hint and its read; its successor reads it, once."""
+        # Both past the bound below: only the hint can explain a prompt read.
+        monkeypatch.setattr(push, "SAFETY_POLL_SECONDS", JOIN + 1)
         self._watch(rig)
-        self._slow(rig)
+        self._slow(rig, JOIN + 1)
         publisher, _ = self._pushing()
         original = rig.connector
         original._inbound_once()
@@ -1662,6 +1665,10 @@ class TestPushHints:
         assert publisher.thread_event("C1", self.THREAD, ts)
         fresh = self._restart(rig, original)
         try:
+            watch = fresh._push_watch()
+            # A fresh watch has handled no nudge, so the connect nudge alone would make it due.
+            watch._handled_nudge = push._activity(watch.directory)["nudge"]
+            publisher.heartbeat()  # as the daemon does: the drain must not let push go stale
             assert fresh._cursor_ts < ts, "nobody read it before the restart"
             assert self._timed_wait(fresh) < JOIN
             fresh._inbound_once()
@@ -1743,6 +1750,28 @@ class TestPushHints:
         assert not watch.live()
         publisher.thread_event("C1", self.THREAD, f"{time.time():.6f}")
         assert watch.live(), "the next pushed reply re-arms the channel at once"
+
+    def test_an_unwritable_miss_record_is_not_a_failed_poll(self, rig, monkeypatch, caplog):
+        """The reply is delivered and the cursor saved before the miss is recorded."""
+        watch = self._watch(rig)
+        watch._started_at -= 60
+        self._pushing()
+        rig.connector._inbound_once()
+        original = push._write
+
+        def unwritable(path, value):
+            if path.name.endswith(".missed.json"):
+                raise PermissionError("read-only")
+            return original(path, value)
+
+        monkeypatch.setattr(push, "_write", unwritable)
+        rig.slack.human_says("pushed by nobody", ts=f"{time.time() - 30:.6f}")
+        caplog.set_level("WARNING")
+        rig.connector._inbound_once()
+        assert "slack_push_miss_record_failed channel=C1 error=PermissionError" in caplog.text
+        assert self._texts(rig).count("pushed by nobody") == 1
+        rig.connector._inbound_once()
+        assert self._texts(rig).count("pushed by nobody") == 1, "the cursor moved past it"
 
     def test_a_stopped_daemon_drops_every_channel_to_polling(self, rig):
         watch = self._watch(rig)

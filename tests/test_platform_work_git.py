@@ -18,6 +18,8 @@ import sys
 import tempfile
 import threading
 import time
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +27,7 @@ import pytest
 
 from lmer_cli import local_work_repo as lwr
 from lmer_platform import daemon, work_git
+from tests.timing_budgets import QUIET, TEARDOWN_BOUND, outlast
 from work_repo import git_ops
 
 BRIDGE = Path(__file__).resolve().parent.parent / "libexec" / "lmer-work-git"
@@ -167,6 +170,19 @@ def test_the_server_forces_its_settings_on_a_repo_that_lacks_them(repo, platform
         srv.stop()
 
 
+def test_the_default_branch_cannot_be_deleted_whatever_the_repo_says(repo, platform_dir, tmp_path):
+    _git("--git-dir", str(repo), "config", "receive.denyDeleteCurrent", "ignore")
+    srv = work_git.WorkGitServer(repo, platform_dir).start()
+    try:
+        clone = _clone(srv, tmp_path / "w")
+        _commit(clone, "first.md")
+        _git("push", "-q", "origin", "HEAD:main", cwd=clone)
+        assert _git("push", "origin", ":main", cwd=clone, check=False).returncode != 0
+    finally:
+        srv.stop()
+    assert _subjects(repo) == ["first.md"]
+
+
 def test_a_session_cannot_rewrite_the_history_of_main(server, repo, tmp_path):
     clone = _clone(server, tmp_path / "w")
     _commit(clone, "first.md")
@@ -283,6 +299,38 @@ def test_a_busy_server_tells_git_why(repo, platform_dir, tmp_path, monkeypatch):
     assert "remote error: the platform's git server is busy" in listed.stderr, listed.stderr
 
 
+def test_a_service_that_cannot_start_tells_git_why(server, monkeypatch):
+    real = subprocess.Popen
+
+    def popen(args, *rest, **kwargs):
+        # Only the service's guard fails; the test's own git still runs.
+        if str(work_git._GUARD) in args:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real(args, *rest, **kwargs)
+
+    monkeypatch.setattr(work_git.subprocess, "Popen", popen)
+    listed = _git("-c", "protocol.ext.allow=always", "ls-remote", _url(server), check=False)
+    assert listed.returncode != 0
+    expected = work_git.START_FAILED_MESSAGE.format(service="git-upload-pack")
+    assert f"remote error: {expected}" in listed.stderr, listed.stderr
+
+
+def test_the_guard_tells_git_when_its_service_cannot_start():
+    read_end, write_end = os.pipe()
+    try:
+        ran = subprocess.run(
+            [sys.executable, "-I", str(work_git._GUARD), str(read_end), "lmer-no-such-service"],
+            pass_fds=(read_end,), capture_output=True, timeout=WAIT_SECONDS,
+        )
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    assert ran.returncode != 0
+    out = ran.stdout
+    assert int(out[:4], 16) == len(out) and out[4:].startswith(b"ERR "), (out, ran.stderr)
+    assert b"could not start lmer-no-such-service" in out
+
+
 def test_the_served_record_is_beside_the_socket_dir_not_in_it(server, repo, platform_dir):
     assert lwr.served_repo(platform_dir) == repo
     assert sorted(p.name for p in server.directory.iterdir()) == [lwr.SOCKET_NAME]
@@ -297,6 +345,25 @@ def test_stop_removes_the_socket_and_the_record(repo, platform_dir):
     assert not srv.path.exists()
     assert lwr.served_repo(platform_dir) is None
     assert "lmer platform run" in lwr.serving_problem(repo, platform_dir)
+
+
+def test_stop_cuts_short_a_connection_still_in_its_service_line(repo, platform_dir, monkeypatch):
+    # Longer than the bound below, so waiting the header out fails the test.
+    monkeypatch.setattr(work_git, "HEADER_TIMEOUT_SECONDS", outlast(TEARDOWN_BOUND))
+    srv = work_git.WorkGitServer(repo, platform_dir).start()
+    silent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        silent.connect(str(srv.path))
+        assert _wait_for(lambda: srv._workers), "the connection was never accepted"
+        workers = list(srv._workers)
+        started = time.monotonic()
+        srv.stop()
+        took = time.monotonic() - started
+    finally:
+        silent.close()
+        srv.stop()
+    assert took < TEARDOWN_BOUND, took
+    assert not any(worker.is_alive() for worker in workers)
 
 
 def test_a_second_server_on_the_same_socket_is_refused(server, repo, platform_dir):
@@ -415,6 +482,41 @@ def test_the_cap_ends_a_stalled_push_with_every_process_it_started(server, repo,
     finally:
         conn.close()
     assert slots.at_release == [[]], "a slot was freed while the service's processes ran"
+
+
+def test_a_leader_that_outlives_its_kill_is_awaited_without_the_lock(server, monkeypatch):
+    monkeypatch.setattr(work_git, "CONNECTION_MAX_SECONDS", 0)
+    monkeypatch.setattr(work_git, "GROUP_EXIT_SECONDS", 0)
+    # Stands for a leader stuck in the kernel past SIGKILL: nothing ends it
+    # until the client hangs up.
+    monkeypatch.setattr(work_git._Service, "end", lambda self: None)
+    checked = threading.Event()
+    real = work_git._group_running
+
+    def group_running(pgid):
+        checked.set()
+        return real(pgid)
+
+    monkeypatch.setattr(work_git, "_group_running", group_running)
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.settimeout(WAIT_SECONDS)
+    try:
+        conn.connect(str(server.path))
+        conn.sendall(b"git-upload-pack\n")
+        _read_pkt_lines(conn)
+        assert checked.wait(WAIT_SECONDS), "the service was never ended"
+        (pid,) = list(server._services)
+        # Time for the service's thread to reach its wait for the leader; the
+        # lock is not held during that wait, so there is no state to poll.
+        time.sleep(QUIET)
+        assert server._lock.acquire(timeout=TEARDOWN_BOUND), "the lock is held while the leader is awaited"
+        try:
+            assert not work_git._exited(pid)
+        finally:
+            server._lock.release()
+    finally:
+        conn.close()
+    assert _wait_for(lambda: not server._services), "the leader was never reaped"
 
 
 def test_stop_ends_a_push_in_progress_with_every_process_it_started(repo, platform_dir):
@@ -621,10 +723,44 @@ def test_a_busy_refusal_reaches_git_as_one_line(repo, platform_dir, monkeypatch)
         assert listed.stderr == f"fatal: remote error: {work_git.BUSY_MESSAGE}\n", listed.stderr
 
 
-def _load_bridge():
-    from importlib.machinery import SourceFileLoader
-    from importlib.util import module_from_spec, spec_from_loader
+class _Flood:
+    """A refused client that never stops writing: every read finds more.
 
+    Stands in for a socket because, measured here, neither a writer thread nor
+    a `yes` process kept the unbounded drain reading for more than a few ms.
+    """
+
+    def __init__(self):
+        self.flooding = True
+        self.closed = False
+
+    def shutdown(self, how):
+        pass
+
+    def setblocking(self, flag):
+        pass
+
+    def recv(self, size):
+        return b"x" * size if self.flooding else b""
+
+    def close(self):
+        self.closed = True
+
+
+def test_a_refused_client_that_keeps_writing_does_not_hold_the_accept_thread():
+    flood = _Flood()
+    drain = threading.Thread(target=work_git._close_refused, args=(flood,), daemon=True)
+    try:
+        drain.start()
+        drain.join(TEARDOWN_BOUND)
+        assert not drain.is_alive(), "the drain kept reading a client that never stops"
+        assert flood.closed
+    finally:
+        flood.flooding = False
+        drain.join(TEARDOWN_BOUND)
+
+
+def _load_bridge():
     loader = SourceFileLoader("lmer_work_git_bridge", str(BRIDGE))
     module = module_from_spec(spec_from_loader(loader.name, loader))
     loader.exec_module(module)

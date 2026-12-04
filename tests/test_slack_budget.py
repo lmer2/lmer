@@ -134,6 +134,19 @@ def test_an_unreadable_record_starts_empty(tmp_path):
     assert reader.try_take() == 0 and reader.try_take() == 0 and reader.try_take() > 0
 
 
+def test_an_unreadable_record_is_logged_once_per_process(tmp_path, monkeypatch, caplog):
+    """A missing record is a fresh host, not a failure; a corrupt one is said once."""
+    monkeypatch.setattr(budget, "_unreadable", False, raising=False)
+    caplog.set_level("WARNING")
+    reader = budget_for(tmp_path, Clock())
+    assert reader.try_take() == 0
+    assert "slack_budget_unreadable" not in caplog.text
+    for _ in range(2):
+        reader.path.write_text("{not json")
+        assert reader.try_take() == 0
+    assert caplog.text.count("slack_budget_unreadable error=JSONDecodeError") == 1
+
+
 @pytest.mark.parametrize("text", [
     "[" * 100_000 + "]" * 100_000,
     '{"calls": {"foreground": [1' + "0" * 400 + "]}}",

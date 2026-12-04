@@ -2931,7 +2931,13 @@ def create_app(
         # to have applied nothing; past it, a spawn or a create may have.
         code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
         if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            raise exc
+            if not request.url.path.startswith("/api/time/"):
+                raise exc
+            # The time bar shows detail.message; a bare 500 left it "HTTP 500".
+            logger.error("platform_time_store_error path=%s", request.url.path, exc_info=exc)
+            return JSONResponse(status_code=500, content={"detail": {
+                "code": "time_store_error",
+                "message": f"The time-tracking store failed: {exc}"}})
         state = request.state
         unapplied = getattr(state, "binding_entered", False) and not getattr(
             state, "binding_done", False)
@@ -7112,12 +7118,15 @@ def create_app(
     def _task_run(body: dict) -> dict:
         """*body* with its ``run`` as the canonical key of a run tracked in this
         project; a run that is not refuses the filing, so the filer finds out (#753)."""
-        if not isinstance(body, dict) or not body.get("run"):
+        if not isinstance(body, dict) or body.get("run") is None:
             return body
         key = operator_tasks.run_key(body["run"])
-        if not projects.enabled():
+        if key is None or not projects.enabled():
             return {**body, "run": key}
         canonical = timetrack_runs.resolve_key(key)
+        if canonical is None and len(timetrack_runs.slug_matches(key)) > 1:
+            raise operator_tasks.TaskError(
+                f"run {key} is ambiguous: more than one execution has that slug; name the uid")
         home = projects.run_home(canonical) if canonical else None
         if not home or home["project_id"] != project_scope.current():
             raise operator_tasks.TaskError(f"run {key} is not tracked in this project")

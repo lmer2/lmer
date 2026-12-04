@@ -23,7 +23,6 @@ __all__ = [
     "is_matrix_room", "matrix_to_link", "thread_tag", "thread_ref", "split_thread_ref",
 ]
 
-_ROOM_RE = re.compile(r"^[!#][^/\s]+:[^/\s]+$")
 _EVENT_RE = re.compile(r"^\$[^/\s?#]+$")
 _TAGGED_REF_RE = re.compile(r"^([0-9a-f]{16}):(\$.+)$")
 
@@ -36,6 +35,22 @@ class MatrixThread:
     @property
     def room_is_alias(self) -> bool:
         return self.room.startswith("#")
+
+
+def _is_room(value: str) -> bool:
+    """A sigil, then ``<a>:<b>`` with neither part empty, ``/`` or whitespace.
+
+    Both parts may hold ``:`` (``!a:b:8448``), so any colon that is neither
+    first nor last after the sigil splits them. Checked by hand because the
+    regex form of the same rule backtracks quadratically (#710). Unlike that
+    regex's ``$``, a trailing newline is refused.
+    """
+    if value[:1] not in ("!", "#"):
+        return False
+    rest = value[1:]
+    if "/" in rest or any(ch.isspace() for ch in rest):
+        return False
+    return ":" in rest[1:-1]
 
 
 def _fragment_parts(url: str) -> Optional[list]:
@@ -62,7 +77,7 @@ def parse_matrix_permalink(url: str) -> Optional[MatrixThread]:
     if not parts or len(parts) != 2:
         return None
     room, event = parts
-    if not _ROOM_RE.match(room) or not _EVENT_RE.match(event):
+    if not _is_room(room) or not _EVENT_RE.match(event):
         return None
     return MatrixThread(room=room, event_id=event)
 
@@ -78,7 +93,7 @@ def is_matrix_room(value: object) -> bool:
     (issue #429) and naming one inside a link have to agree about what a room
     is, down to a server name carrying a port.
     """
-    return isinstance(value, str) and bool(_ROOM_RE.match(value.strip()))
+    return isinstance(value, str) and _is_room(value.strip())
 
 
 def matrix_to_link(room_id: str, event_id: str) -> str:

@@ -88,15 +88,21 @@ def resolve_key(key: str) -> Optional[str]:
     found = _tracked(ref)
     if found is not None:
         return found[0]
+    matches = slug_matches(key)
+    return matches[0] if len(matches) == 1 else None
+
+
+def slug_matches(key: str) -> list:
+    """Keys of the tracked runs whose slug spelling is *key*: more than one
+    means the slug is shared by several executions and only a uid names one."""
     prefix, _, slug = key.rpartition("/")
     try:
         index = runs.load_index()
     except Exception as exc:
         logger.info("platform_time_runs_index_unreadable error=%s", exc)
-        return None
-    matches = [other for other, entry in index.items() if isinstance(entry, dict)
-               and other.rpartition("/")[0] == prefix and entry.get("slug") == slug]
-    return matches[0] if len(matches) == 1 else None
+        return []
+    return [other for other, entry in index.items() if isinstance(entry, dict)
+            and other.rpartition("/")[0] == prefix and entry.get("slug") == slug]
 
 
 def run_keys(ref: SessionRef) -> tuple:

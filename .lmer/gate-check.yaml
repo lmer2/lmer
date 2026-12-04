@@ -34,6 +34,8 @@ tests:
     # hazard and ladder assertions live there, so a prose-only edit to it
     # must run them.
     - tests/test_browser_automation_wiring.py
+    # Copies libexec/claude-runner.sh and its sourced helpers to run a patched runner.
+    - tests/test_claude_trust.py
     - tests/test_codex_usage.py
     - tests/test_commit_guidance.py
     # Reads docs/GATE-FASTPATH.md and docs/LMER-CLI.md.
@@ -120,6 +122,8 @@ tests:
     - tests/test_wave4_migration_and_guards.py
     # Reads the golden INDEX.md files under tests/fixtures/knowledge-index/.
     - tests/test_work_repo_knowledge_index.py
+    # Reads src/work_repo/loggers.py and run_state.py to pin the writers' temp-file naming.
+    - tests/test_workrepo_leak_guard.py
     - tests/test_work_repo_release_run.py
     - tests/test_work_repo_run_state.py
     - tests/test_workrepo_isolation_guard.py

@@ -208,9 +208,14 @@ not count. A `blocked` or `failed` record gets its own reminder that the push
 did not happen, or did not complete. No signal clears it, because the hook
 cannot read what the signal said. Only a later record for the same target (the
 ref plus the push URLs the remote resolved to) does: a `pushed` record clears
-it, a refused one replaces it, so retries owe one reminder. An open not-pushed
+it, a `failed` one replaces it, so retries owe one reminder, and a `blocked`
+one replaces only a `blocked` one. A record without a ref is matched by any
+ref to the same destination. A later record without push URLs (refused before
+they resolved) never matches one that has them; without URLs on the earlier
+record, the remote name decides. An open not-pushed
 record takes the turn's one reminder ahead of any other milestone, and a
-channel-dir signal does not silence it. Each record is reminded at most once,
+channel-dir signal does not silence it, though it still accounts for the
+milestones a signal can clear. Each record is reminded at most once,
 inside the session cap. As a result, a piped or backgrounded push that
 was blocked no longer reads as completed work. A gate-push merely mentioned in
 a brief, a heredoc or a `git add` path is not a push, and `/gate-push` (no

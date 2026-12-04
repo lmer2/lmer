@@ -4,6 +4,7 @@ import contextlib
 import errno
 import inspect
 import os
+import re
 import shutil
 import subprocess
 import textwrap
@@ -279,6 +280,27 @@ def ast_body_lines(fn):
     return [ast.unparse(node) for node in non_doc]
 
 
+# The atomic-write temp names of the run-record writers that run while a suite
+# does (`work log`, `work state set`): `.{name}.{pid}.{thread}.tmp` beside
+# log.yaml, state.yaml or ledger.yaml (work_repo.loggers, work_repo.run_state).
+# One alive at the start snapshot is replaced by the time teardown looks, which
+# read as a "vanished" entry. Untracked lines only, so nothing tracked is hidden.
+_ATOMIC_WRITE_TEMP_RE = re.compile(r"\.(log|state|ledger)\.yaml\.\d+\.\d+\.tmp")
+
+
+def _is_atomic_write_temp(line, root):
+    """Whether a porcelain line is an untracked run-record writer's temp file:
+    the writers' name, beside the record it replaces."""
+    if not line.startswith("?? "):
+        return False
+    path = porcelain_entry_path(line)
+    if path is None:
+        return False
+    parent, _, name = path.rpartition("/")
+    match = _ATOMIC_WRITE_TEMP_RE.fullmatch(name)
+    return bool(match) and (Path(root) / parent / f"{match.group(1)}.yaml").exists()
+
+
 def _work_repo_status_lines(work_repo_path):
     """Snapshot the work repo's git status as a frozenset of porcelain lines.
 
@@ -335,7 +357,9 @@ def _work_repo_status_lines(work_repo_path):
     except Exception:
         return None
     return frozenset(
-        line for line in result.stdout.splitlines() if line.strip()
+        line
+        for line in result.stdout.splitlines()
+        if line.strip() and not _is_atomic_write_temp(line, work_repo_path)
     )
 
 

@@ -63,7 +63,8 @@ repo, with the connection as its input and output.
   complete within 10 seconds. git prints the refusal as `remote error: ...`.
 - The client never names a repo.
 - The platform forces the three settings above on every service it runs,
-  whatever the repo's own config says, and caps a push at 1 GiB
+  whatever the repo's own config says, refuses deleting the default branch
+  (`receive.denyDeleteCurrent`), and caps a push at 1 GiB
   (`receive.maxInputSize`).
 - At most 16 connections are served at once; a 17th is refused with
   `remote error: the platform's git server is busy`.

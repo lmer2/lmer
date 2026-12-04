@@ -215,29 +215,33 @@ class Ingress:
 
         A new session object is a reconnect even if no sample saw the socket
         down: on a refresh Slack asks for, the SDK swaps sessions back to back.
+        An unexpected error turns push off for a heartbeat interval, then it
+        starts over as a reconnect.
         """
-        session, heartbeat_at = None, 0.0
-        try:
-            while True:
-                current = socket.current_session if await socket.is_connected() else None
-                if current is None:
-                    if session is not None:
-                        await self._push_safely("disconnect", publisher.disconnected)
-                elif current is not session:
-                    # Socket Mode has no replay: whatever was said while it was
-                    # down is read now, by every connector once.
-                    nudged = await self._push_safely("connect", publisher.connected)
-                    heartbeat_at = time.monotonic()
-                    logger.info("slack_push_connected nudged=%s", nudged)
-                elif time.monotonic() - heartbeat_at >= push.HEARTBEAT_SECONDS:
-                    await self._push_safely("heartbeat", publisher.heartbeat)
-                    heartbeat_at = time.monotonic()
-                session = current
-                await asyncio.sleep(push.TICK_SECONDS)
-        except Exception as exc:
-            # Mentions do not depend on push: connectors poll, and ingress stays up.
-            logger.warning("slack_push_health_failed error=%s: thread connectors poll", type(exc).__name__)
-            await self._push_safely("disconnect", publisher.disconnected)
+        while True:
+            session, heartbeat_at = None, 0.0
+            try:
+                while True:
+                    current = socket.current_session if await socket.is_connected() else None
+                    if current is None:
+                        if session is not None:
+                            await self._push_safely("disconnect", publisher.disconnected)
+                    elif current is not session:
+                        # Socket Mode has no replay: whatever was said while it was
+                        # down is read now, by every connector once.
+                        nudged = await self._push_safely("connect", publisher.connected)
+                        heartbeat_at = time.monotonic()
+                        logger.info("slack_push_connected nudged=%s", nudged)
+                    elif time.monotonic() - heartbeat_at >= push.HEARTBEAT_SECONDS:
+                        await self._push_safely("heartbeat", publisher.heartbeat)
+                        heartbeat_at = time.monotonic()
+                    session = current
+                    await asyncio.sleep(push.TICK_SECONDS)
+            except Exception as exc:
+                # Mentions do not depend on push: connectors poll, and ingress stays up.
+                logger.warning("slack_push_health_failed error=%s: thread connectors poll", type(exc).__name__)
+                await self._push_safely("disconnect", publisher.disconnected)
+            await asyncio.sleep(push.HEARTBEAT_SECONDS)
 
     async def _slack(self):
         # deferred: import cost — aiohttp (~160 ms) and slack_sdk (~200 ms with it) load only for a Slack ingress

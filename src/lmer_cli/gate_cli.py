@@ -434,9 +434,12 @@ def gate_push(
     push_attempted = False
     sent_sha = None
     pushed = blocked = False
+    # Only a well-formed DEST: a bad one (`main`, a typo) is not the ref a
+    # retry pushes, and a record without a ref is cleared by any later push.
     lease_dest = (
         force_with_lease[0]
         if force_with_lease is not None and len(force_with_lease) == 2
+        and str(force_with_lease[0]).startswith("refs/heads/")
         else None
     )
 

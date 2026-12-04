@@ -16,7 +16,7 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 
-from lmer_platform import api, mute, projects, runs, store
+from lmer_platform import api, mute, projects, runs, store, timetrack
 from lmer_platform import config as cfg
 from lmer_platform import project_context as scope
 from tests.conftest import strip_lmer_env
@@ -166,3 +166,24 @@ def test_another_sqlite_failure_is_still_a_500(fleet, monkeypatch):  # noqa: F81
 
     assert client.post("/api/runs/unmute", json=BODY).status_code == 500
     assert calls == ["run_home"]
+
+
+def test_a_time_store_failure_answers_a_typed_error(fleet, monkeypatch):  # noqa: F811
+    """The time bar shows detail.message; a bare 500 left it saying "HTTP 500"."""
+    projects.migrate()
+    secret = cfg.ensure_secret(fleet)
+    client = TestClient(
+        api.create_app(fleet, secret, state_builder=lambda *_a, **_k: {}),
+        headers={"Authorization": f"Bearer {secret}"},
+        raise_server_exceptions=False,
+    )
+    calls = fail_once(
+        monkeypatch, timetrack, "get_tracker", sqlite3.OperationalError("disk I/O error")
+    )
+
+    reply = client.get("/api/time/status")
+    assert reply.status_code == 500, reply.text
+    detail = reply.json()["detail"]
+    assert detail["code"] == "time_store_error"
+    assert "time-tracking store failed: disk I/O error" in detail["message"]
+    assert calls == ["get_tracker"]

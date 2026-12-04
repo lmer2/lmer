@@ -7,6 +7,7 @@ succeeded, queues one action for the default person on its project; a refusal,
 a read or poll, and every other credential queue nothing.
 """
 import os
+import threading
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -27,6 +28,9 @@ from tests.test_platform_time_api import (  # noqa: F401
     PERSON, T0, client, clock, docs, mirror, platform, tracker,
 )
 from tests.test_project_review_requests import credential
+
+#: Generous: bounds a hold that starts in a fraction of a second on a loaded host.
+HOLD_SECONDS = 10.0
 
 
 @pytest.fixture
@@ -354,3 +358,54 @@ def test_filing_a_task_for_a_run_stores_its_key_and_refuses_one_the_project_does
     refused = client.post("/api/assistant/tasks", headers=ratchet,
                           json={"title": "x", "run": "forge.test/team/app/nothing-here"})
     assert refused.status_code == 400 and "not tracked in this project" in refused.text
+
+
+def test_a_whitespace_run_clears_it_like_an_empty_one(client, docs, platform):
+    projects.reconcile(platform)
+    ratchet = credential(docs)
+    with scope.bound(docs):
+        runs.track("forge.test", "team/app", "fix-14")
+    filed = client.post("/api/assistant/tasks", headers=ratchet,
+                        json={"title": "Merge !14", "run": "forge.test/team/app/fix-14"})
+    assert filed.status_code == 201, filed.text
+    cleared = client.patch(f"/api/assistant/tasks/{filed.json()['id']}", headers=ratchet, json={"run": "   "})
+    assert cleared.status_code == 200, cleared.text
+    assert "run" not in cleared.json()
+    plain = client.post("/api/assistant/tasks", headers=ratchet, json={"title": "Rotate", "run": " "})
+    assert plain.status_code == 201, plain.text
+    assert "run" not in plain.json()
+
+
+def test_a_slug_two_executions_share_is_ambiguous_not_untracked(client, docs, platform):
+    projects.reconcile(platform)
+    ratchet = credential(docs)
+    with scope.bound(docs):
+        runs.track("forge.test", "team/app", "fix-15", uid="0123456789abcdef0123456789abcdef")
+        runs.track("forge.test", "team/app", "fix-15", uid="fedcba9876543210fedcba9876543210")
+    refused = client.post("/api/assistant/tasks", headers=ratchet,
+                          json={"title": "Merge !15", "run": "forge.test/team/app/fix-15"})
+    assert refused.status_code == 400
+    assert "ambiguous" in refused.text and "name the uid" in refused.text
+
+
+def test_a_busy_refusal_never_counts_as_activity(client, activity, docs, monkeypatch):
+    task = _task(docs, "Merge !16")
+    monkeypatch.setattr(projects, "ROUTE_OPERATION_WAIT_SECONDS", 0.2)
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        with projects.operation():
+            entered.set()
+            release.wait(HOLD_SECONDS * 6)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    try:
+        assert entered.wait(HOLD_SECONDS)
+        reply = client.post(f"/api/assistant/tasks/{task['id']}/clear", params={"workspace_id": docs}, json={})
+    finally:
+        release.set()
+        holder.join(HOLD_SECONDS)
+    assert reply.status_code == 503, reply.text
+    assert reply.json()["detail"]["code"] == "project_operation_busy"
+    assert _outcomes(activity) == []

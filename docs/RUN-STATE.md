@@ -426,8 +426,9 @@ exactly one per invocation, at command end:
   passing checks is `outcome: pass` with a non-zero `exit_code`.
 - `push` (gate-push only, issue #706) is the push result record: `result`
   (`pushed` | `blocked` | `failed`), `ref`, `remote`, `dest` (the push URLs,
-  once resolved), `sha` when pushed, `detail`, `exit_code`, `ts`. It answers "did anything leave the machine",
-  which `outcome` cannot. See [GATE-PUSH.md](./GATE-PUSH.md).
+  once resolved), `sha` when pushed, `detail`, `exit_code`, `ts`. It
+  answers "did anything leave the machine", which `outcome` cannot. See
+  [GATE-PUSH.md](./GATE-PUSH.md).
 - `summary` is a best-effort parse of the run (the test runner's tail line
   on pass, the failed check names on fail); absent when unparseable —
   never fabricated. A `bypass` receipt carries no summary (nothing ran).

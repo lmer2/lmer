@@ -25,8 +25,8 @@ else
     echo "⚠️  No .claude.json found"
 fi
 
-# claude_add_dir_chain / claude_pretrust_workspace (#415, #716). The legacy
-# image-baked copy (/home/developer/claude-runner.sh) has no sibling helper.
+# claude_add_dir_chain / claude_pretrust_workspace (#415, #716). Guarded so a
+# runner copied without its siblings still launches claude.
 CLAUDE_TRUST_HELPER="$(dirname "$0")/claude-trust.sh"
 if [ -f "$CLAUDE_TRUST_HELPER" ]; then
     # shellcheck source=./claude-trust.sh
@@ -125,8 +125,9 @@ exit(0 if data.get('project', {}).get('name') in ('lmer', 'lmer-cli') else 1)
     fi
 fi
 
-# Folders claude gets with --add-dir. The roots are hardcoded here and only
-# here; claude_add_dir_chain takes them as parameters so tests can reach every
+# Folders claude gets with --add-dir. The roots are hardcoded here (the
+# self-dev block above hardcodes the same two for its agent-files source);
+# claude_add_dir_chain takes them as parameters so tests can reach every
 # branch.
 LMER_GLOBAL_DIR="${LMER_GLOBAL_DIR:-/home/developer/.lmer}"
 ADD_DIRS=()
@@ -134,9 +135,10 @@ ADD_DIR_BRANCH="none"
 if declare -F claude_add_dir_chain >/dev/null; then
     claude_add_dir_chain "$LMER_SELF_DEV" "$LMER_GLOBAL_DIR" /Agents/global /workspace
 fi
-EXTRA_ARGS=""
+# An array, so a path with a space stays one argument.
+EXTRA_ARGS=()
 for add_dir in "${ADD_DIRS[@]}"; do
-    EXTRA_ARGS="$EXTRA_ARGS --add-dir $add_dir"
+    EXTRA_ARGS+=(--add-dir "$add_dir")
 done
 
 if [ "$ADD_DIR_BRANCH" = "workspace" ] && [ $# -eq 0 ]; then
@@ -283,7 +285,7 @@ claude_apply_output_style "$SETTINGS_FILE" "$(dirname "$SETTINGS_FILE")/output-s
 # Check for Danger Zone mode (skip permissions)
 if [ "$LMER_DANGER_ZONE" = "1" ]; then
     echo "⚠️  DANGER ZONE: Skipping all permissions checks!"
-    EXTRA_ARGS="$EXTRA_ARGS --allow-dangerously-skip-permissions"
+    EXTRA_ARGS+=(--allow-dangerously-skip-permissions)
 fi
 
 # Translate LMER_REASONING_EFFORT into claude's --effort flag.
@@ -297,7 +299,7 @@ if [ -n "$LMER_REASONING_EFFORT" ]; then
     if [ "$effort_lower" != "auto" ]; then
         case "$effort_lower" in
             low|medium|high|xhigh|max)
-                EXTRA_ARGS="$EXTRA_ARGS --effort $effort_lower"
+                EXTRA_ARGS+=(--effort "$effort_lower")
                 echo "✅ Reasoning effort: $effort_lower"
                 ;;
             *)
@@ -313,7 +315,7 @@ fi
 # would go stale as models change. Unset or empty means no flag: claude uses
 # its own default model.
 if [ -n "$LMER_LLM_NAME" ]; then
-    EXTRA_ARGS="$EXTRA_ARGS --model $LMER_LLM_NAME"
+    EXTRA_ARGS+=(--model "$LMER_LLM_NAME")
     echo "✅ Claude model: $LMER_LLM_NAME"
 fi
 
@@ -322,7 +324,7 @@ fi
 # we inject it via --append-system-prompt-file. The chain is:
 #   1. Workspace AGENTS.md (project or provisioned global config)
 #   2. ~/.lmer/AGENTS.md (optional user-specific additions)
-AGENTS_PROMPT_ARGS=""
+AGENTS_PROMPT_ARGS=()
 AGENTS_COMBINED=""
 
 # The prompt file has to outlive this shell — the script ends in `exec`, so
@@ -374,13 +376,13 @@ if [ -n "$WORKSPACE_AGENTS" ] && [ -n "$USER_AGENTS" ]; then
     # Concatenate both into a temp file
     AGENTS_COMBINED=$(mktemp "$AGENTS_PROMPT_TEMPLATE")
     cat "$WORKSPACE_AGENTS" "$USER_AGENTS" > "$AGENTS_COMBINED"
-    AGENTS_PROMPT_ARGS="--append-system-prompt-file $AGENTS_COMBINED"
+    AGENTS_PROMPT_ARGS=(--append-system-prompt-file "$AGENTS_COMBINED")
     echo "✅ AGENTS.md system prompt: workspace + user (~/.lmer/AGENTS.md)"
 elif [ -n "$WORKSPACE_AGENTS" ]; then
-    AGENTS_PROMPT_ARGS="--append-system-prompt-file $WORKSPACE_AGENTS"
+    AGENTS_PROMPT_ARGS=(--append-system-prompt-file "$WORKSPACE_AGENTS")
     echo "✅ AGENTS.md system prompt: workspace"
 elif [ -n "$USER_AGENTS" ]; then
-    AGENTS_PROMPT_ARGS="--append-system-prompt-file $USER_AGENTS"
+    AGENTS_PROMPT_ARGS=(--append-system-prompt-file "$USER_AGENTS")
     echo "✅ AGENTS.md system prompt: user (~/.lmer/AGENTS.md)"
 fi
 
@@ -428,7 +430,7 @@ if [ -n "$(printf '%s' "$LMER_HUMAN_IDENTITY" | tr -d '[:space:]')" ]; then
         fi
         printf '\n\n' >> "$AGENTS_COMBINED"
         if "${LMER_PYTHON:-python3}" "$RENDERER" "$IDENTITY_TEMPLATE" >> "$AGENTS_COMBINED"; then
-            AGENTS_PROMPT_ARGS="--append-system-prompt-file $AGENTS_COMBINED"
+            AGENTS_PROMPT_ARGS=(--append-system-prompt-file "$AGENTS_COMBINED")
             echo "✅ Human identity injected into system prompt"
         else
             echo "⚠️  Failed to render human identity template at $IDENTITY_TEMPLATE"
@@ -493,7 +495,7 @@ append_prompt_fragment() {
     fi
     printf '\n\n' >> "$AGENTS_COMBINED"
     if "${LMER_PYTHON:-python3}" "$renderer" "$template" >> "$AGENTS_COMBINED"; then
-        AGENTS_PROMPT_ARGS="--append-system-prompt-file $AGENTS_COMBINED"
+        AGENTS_PROMPT_ARGS=(--append-system-prompt-file "$AGENTS_COMBINED")
         echo "✅ $label injected into system prompt"
         return 0
     fi
@@ -543,7 +545,7 @@ case "${LMER_NONINTERACTIVE,,}" in
             fi
             printf '\n\n' >> "$AGENTS_COMBINED"
             cat "$NONINTERACTIVE_FRAGMENT" >> "$AGENTS_COMBINED"
-            AGENTS_PROMPT_ARGS="--append-system-prompt-file $AGENTS_COMBINED"
+            AGENTS_PROMPT_ARGS=(--append-system-prompt-file "$AGENTS_COMBINED")
             echo "✅ Non-interactive session notice injected into system prompt"
         else
             echo "⚠️  LMER_NONINTERACTIVE set but non-interactive.md not found"
@@ -620,12 +622,12 @@ if [ "${LMER_DISABLE_SUPERVISOR:-0}" != "1" ] && command -v lmer-supervisor >/de
     SUPERVISOR_PYTHON="${LMER_PYTHON:-/Agents/global/.venv/bin/python3}"
     if [ -x "$SUPERVISOR_PYTHON" ] && [ -d /Agents/global/src/lmer_cli ]; then
         echo "✅ lmer-supervisor pinned to /Agents/global/src (operational tree)"
-        exec "$SUPERVISOR_PYTHON" -c 'import sys; sys.path.insert(0, "/Agents/global/src"); from lmer_cli.supervisor import main; sys.exit(main())' -- claude $EXTRA_ARGS $AGENTS_PROMPT_ARGS "$@"
+        exec "$SUPERVISOR_PYTHON" -c 'import sys; sys.path.insert(0, "/Agents/global/src"); from lmer_cli.supervisor import main; sys.exit(main())' -- claude "${EXTRA_ARGS[@]}" "${AGENTS_PROMPT_ARGS[@]}" "$@"
     fi
     # Said out loud because under self-dev an unpinned supervisor is exactly
     # the #236 configuration — the absence of the pin line must not be the
     # only signal.
     echo "⚠️  supervisor pin skipped (no usable interpreter or operational tree) — running unpinned"
-    exec lmer-supervisor -- claude $EXTRA_ARGS $AGENTS_PROMPT_ARGS "$@"
+    exec lmer-supervisor -- claude "${EXTRA_ARGS[@]}" "${AGENTS_PROMPT_ARGS[@]}" "$@"
 fi
-exec claude $EXTRA_ARGS $AGENTS_PROMPT_ARGS "$@"
+exec claude "${EXTRA_ARGS[@]}" "${AGENTS_PROMPT_ARGS[@]}" "$@"

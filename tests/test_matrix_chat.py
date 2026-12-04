@@ -8,7 +8,9 @@ refusal of an encrypted room.
 """
 from __future__ import annotations
 
+import itertools
 import json
+import re
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -26,7 +28,7 @@ from matrix_chat.client import FOOTER_COLOR, MatrixAccount, MatrixClient, Matrix
 from matrix_chat.crypto import CryptoError
 from slack_chat import registry
 from tests.conftest import drain_connectors, strip_lmer_env
-from tests.timing_budgets import DRAIN, JOIN
+from tests.timing_budgets import DRAIN, JOIN, stretch
 from tests.test_lmer_signal_cli import _Session
 
 
@@ -82,6 +84,7 @@ class TestPermalink:
         "https://matrix.to/#/!abc:example.org",               # a room, no event
         "https://example.slack.com/archives/C1/p1699999999000000",
         "https://gitlab.example.com/agents/global/-/issues/407",
+        "https://matrix.to/#/!abc:example.org%0A/$evt",     # room ends in a newline
         "not a url", "", None,
     ])
     def test_everything_else_is_not_a_matrix_thread(self, url):
@@ -101,6 +104,39 @@ class TestPermalink:
         """What `lmer-signal thread open` may be given (#429), by the reading a
         permalink already uses — a server name with a port included."""
         assert permalink.is_matrix_room(value) is is_room
+
+    def test_a_room_is_what_the_old_regex_fully_matched(self):
+        """Every string of up to six characters from the alphabet that matters
+        (#710). The old regex's ``$`` also took one trailing newline; the room
+        check refuses it, so the reference is its full match."""
+        old = re.compile(r"[!#][^/\s]+:[^/\s]+")
+        alphabet = "!#:a/ \n"
+        mismatches = [
+            value
+            for size in range(7)
+            for value in map("".join, itertools.product(alphabet, repeat=size))
+            if permalink._is_room(value) is not bool(old.fullmatch(value))
+        ]
+        assert mismatches == []
+        # Whitespace beyond the space: a tab, an em space and a separator
+        # that str.isspace and the regex's \s both count.
+        wide = "!:a\t\u2003\x1c"
+        assert [
+            value
+            for size in range(6)
+            for value in map("".join, itertools.product(wide, repeat=size))
+            if permalink._is_room(value) is not bool(old.fullmatch(value))
+        ] == []
+        assert permalink.is_matrix_room("!a:b:8448") and permalink.is_matrix_room("!:a:b")
+        assert not permalink._is_room("!a:b\n")
+
+    def test_an_adversarial_room_is_refused_in_linear_time(self):
+        """The old regex took about 30 s on this 80k-character value (#710)."""
+        room = "!" + "!:" * 40_000 + " x"
+        started = time.monotonic()
+        assert not permalink.is_matrix_room(room)
+        assert permalink.parse_matrix_permalink(f"https://matrix.to/#/{room}/$evt") is None
+        assert time.monotonic() - started < stretch(1.0)
 
     def test_the_canonical_link_round_trips(self):
         link = permalink.matrix_to_link(ROOM, ROOT)

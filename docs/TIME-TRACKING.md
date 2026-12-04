@@ -871,6 +871,7 @@ and handler definitions are read from the mirror.
 | `time_record_not_asker` | 403 | `time/me` naming a record that is not from the requester |
 | `time_no_request` | 403 | `time/me` listing or renaming outside a delivered conversation request |
 | `time_person_exists` / `time_person_unknown` / `time_identity_listed` | 409 / 404 / 409 | a key already listed, no such person, an asker listed under another key |
+| `time_store_error` | 500 | a time-tracking store (timesheet or projects database) failed with an error other than contention, which answers `state_busy` |
 
 Inside a conversation request, a refusal is recorded as a refusal before any
 effect, so the same call may be retried.
