@@ -9,7 +9,7 @@ from dataclasses import dataclass
 # The token lookup rule, not a second copy of it — see _resolve_token.
 # lmer_cli.tokens is stdlib-only and bin/gitlab-review puts src/ on
 # PYTHONPATH, so the import costs nothing and always resolves.
-from lmer_cli.tokens import _get_gitlab_token, _sanitize_hostname
+from lmer_cli.tokens import _env_or_host_fallback, _get_gitlab_token, _sanitize_hostname
 
 from . import review_notes
 
@@ -76,7 +76,7 @@ class GitLabClient:
             token: API token (defaults to host-specific GITLAB_TOKEN_{host}, or
                 GITLAB_TOKEN when this host is the one that issued it)
         """
-        self.host = host or os.getenv('GITLAB_HOST', 'gitlab.com')
+        self.host = host or _env_or_host_fallback('GITLAB_HOST') or 'gitlab.com'
         self.token = token or self._resolve_token(self.host)
 
         if not self.token:

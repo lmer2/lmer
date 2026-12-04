@@ -243,14 +243,28 @@ def builtin_taskdef_root():
     be able to reach it regardless of which external taskdef repo
     (LMER_TASKDEF_PATHS) is active."""
     lmer_global = Path("/home/developer/.lmer")
+    resources_override = os.environ.get("LMER_RESOURCES_DIR", "").strip()
     agents_global = Path("/Agents/global")
+    sibling_root = Path(__file__).resolve().parent.parent
 
-    if lmer_global.exists():
+    # LMER_RESOURCES_DIR is an explicit override and wins everywhere it is
+    # read (lmer_cli.resources, the rgr hooks), so it comes first here too.
+    if resources_override and Path(resources_override).is_dir():
+        base_path = Path(resources_override)
+    elif lmer_global.exists():
         base_path = lmer_global
     elif agents_global.exists():
         base_path = agents_global
+    elif (sibling_root / "taskdef").is_dir():
+        base_path = sibling_root
     else:
-        base_path = Path.cwd()
+        try:
+            # deferred: optional dependency — hook/taskdefs avoid hard lmer_cli import
+            from lmer_cli import resources
+
+            base_path = resources.resources_root()
+        except (ImportError, FileNotFoundError):
+            base_path = Path.cwd()
     return base_path / "taskdef"
 
 

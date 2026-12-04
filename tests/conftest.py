@@ -862,6 +862,16 @@ def isolate_runtime_state(tmp_path_factory):
         runtime._LMER_STATE_DIR = original
 
 
+@pytest.fixture(autouse=True)
+def _reset_forge_host_env_fallback():
+    """A forge CLI ``main()`` opts its process into the host ``.env`` fallback
+    (D5); undo it so the opt-in never leaks into a later test."""
+    yield
+    from lmer_cli import tokens
+
+    tokens.disable_host_env_fallback()
+
+
 #: Read at import, before any test moves LMER_WORK_REPO_PATH.
 OPERATIONAL_WORK_REPO = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work")).resolve()
 

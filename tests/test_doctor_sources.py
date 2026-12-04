@@ -819,18 +819,16 @@ def _tier_lines(block):
 def test_doctor_env_override_names_match_the_helper_contract():
     """Drift guard: the env vars doctor treats as the env tier are the helper's.
 
-    doctor is bash and cannot import SOURCE_ENV_OVERRIDES, so it carries the
-    names in one assignment; this pins that assignment to the Python side.
+    doctor stays stdlib-only and cannot import SOURCE_ENV_OVERRIDES at startup,
+    so it carries the names in one constant; this pins that constant to sources.
     """
+    from lmer_cli.commands import doctor as doctor_cmd
     from lmer_cli.container.sources import SOURCE_ENV_OVERRIDES
 
-    script = DOCTOR.read_text()
-    assignment = next(
-        line for line in script.splitlines()
-        if line.startswith("SOURCES_ENV_OVERRIDE_VARS=")
+    assert set(doctor_cmd._SOURCES_ENV_OVERRIDE_VARS) == set(
+        SOURCE_ENV_OVERRIDES.values()
     )
-    names = set(assignment.split("=", 1)[1].strip('"').split())
-    assert names == set(SOURCE_ENV_OVERRIDES.values())
+    assert "lmer_cli.main" in DOCTOR.read_text()
 
 
 def test_doctor_no_longer_calls_the_manifest_tier_declared_only():

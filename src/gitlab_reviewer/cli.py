@@ -17,6 +17,7 @@ from .client import (
     DEFAULT_PAGE_SIZE,
     DEFAULT_MAX_PAGES,
 )
+from lmer_cli.tokens import enable_host_env_fallback
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -960,6 +961,8 @@ def _resolve_thread_policy_error(discussion_id: str) -> Optional[str]:
 
 def main() -> int:
     """Main CLI entry point."""
+    # CLI boundary: scoped host ~/.lmer/.env forge keys (D5).
+    enable_host_env_fallback()
     parser = create_parser()
     args = parser.parse_args()
 

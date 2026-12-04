@@ -2,6 +2,10 @@
 
 Python-first CLI for running LMER with a repository target, cloning inside the container, and optional persistent workspaces.
 
+The unified entry point organizes all operator and agent tools under `lmer <group> <verb>`: `lmer run <task> [target...]` (with `lmer <task> [target...]` preserved as a compatibility shorthand), `lmer gate check|commit|push|checkpoint|release-guard`, `lmer work`, `lmer schema`, `lmer gitlab review|pipeline`, `lmer github review`, `lmer doctor`, `lmer reset`, `lmer signal`, `lmer ask`, `lmer session`, `lmer target`, `lmer chrome`, `lmer slack`, and `lmer matrix`.
+
+Legacy `bin/*` and standalone console scripts remain available as quiet shims during the migration window.
+
 ## Table of Contents
 
 - [Prerequisites](#prerequisites)
@@ -89,6 +93,8 @@ LMER automatically loads environment variables from `.env` files and passes them
 
 All variables from `.env` files are automatically merged into the container environment. Variables already set in the environment take precedence over `.env` values.
 
+Outside containers (unless `LMER_ENV_ISOLATED=1`), `lmer gate push` (and `.git/hooks/pre-push`) as well as `lmer gitlab` (`review`, `pipeline`, and the `gitlab-review` / `gitlab-pipeline` scripts) and `lmer github` (`github-review`) also read only their own scoped keys (`LMER_PUSH_ALLOW_LIST` for the push gate; `GITLAB_*`, `GITHUB_*`, `GH_TOKEN*` for the forge CLIs) from `~/.lmer/.env` without modifying process-global `os.environ`. The forge fallback is switched on at those commands' entry points only: other code that shares the token helpers, such as the platform daemon's MR-activity poller and the CI baseline, reads the exported environment alone. `LMER_*` keys such as `LMER_GITLAB_TOKEN_HOST` or `LMER_WORK_REPO` are not taken from the file by the forge CLIs, so a generic `GITLAB_TOKEN` kept only in `~/.lmer/.env` needs `LMER_GITLAB_TOKEN_HOST` exported (or use `GITLAB_TOKEN_<host>`). Inside containers, `~/.lmer/.env` is never consulted for push grants.
+
 Example `.env` file:
 ```bash
 GITLAB_TOKEN=your-token-here
@@ -103,6 +109,8 @@ GH_TOKEN=your-github-token
 - **`LMER_CODEX_CONFIG_SEED_ERROR`** - Set by the platform daemon on every `lmer` it spawns: why `LMER_CODEX_CONFIG_SEED` could not be read, or blank when it could. `lmer` refuses (exit 2) when it is non-blank and the harness it resolved is codex, and drops it either way, so it never reaches the container. Not an operator setting.
 
 The following environment variables control LMER behavior:
+
+- **`LMER_RESOURCES_DIR`** - Optional path to a directory laid out like the lmer repository (`AGENTS.md`, `rules/`, `taskdef/`, `hooks/`, `agent-files/`, …). When set, it overrides where lmer reads its bundled resources, ahead of every other location, in every reader: `lmer_cli.resources.resources_root()` (which takes it as given), and the built-in taskdef lookup, the `rgr` / docs hooks and the `bin/*` shims' `PYTHONPATH` fallback (which use it only when the path exists). Unset or empty, each reader keeps its own defaults: `resources_root()` tries a development checkout, the installed wheel, then `/Agents/global`; the in-container lookups try `/home/developer/.lmer`, `/Agents/global`, then the checkout they ship in. Mainly for tests and for running an unpacked copy of the resources; not forwarded into the container.
 
 - **`LMER_WORK_REPO`** - **Required.** The work repo where lmer persists worklogs, gate-check results, and per-project notes across sessions. Usually a remote URL (SSH or HTTPS) the container can clone, pull from, and push to. Optionally, for setups without a hosted remote, a **local work repo**: a bare repository on this host, given as an absolute path, `~/...` or `file:///...` and created with [`lmer work-repo init`](#local-work-repo-lmer-work-repo-init). The platform owns a local work repo and serves it to sessions over a unix socket. A session gets only that socket, mounted read-only at `/lmer-work-git`, and receives `LMER_WORK_REPO=ext::python3 /Agents/global/libexec/lmer-work-git %S`. A launch with a local work repo is refused (exit 2) when the path does not exist or is not a bare repository, when `lmer platform run` is not serving it, or when the platform serves a different repo; nothing is created. A relative path is refused. A hosted URL is unaffected by all of this. See [LOCAL-WORK-REPO.md](./LOCAL-WORK-REPO.md).
 

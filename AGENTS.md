@@ -101,11 +101,14 @@ Read the installed rule files with your file-reading tool or these commands:
 To read all global rules, run `cat /Agents/global/AGENTS.md /Agents/global/rules/*.md`.
 
 ### 🔒 Gate Commands (MANDATORY)
-- `gate-check` - Run all checks without committing
-- `gate-commit -m "message"` - Check and commit if passes
-- `gate-push` - Check repository and push if allowed
+- `lmer gate check` (compat alias: `gate-check`) - Run all checks without committing
+- `lmer gate commit -m "message"` (compat alias: `gate-commit`) - Check and commit if passes
+- `lmer gate push` (compat alias: `gate-push`) - Check repository and push if allowed
 
-**Invoke these bare, NOT as `bin/gate-*`.** They are on `$PATH` (installed at `/Agents/global/bin/`). The `bin/gate-*` form is ONLY valid when `LMER_SELF_DEV=1` (developing lmer itself), where it resolves to the in-workspace development copy.
+**Invoke via `lmer gate ...` or bare `gate-*` — NOT as `bin/gate-*`.** They are on `$PATH` (installed at `/Agents/global/bin/`). The `bin/gate-*` form is ONLY valid when `LMER_SELF_DEV=1` (developing lmer itself), where it resolves to the in-workspace development copy.
+
+For full environment diagnostics, run `lmer doctor` (or `doctor`).
+
 
 **Timeouts**: Gate commands run tests and pre-commit hooks and can take several minutes. When invoking via the Bash tool, always set `timeout` to at least `300000` (5 minutes). Do not accept the default 2-minute timeout for gate commands.
 

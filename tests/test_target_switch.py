@@ -397,18 +397,21 @@ class TestWrapperScriptsShip:
 
     def test_target_switch_runs_the_module(self):
         source = (REPO_ROOT / "bin" / "target-switch").read_text()
-        assert "lmer_cli.container.target_switch" in source
+        assert "target switch" in source
         assert "LMER_PYTHON" in source
+        main_src = (REPO_ROOT / "src" / "lmer_cli" / "main.py").read_text()
+        assert "lmer_cli.container.target_switch" in main_src
 
     def test_the_wrappers_default_to_the_path_the_switcher_writes(self):
-        """Two languages, one path: the bash fallback and the Python constant
-        have to name the same file or a switch would be written where nothing
-        reads it. Pinned because only a group launch sets the env var that
-        would otherwise paper over the mismatch."""
+        """Two languages, one path: the ported Python wrappers and target_switch
+        name the exact same pointer file constant."""
+        from lmer_cli.commands import target as target_cmd
+
+        assert target_cmd.DEFAULT_TARGET_FILE == DEFAULT_TARGET_FILE
         for script in (TARGET_EXEC, TARGET_LOGS):
-            assert f'LMER_SERVICE_TARGET_FILE:-{DEFAULT_TARGET_FILE}' in (
-                script.read_text()
-            ), f"{script.name} does not default to {DEFAULT_TARGET_FILE}"
+            text = script.read_text()
+            assert "lmer_cli.main" in text
+            assert f"target {script.name.split('-', 1)[1]}" in text
 
 
 class TestTheAgentMayRunIt:

@@ -3163,10 +3163,19 @@ def provision_documentation(
             with open(exclude_file, "a") as f:
                 f.write("\n" + "\n".join(additions) + "\n")
 
-        # Write marker file listing provisioned files
+        # Write marker file listing provisioned files (#485: union with prior
+        # entries rather than clobbering across runs).
         marker = workspace / ".lmer-provisioned-docs"
-        with open(marker, "w") as f:
-            for doc_file in provisioned:
+        existing_lines: list[str] = []
+        if marker.is_file():
+            existing_lines = [
+                line.strip()
+                for line in marker.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        merged = list(dict.fromkeys([*existing_lines, *provisioned]))
+        with open(marker, "w", encoding="utf-8") as f:
+            for doc_file in merged:
                 f.write(f"{doc_file}\n")
 
         print(f"📄 Provisioned {len(provisioned)} documentation file(s):", file=sys.stderr)
@@ -3350,6 +3359,17 @@ def _detect_and_sync_deps(workspace: Path) -> str:
     return f"FAILED (uv sync exited {result.returncode})"
 
 
+def _default_global_path() -> Path:
+    """Resolve lmer static resources dir, falling back to legacy /Agents/global."""
+    try:
+        # deferred: optional dependency — clone_and_exec may run standalone without package install
+        from lmer_cli import resources
+
+        return resources.resources_root()
+    except (ImportError, FileNotFoundError):
+        return Path("/Agents/global")
+
+
 def setup_workspace(
     target: str,
     *,
@@ -3403,7 +3423,7 @@ def setup_workspace(
         work_repo_path = Path(work_repo_path).resolve()
     else:
         work_repo_path = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work")).resolve()
-    global_path = Path(global_path) if global_path else Path("/Agents/global")
+    global_path = Path(global_path) if global_path else _default_global_path()
 
     # 1. Refuse to clobber an existing checkout — "hard error if already set up".
     if ws.exists():
@@ -3968,7 +3988,7 @@ def main(argv: list[str] | None = None) -> int:
         # Don't fail the entire operation if directory creation fails
 
     # Provision missing documentation (AGENTS.md, rules/) from work repo or lmer
-    global_path = Path("/Agents/global")
+    global_path = _default_global_path()
     if (ws / ".git").exists() and global_path.exists():
         try:
             provision_documentation(ws, work_repo_path, global_path)

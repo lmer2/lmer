@@ -3,6 +3,7 @@
 Hook for rgr-* (focused rule reading) commands.
 Ensures specific rule modules are read and highlights key points.
 """
+import os
 import sys
 import time
 from pathlib import Path
@@ -105,13 +106,19 @@ def read_focused_rules(command):
     config = COMMAND_MAP[command]
 
     # Check container/mounted locations first
+    env_resources = os.environ.get("LMER_RESOURCES_DIR", "").strip()
     lmer_global = Path("/home/developer/.lmer")
     agents_global = Path("/Agents/global")
+    sibling_root = Path(__file__).resolve().parent.parent
 
-    if lmer_global.exists():
+    if env_resources and Path(env_resources).exists():
+        base_path = Path(env_resources)
+    elif lmer_global.exists():
         base_path = lmer_global
     elif agents_global.exists():
         base_path = agents_global
+    elif (sibling_root / "rules").is_dir():
+        base_path = sibling_root
     else:
         # Fallback to home directory (for dev/host environments)
         base_path = Path.home() / "Agents/global"

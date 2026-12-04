@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 # The per-host naming rule, not a second copy of it. lmer_cli.tokens is
 # stdlib-only and bin/github-review puts src/ on PYTHONPATH, as for
 # gitlab_reviewer, so the import costs nothing and always resolves.
-from lmer_cli.tokens import _per_host_env
+from lmer_cli.tokens import _env_or_host_fallback, _per_host_env, enable_host_env_fallback
 
 
 class GitHubError(Exception):
@@ -59,7 +59,7 @@ def _resolve_token(host: str, explicit: Optional[str] = None) -> Optional[str]:
     if token:
         return token
 
-    return os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    return _env_or_host_fallback("GH_TOKEN") or _env_or_host_fallback("GITHUB_TOKEN") or None
 
 
 def _gh(args: List[str], *, host: str, token: Optional[str], input_data: Optional[bytes] = None) -> str:
@@ -1220,10 +1220,12 @@ this tool intentionally does not duplicate those commands.
 
 
 def main() -> int:
+    # CLI boundary: scoped host ~/.lmer/.env forge keys (D5).
+    enable_host_env_fallback()
     parser = create_parser()
     args = parser.parse_args()
 
-    host = args.host or "github.com"
+    host = args.host or _env_or_host_fallback("GITHUB_HOST") or "github.com"
     token = _resolve_token(host, args.token)
 
     try:

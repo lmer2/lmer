@@ -1,7 +1,17 @@
 include README.md
 include pyproject.toml
+include setup.py
+include AGENTS.md
+include bin/lmer-git-askpass
 recursive-include src *.py
-recursive-include taskdef *.txt
+recursive-include rules *
+recursive-include taskdef *
+recursive-include prompts *
+recursive-include agent-files *
+recursive-include hooks *
+recursive-include libexec *
+recursive-include lmer-docs *
+global-exclude __pycache__ *.pyc *.pyo .DS_Store
 prune .venv
 prune container-home
 prune work

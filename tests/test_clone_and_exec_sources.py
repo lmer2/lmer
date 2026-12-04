@@ -1186,7 +1186,8 @@ class TestMainSeamWiring:
             MagicMock(side_effect=AssertionError("dispatch reached")),
         )
 
-        rc = clone_and_exec.main(["--", "true"])
+        with patch.dict(os.environ):  # restore mint_session_id()'s direct mutations
+            rc = clone_and_exec.main(["--", "true"])
 
         assert rc == 2
         aux.assert_not_called()
@@ -1246,6 +1247,8 @@ class TestMainSeamWiring:
         monkeypatch.setenv("LMER_WORK_REPO", WORK_URL)
         monkeypatch.setenv("LMER_WORK_REPO_PATH", str(work))
         monkeypatch.setenv("LMER_NAPKIN_PATH", f"{work}/napkin")
+        # Ambient LMER_SESSION_ID is already set in container runs; ensure host runs match.
+        monkeypatch.setenv("LMER_SESSION_ID", os.environ.get("LMER_SESSION_ID") or "test-session")
         monkeypatch.setattr(sys, "stdin", io.StringIO())  # headless
 
         env_at_aux_call = {}

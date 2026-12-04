@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
-"""
-Gate Push - Enforces all rules before push
-"""
+"""Quiet legacy shim for ``gate-push`` -> ``lmer gate push``."""
 
-import sys
 import os
 import subprocess
-import argparse
-import time
-import traceback
-from contextlib import ExitStack
+import sys
 
 # Add src directory to path for container compatibility
 src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -20,13 +14,12 @@ if __name__ == "__main__":
 
     ensure_repo_venv(__file__)
 
+from lmer_cli import gate_cli as _gate_cli
 from lmer_cli import push_result
-from lmer_cli.gates import GateSystem, Colors, receipt_argv
-from lmer_cli.push_lease import PushLease, LeaseError
-from lmer_cli.push_transport import inspect_expectation
-# Same import gates.py uses: `--remote` may itself be a tokenized clone URL
-# (push-by-URL), and printing it raw puts a live credential on stdout (#281).
 from lmer_cli.container.clone_and_exec import _scrub_credentials
+from lmer_cli.gates import Colors, GateSystem, receipt_argv
+from lmer_cli.push_lease import LeaseError, PushLease
+from lmer_cli.push_transport import inspect_expectation
 
 try:
     from work_repo.run_state import emit_gate_event
@@ -44,306 +37,46 @@ except ImportError:  # lock wiring must never break a gate, like receipts
         yield
 
 
-def gate_push(verbose: bool = False, tag: str = None, ref: str = None,
-              remote: str = "origin", force_with_lease=None):
-    """Run gate checks and push if passed.
-
-    `tag` maps to ref refs/tags/<tag>; `ref` is any explicit refspec; with
-    neither, the current branch is pushed (the historical behavior). The
-    target ref and remote are passed through to the allow-list
-    authorization (run_push_gate), so a ref the allow list does not cover
-    is refused before any network operation.
-
-    Emits exactly ONE gate receipt per invocation, at the end: `outcome`
-    carries the check verdict, `exit_code` the whole command's result —
-    a push that fails after passing checks is pass/exit_code!=0 (#88).
-
-    Every exit Python still runs code on goes through finish(), which
-    records the push result (receipt `data.push` and the session result
-    file) and prints the `GATE-PUSH:` verdict as the last stdout line (#706).
-    An interrupt or SystemExit is recorded and then re-raised; a SIGKILL
-    leaves no record and no verdict line.
-    """
-    started = time.monotonic()
-
-    gate = GateSystem(verbose=verbose)
-    outcome = "fail"
-    source = None
-    target_ref = None
-    push_attempted = False
-    sent_sha = None
-    pushed = blocked = False
-    # Known from the arguments, so a refused lease still names its target.
-    lease_dest = (force_with_lease[0]
-                  if force_with_lease is not None and len(force_with_lease) == 2
-                  else None)
-
-    def finish(result, exit_code, *, sha=None, detail=None):
-        try:
-            record = push_result.build(
-                result, ref=gate.push_target_ref or lease_dest or target_ref,
-                remote=remote, dest=gate.push_remote_urls,
-                sha=sha, detail=detail, exit_code=exit_code)
-        except Exception:
-            record = {"result": result, "exit_code": exit_code,
-                      "ts": push_result.timestamp()}
-        emit(exit_code, record)
-        push_result.append_session_record(record)
-        print(push_result.verdict_line(record), flush=True)
-        return exit_code
-
-    def after_error(exit_code, detail):
-        result = push_result.FAILED if push_attempted else push_result.BLOCKED
-        return finish(result, exit_code, detail=detail)
-
-    def blocked_detail():
-        if gate.push_refusal_detail:
-            return gate.push_refusal_detail
-        try:
-            summary = gate.receipt_summary()
-        except Exception:
-            summary = None
-        if summary and summary.startswith("failed: "):
-            return f"checks {summary}"
-        return "checks failed"
-
-    def emit(exit_code, record):
-        # Receipt assembly AND append are fail-soft: no receipt problem may
-        # ever change the gate's exit code.
-        try:
-            emit_gate_event(
-                "gate-push",
-                outcome,
-                exit_code=exit_code,
-                duration_s=time.monotonic() - started,
-                summary=gate.receipt_summary(),
-                argv=receipt_argv(),
-                **({"commit_sha": source.oid} if source else {}),
-                # What the tests check actually covered, as data (#269): a
-                # narrowed or cache-served run is a pass with exit code 0
-                # exactly like a full one, and a push is the reader that
-                # most needs to tell them apart.
-                **gate.receipt_test_fields(),
-                push=record,
-            )
-        except Exception:
-            pass
-
-    def push():
-        """Run the push; the source sha is read before it, not after."""
-        nonlocal sent_sha, push_attempted
-        if source:
-            argv, env = locks.enter_context(source.push_command(
-                gate.authorized_push_urls, gate.push_by_url))
-            print(f"{Colors.CYAN}Pushing leased ref: {source.refspec} -> "
-                  f"{_scrub_credentials(remote)}{Colors.NC}")
-            sent_sha = source.oid
-            push_attempted = True
-            result = subprocess.run(argv, check=False, env=env)
-        else:
-            sent_sha = source_oid(target_ref)
-            push_attempted = True
-            result = ordinary_push(target_ref, remote)
-        return result.returncode == 0, result
-
-    with ExitStack() as locks:
-        try:
-            target_ref = f"refs/tags/{tag}" if tag else ref
-            if force_with_lease is not None:
-                if os.environ.get("LMER_FORCE_PUSH_EXPLICITLY_APPROVED_BY_USER") != "1":
-                    raise LeaseError(
-                        "Force push blocked. Obtain explicit operator permission first; "
-                        "only then set LMER_FORCE_PUSH_EXPLICITLY_APPROVED_BY_USER=1 "
-                        "for this command.")
-                if tag is not None or ref is not None:
-                    raise LeaseError("A lease cannot be combined with --tag or --ref")
-                if len(force_with_lease) != 2:
-                    raise LeaseError("A lease requires one destination and one expected OID")
-                lease = PushLease(*force_with_lease)
-                source = locks.enter_context(lease.pin_source(remote))
-                target_ref = source.refspec
-
-            if not gate.run_push_gate(ref=target_ref, remote=remote):
-                print(f"\n{Colors.RED}Push blocked. Fix issues first.{Colors.NC}")
-                blocked = True
-            else:
-                outcome = "pass"
-                print(f"\n{Colors.GREEN}You may proceed with push.{Colors.NC}")
-                pushed, result = push()
-        except (LeaseError, OSError, subprocess.SubprocessError) as exc:
-            quiet_print(f"{Colors.RED}❌ Push refused: "
-                        f"{_scrub_credentials(str(exc))}{Colors.NC}")
-            return after_error(1, str(exc))
-        except Exception as exc:
-            # Exit 1 as an uncaught exception would give, but with a verdict
-            # and a receipt.
-            quiet_traceback()
-            return after_error(1, f"unexpected error: {type(exc).__name__}")
-        except BaseException as exc:
-            if isinstance(exc, SystemExit):
-                code = exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
-            else:
-                code = 130 if isinstance(exc, KeyboardInterrupt) else 1
-            try:
-                after_error(code, f"interrupted: {type(exc).__name__}")
-            except Exception:
-                pass
-            raise
-
-        # Outside the try, so a failure while reporting cannot re-enter an
-        # except branch and emit a second receipt.
-        if blocked:
-            return finish(push_result.BLOCKED, 1, detail=blocked_detail())
-        if pushed:
-            outcome_line, result_name, code, detail = (
-                f"{Colors.GREEN}✅ Push successful!{Colors.NC}", push_result.PUSHED, 0, None)
-        else:
-            outcome_line, result_name, code, detail = (
-                f"{Colors.RED}❌ Push failed{Colors.NC}", push_result.FAILED,
-                result.returncode, f"git push exit {result.returncode}")
-        try:
-            print(outcome_line)
-        except (OSError, ValueError) as exc:
-            # Exit 1, as this print failing always did; the record still
-            # says what happened to the push.
-            code = 1
-            detail = "; ".join(filter(None, [detail, f"then {type(exc).__name__}"]))
-        return finish(result_name, code, sha=sent_sha if pushed else None, detail=detail)
+Once = _gate_cli.Once
+quiet_print = _gate_cli.quiet_print
+quiet_traceback = _gate_cli.quiet_traceback
+inspect_lease = _gate_cli.inspect_lease
+source_oid = _gate_cli.source_oid
+ordinary_push = _gate_cli.ordinary_push
+parse_args = _gate_cli.parse_push_args
 
 
-def quiet_print(text):
-    """print() that cannot fail the recording of a result (closed pipe)."""
-    try:
-        print(text)
-    except (OSError, ValueError):
-        pass
-
-
-def quiet_traceback():
-    try:
-        traceback.print_exc()
-    except (OSError, ValueError):
-        pass
-
-
-def inspect_lease(remote, destination):
-    """Read the expectation without rendering credential-bearing URLs."""
-    try:
-        endpoint, oid = inspect_expectation(remote, destination)
-        print(f"Push endpoint: {endpoint}")
-        print(f"{oid} {destination}")
-        return 0
-    except LeaseError as exc:
-        print(f"Inspection refused: {exc}")
-        return 1
-    except (OSError, subprocess.SubprocessError):
-        print("Inspection refused: operation could not complete; diagnostic output withheld")
-        return 1
-
-
-def source_oid(target_ref):
-    """The object the refspec's source names just before the push: what git
-    is asked to send. Read locally, not from the remote."""
-    source = "HEAD" if target_ref is None else target_ref.split(":", 1)[0]
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", source],
-            capture_output=True, text=True, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    oid = result.stdout.strip()
-    return oid if result.returncode == 0 and oid else None
-
-
-def ordinary_push(target_ref, remote):
-    """Preserve the existing explicit-ref and current-branch push commands."""
-
-    if target_ref is not None:
-        # Explicit ref (tag or refspec): push it verbatim, no upstream
-        # tracking involved.
-        # The scrub is a no-op for a named remote ("origin"), so it is
-        # applied unconditionally rather than branching on the form.
-        print(f"{Colors.CYAN}Pushing ref: {target_ref} -> "
-              f"{_scrub_credentials(remote)}{Colors.NC}")
-        result = subprocess.run(
-            ["git", "push", remote, target_ref],
-            check=False
-        )
-    else:
-        # Get current branch
-        branch_result = subprocess.run(
-            ["git", "branch", "--show-current"],
-            capture_output=True, text=True, check=False
-        )
-        branch = branch_result.stdout.strip()
-
-        if not branch:
-            print(f"{Colors.RED}❌ Could not determine current branch{Colors.NC}")
-            return subprocess.CompletedProcess(["git", "push"], 1)
-
-        print(f"{Colors.CYAN}Pushing branch: {branch}{Colors.NC}")
-        result = subprocess.run(
-            ["git", "push", "-u", remote, branch],
-            check=False
-        )
-
-    return result
-
-
-class Once(argparse.Action):
-    """Do not silently replace an explicit target with a later occurrence."""
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        if getattr(namespace, self.dest, None) is not None:
-            parser.error(f"{option_string} may only be supplied once")
-        setattr(namespace, self.dest, values)
-
-
-def parse_args(argv=None):
-    """Parse one unambiguous push target; Git options are never forwarded."""
-    parser = argparse.ArgumentParser(
-        description="Gate push - enforces all rules before push", allow_abbrev=False)
-    parser.add_argument('-v', '--verbose', action='store_true', help='Verbose output')
-    target = parser.add_mutually_exclusive_group()
-    target.add_argument('--tag', metavar='NAME',
-                        help='Push tag NAME (refs/tags/NAME) instead of the current branch')
-    target.add_argument('--ref', metavar='REFSPEC',
-                        help='Push an explicit refspec instead of the current '
-                             'branch. Must be fully qualified (refs/heads/..., '
-                             'refs/tags/...) or <src>:<dst> with a fully '
-                             'qualified dst; force (+), deletion (:<dst>) and '
-                             'glob refspecs are refused')
-    target.add_argument('--inspect-lease', metavar='DEST', action=Once,
-                        help='Read the current commit of one push branch; prints a '
-                             'transport/host/port label and OID, withholding URL '
-                             'userinfo/path/query/fragment and Git error output; '
-                             'Git tracing disabled; no push or gates')
-    target.add_argument('--force-with-lease', nargs=2, action=Once,
-                        metavar=('DEST', 'OLD_OID'),
-                        help='Push the clean current branch with an explicit lease: '
-                             'DEST must be refs/heads/<branch>, OLD_OID a full '
-                             'nonzero lowercase commit OID. Obtain explicit operator '
-                             'permission first; only then set '
-                             'LMER_FORCE_PUSH_EXPLICITLY_APPROVED_BY_USER=1 for '
-                             'this command (exactly "1"). Requires destination '
-                             'authorization; no automatic refresh or retry')
-    parser.add_argument('--remote', metavar='NAME', action=Once,
-                        help='Remote to push to (default: origin)')
-    args = parser.parse_args(argv)
-    if args.remote is None:
-        args.remote = 'origin'
-    return args
+def gate_push(
+    verbose: bool = False,
+    tag: str = None,
+    ref: str = None,
+    remote: str = "origin",
+    force_with_lease=None,
+    bypass: bool = False,
+):
+    return _gate_cli.gate_push(
+        verbose=verbose,
+        tag=tag,
+        ref=ref,
+        remote=remote,
+        force_with_lease=force_with_lease,
+        bypass=bypass,
+        gate_system_cls=GateSystem,
+        emit_gate_event_fn=emit_gate_event,
+        source_oid_fn=source_oid,
+        ordinary_push_fn=ordinary_push,
+        quiet_print_fn=quiet_print,
+        quiet_traceback_fn=quiet_traceback,
+        print_fn=print,
+    )
 
 
 if __name__ == "__main__":
-    args = parse_args()
-    # Held across the whole command — checks, push AND receipt (issue #201).
-    # Wrapped here rather than inside gate_push() so no early return can leave
-    # the window uncovered.
-    with hold_gate_lock("gate-push"):
-        if args.inspect_lease is not None:
-            rc = inspect_lease(args.remote, args.inspect_lease)
-        else:
-            rc = gate_push(args.verbose, tag=args.tag, ref=args.ref, remote=args.remote,
-                           force_with_lease=args.force_with_lease)
-    sys.exit(rc)
+    sys.exit(
+        _gate_cli.push_main(
+            gate_push_fn=gate_push,
+            inspect_lease_fn=inspect_lease,
+            hold_gate_lock_fn=hold_gate_lock,
+            parse_args_fn=parse_args,
+        )
+    )

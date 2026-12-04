@@ -166,13 +166,41 @@ PUSH_DELIVERY_KEY = "push_delivery"
 _ANY_BRANCH_PROBE_REF = "refs/heads/lmer-spawn-check/any-branch"
 
 
+def env_allow_source(raw: Optional[str] = None) -> tuple[List[str], str]:
+    """Return ``(entries, source_label)`` for ``LMER_PUSH_ALLOW_LIST``.
+
+    Outside containers (and when ``LMER_ENV_ISOLATED`` is unset/falsy), falls
+    back to ``~/.lmer/.env`` only when ``LMER_PUSH_ALLOW_LIST`` is not
+    present in ``os.environ``.
+    """
+    if raw is not None:
+        source = "LMER_PUSH_ALLOW_LIST"
+        text = raw
+    elif "LMER_PUSH_ALLOW_LIST" in os.environ:
+        source = "LMER_PUSH_ALLOW_LIST"
+        text = os.environ["LMER_PUSH_ALLOW_LIST"]
+    else:
+        # deferred: import cost — only load dotenv when checking host .env fallback
+        from lmer_cli import env_sources
+
+        fallback = env_sources.host_env_fallback(("LMER_PUSH_ALLOW_LIST",))
+        if "LMER_PUSH_ALLOW_LIST" in fallback:
+            text, env_file = fallback["LMER_PUSH_ALLOW_LIST"]
+            source = f"{env_file} (LMER_PUSH_ALLOW_LIST)"
+        else:
+            text = ""
+            source = "LMER_PUSH_ALLOW_LIST"
+    entries = [entry.strip() for entry in text.split(",") if entry.strip()]
+    return entries, source
+
+
 def env_allow_list(raw: Optional[str] = None) -> List[str]:
     """Entries from ``LMER_PUSH_ALLOW_LIST`` (comma-separated).
 
     Returns an empty list if not configured (no repos auto-allowed).
     """
-    text = os.environ.get("LMER_PUSH_ALLOW_LIST", "") if raw is None else raw
-    return [entry.strip() for entry in text.split(",") if entry.strip()]
+    entries, _source = env_allow_source(raw)
+    return entries
 
 
 def parse_allow_entry(entry: str) -> Optional[Tuple[str, str]]:

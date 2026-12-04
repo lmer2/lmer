@@ -561,10 +561,45 @@ repo_grants() {
 # fully-qualified REF to $remote_url.
 ref_allowed() {
     _ref=$1
+    _allow_list="${LMER_PUSH_ALLOW_LIST:-}"
+    if [ "${LMER_PUSH_ALLOW_LIST+set}" != "set" ]; then
+        _in_container=0
+        case "${CLAUDE_CONTAINER:-}" in
+            [Tt][Rr][Uu][Ee]) _in_container=1 ;;
+        esac
+        if [ -e /etc/container-environment ]; then
+            _in_container=1
+        fi
+        _isolated=0
+        case "${LMER_ENV_ISOLATED:-}" in
+            1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]) _isolated=1 ;;
+        esac
+        if [ "$_in_container" = "0" ] && [ "$_isolated" = "0" ]; then
+            _env_file="${HOME:-}/.lmer/.env"
+            if [ -r "$_env_file" ]; then
+                while IFS= read -r _line || [ -n "$_line" ]; do
+                    case "$_line" in
+                        ''|'#'*) continue ;;
+                    esac
+                    _line="${_line#export }"
+                    case "$_line" in
+                        LMER_PUSH_ALLOW_LIST=*)
+                            _val="${_line#LMER_PUSH_ALLOW_LIST=}"
+                            case "$_val" in
+                                \"*\") _val="${_val#\"}"; _val="${_val%\"}" ;;
+                                \'*\') _val="${_val#\'}"; _val="${_val%\'}" ;;
+                            esac
+                            _allow_list=$_val
+                            ;;
+                    esac
+                done < "$_env_file"
+            fi
+        fi
+    fi
     _old_ifs=$IFS
     IFS=','
     set -f  # entries carry globs; keep them out of pathname expansion
-    for _entry in $LMER_PUSH_ALLOW_LIST; do
+    for _entry in $_allow_list; do
         _entry=$(trim "$_entry")
         [ -n "$_entry" ] || continue
         case $_entry in

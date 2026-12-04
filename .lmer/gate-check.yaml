@@ -117,6 +117,7 @@ tests:
     # model, and scans src/ and web/src/ for a tracker's name (#604).
     - tests/test_time_tracking_agnostic.py
     - tests/test_user_harnesses.py
+    - tests/test_wave4_migration_and_guards.py
     # Reads the golden INDEX.md files under tests/fixtures/knowledge-index/.
     - tests/test_work_repo_knowledge_index.py
     - tests/test_work_repo_release_run.py
