@@ -48,12 +48,24 @@ from lmer_cli.local_work_repo import (
 )
 from lmer_cli.runtime import (
     INSTALL_MODE_ENV,
+    read_env_file_defaults,
     RUNTIME_ENV,
     _is_selinux_enforcing,
     lmer_state_dir,
     repo_root_path,
 )
-from lmer_cli.util import TRUTHY_VALUES
+from lmer_cli.util import TRUTHY_VALUES, get_bool_env
+
+from .release_channel import (
+    NEXT_RELEASE,
+    NEXT_RELEASE_CORE_TAG,
+    RELEASE_CHANNEL_ENV,
+    RELEASE_CHANNELS,
+    ReleaseChannelError,
+    next_release_registry,
+    pin_next_release,
+    resolve_release_channel,
+)
 
 __all__ = [
     "ContainerRunError",
@@ -151,6 +163,7 @@ _HOST_BUILD_ENV_VARS: tuple[str, ...] = (
     "LMER_PREWARM_TIMEOUT",
     "LMER_ROOT_USERNS",
     "LMER_CONTAINER_USER",
+    RELEASE_CHANNEL_ENV,
 )
 
 
@@ -298,6 +311,16 @@ def _build_container_arg_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help="Path to local checkout when building core/addon images from installed CLI",
+    )
+    parser.add_argument(
+        "--release-channel",
+        choices=RELEASE_CHANNELS,
+        default=None,
+        help=(
+            "Which build to run: 'release' (default: this lmer's own version) or "
+            "'next-release' (core, platform addon and sessions pinned to the "
+            f"commit next-release-core names; needs LMER_REGISTRY) (env: {RELEASE_CHANNEL_ENV})"
+        ),
     )
     return parser
 
@@ -502,8 +525,14 @@ def build_container_command(
     gid: Optional[int] = None,
     stdin_isatty: Optional[bool] = None,
     selinux_enforcing: Optional[bool] = None,
+    image: Optional[str] = None,
+    pinned_env: Optional[Mapping[str, str]] = None,
 ) -> ContainerRunPlan:
-    """Assemble the ``podman run`` argv encoding every containerized-platform invariant."""
+    """Assemble the ``podman run`` argv encoding every containerized-platform invariant.
+
+    *image* and *addon_images* replace the resolved core image and addon refs,
+    and *pinned_env* is passed by value (the next-release channel's pins, #780).
+    """
     notes: list[str] = []
     host_home = host_env.get("HOME", "")
     if not host_home:
@@ -527,7 +556,8 @@ def build_container_command(
     runtime = _resolve_runtime(ns.runtime, host_env)
     socket_path = _resolve_socket(ns.socket, host_uid)
     effective_root = ns.local if getattr(ns, "local", None) is not None else repo_root
-    image = _resolve_image_ref(ns.image, effective_root)
+    if image is None:
+        image = _resolve_image_ref(ns.image, effective_root)
 
     if addon_images is not None:
         resolved_addons = list(addon_images)
@@ -693,6 +723,9 @@ def build_container_command(
         "CONTAINER_HOST",
         INSTALL_MODE_ENV,
     }
+    for name, value in (pinned_env or {}).items():
+        cmd.extend(["--env", f"{name}={value}"])
+        forwarded_names.add(name)
 
     def add_env_name(var_name: str) -> None:
         if var_name in forwarded_names:
@@ -758,6 +791,16 @@ def _emit_notes(notes: Sequence[str]) -> None:
         print(f"lmer platform --container: {note}", file=sys.stderr)
 
 
+def _dotenv_build_values(host_env: Mapping[str, str]) -> dict[str, str]:
+    """The ``.env`` values of :data:`_HOST_BUILD_ENV_VARS`, without touching the environment."""
+    state_dir = Path(host_env["HOME"]) / ".lmer" if host_env.get("HOME") else lmer_state_dir()
+    found = read_env_file_defaults(
+        default_env_file_candidates(state_dir=state_dir, cwd=Path.cwd()),
+        only=_HOST_BUILD_ENV_VARS,
+    )
+    return {key: value for key, (value, _location) in found.items()}
+
+
 def run_platform_container(
     argv: Sequence[str],
     *,
@@ -787,6 +830,23 @@ def run_platform_container(
         # Allow .env-seeded LMER_CONTAINER_RUNTIME for host runtime selection when unset in shell.
         if RUNTIME_ENV in os.environ and RUNTIME_ENV not in env_for_forward:
             runtime_env = {**env_for_forward, RUNTIME_ENV: os.environ[RUNTIME_ENV]}
+
+    # The host build/pull settings as this launch sees them: the shell, then
+    # the .env files. Read rather than applied, so --print sees the same
+    # channel and registry as a launch without seeding the environment.
+    build_env: Mapping[str, str] = env_for_forward
+    if apply_host_dotenv:
+        build_env = {**_dotenv_build_values(env_for_forward), **env_for_forward}
+    try:
+        channel = resolve_release_channel(ns.release_channel, build_env)
+    except ReleaseChannelError as exc:
+        print(f"lmer platform --container: {exc}", file=sys.stderr)
+        return 2
+    if channel == NEXT_RELEASE:
+        return _run_next_release(
+            ns, passthrough,
+            runtime_env=runtime_env, build_env=build_env, repo_root=repo_root,
+        )
 
     try:
         plan = build_container_command(
@@ -851,7 +911,11 @@ def run_platform_container(
             addon_images=resolved_addons,
         )
 
-    _emit_notes(plan.notes)
+    return _launch(plan)
+
+
+def _launch(plan: ContainerRunPlan, extra_notes: Sequence[str] = ()) -> int:
+    _emit_notes([*extra_notes, *plan.notes])
     rc = subprocess.call(plan.argv)
     if rc == 0 and plan.detached and plan.container_name:
         _emit_notes([
@@ -863,6 +927,84 @@ def run_platform_container(
             "         'Restart semantics' in docs/PLATFORM-CONTAINER.md",
         ])
     return rc
+
+
+def _run_next_release(
+    ns: argparse.Namespace,
+    passthrough: Sequence[str],
+    *,
+    runtime_env: Mapping[str, str],
+    build_env: Mapping[str, str],
+    repo_root: Optional[Path],
+) -> int:
+    """``--release-channel next-release``: pull core, pin addon and sessions to its commit."""
+    if ns.local is not None:
+        print(
+            "lmer platform --container: --release-channel next-release pulls published "
+            "images and --local builds them from a checkout; use one or the other",
+            file=sys.stderr,
+        )
+        return 2
+    addon_names = list(resolve_addons(explicit_addons=["platform"]))
+    try:
+        registry = next_release_registry(build_env)
+        # By value: the registry may come from a .env file the container's
+        # own lmer never reads, and its sessions must find lmer:<sha7> there.
+        pinned_env = {"LMER_REGISTRY": registry}
+        # Every host prerequisite is checked before anything is pulled.
+        plan = build_container_command(
+            ns, passthrough, host_env=runtime_env, repo_root=repo_root,
+            image=ns.image or f"{registry}:{NEXT_RELEASE_CORE_TAG}", addon_images=[],
+        )
+        pin = pin_next_release(
+            plan.runtime,
+            registry,
+            addon_names,
+            env=build_env,
+            explicit_image=ns.image,
+            no_pull=ns.no_build or get_bool_env("LMER_NO_AUTO_BUILD"),
+            print_only=ns.print_only,
+        )
+        plan = build_container_command(
+            ns, passthrough, host_env=runtime_env, repo_root=repo_root,
+            image=pin.core_image, addon_images=pin.addon_images,
+            pinned_env=pinned_env,
+        )
+    except (ContainerRunError, ReleaseChannelError) as exc:
+        print(f"lmer platform --container: {exc}", file=sys.stderr)
+        return getattr(exc, "exit_code", 2)
+
+    if runtime_env.get("LMER_IMAGE"):
+        pin.notes.append(
+            f"LMER_IMAGE={runtime_env['LMER_IMAGE']} is forwarded and overrides the "
+            f"session image, so sessions will not run lmer:{pin.sha}; unset it to keep "
+            f"them on the pinned commit"
+        )
+
+    if ns.print_only:
+        _emit_notes([*pin.notes, *plan.notes])
+        print(shlex.join(plan.argv))
+        return 0
+
+    ok, resolved_addons = ensure_addons(
+        plan.runtime,
+        addon_names,
+        None,
+        skip_build=ns.no_build,
+        pull_policy=ns.addon_pull,
+        source_mode="registry",
+        tags=pin.tags,
+        remote_refs=pin.remote_refs,
+    )
+    if not ok:
+        return 1
+    if resolved_addons != plan.addons:
+        plan = build_container_command(
+            ns, passthrough, host_env=runtime_env, repo_root=repo_root,
+            image=pin.core_image, addon_images=resolved_addons,
+            pinned_env=pinned_env,
+        )
+    return _launch(plan, pin.notes)
 
 
 def main(

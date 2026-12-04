@@ -517,7 +517,10 @@ class TestCliVariantAndAddonFlags:
 
 
 class TestVersionedPlatformAddon:
-    def test_resolve_addon_tag_pins_platform_in_registry_mode(self, tmp_path):
+    def test_resolve_addon_tag_pins_platform_in_registry_mode(self, tmp_path, monkeypatch):
+        # A next-release host (and the worker containers) set LMER_REGISTRY.
+        monkeypatch.delenv("LMER_REGISTRY", raising=False)
+        monkeypatch.delenv("LMER_ADDON_REGISTRY", raising=False)
         (tmp_path / "Containerfile.addons").write_text("FROM scratch AS platform\n")
         assert resolve_addon_tag("platform", tmp_path, source_mode="auto") == "latest"
         assert resolve_addon_tag("pi", None, source_mode="registry") == "latest"
