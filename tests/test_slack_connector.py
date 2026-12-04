@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html
 import json
+import socket
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ from dataclasses import replace
 
 import pytest
 import requests
+import uvicorn
 
 from ask_channel import bus
 from lmer_cli import comms, supervisor, targets, thread_access, thread_posts
@@ -1088,12 +1090,14 @@ class TestConfig:
 # ---------------------------------------------------------------------------
 
 
-def _free_port() -> int:
-    import socket
-
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+def _reserved_port() -> socket.socket:
+    """A bound, not listening, socket: connections to it are refused, as to a
+    free port, and no other socket can take the port before the test serves on
+    it. Handing over only the number let another process's socket take it under
+    load, and uvicorn then died on the bind (#771 item 8)."""
+    reserved = socket.socket()
+    reserved.bind(("127.0.0.1", 0))
+    return reserved
 
 
 class TestStartingBeforeTheSupervisor:
@@ -1116,71 +1120,84 @@ class TestStartingBeforeTheSupervisor:
         )
         return log, slack, connector.SlackConnector(config, slack=slack, notify=notify)
 
-    def _serve(self, log, port):
+    def _serve_on(self, log, reserved):
+        """The supervisor's server on a socket the test already holds, started as
+        ``_start_fastapi_server`` starts it; ``log=None`` serves without a bus."""
         buf = supervisor.OutputBuffer(limit=4096)
         app = supervisor._build_fastapi_app(buf, lambda data: len(data), "tok", comms=log)
-        return supervisor._start_fastapi_server(app, "127.0.0.1", port)
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False))
+        server.install_signal_handlers = lambda: None
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [reserved]},
+                                  name="lmer-supervisor-fastapi", daemon=True)
+        thread.start()
+
+        def shutdown() -> None:
+            server.should_exit = True
+
+        return thread, shutdown
 
     def test_it_waits_for_the_port_and_then_carries_the_thread(self, tmp_path):
-        port = _free_port()
-        log, slack, conn = self._connector(tmp_path, port)
-        conn.start()
-        time.sleep(QUIET)  # nothing is listening; the connector must still be alive
-        assert not slack.posted
-        thread, shutdown = self._serve(log, port)
-        try:
-            log.append(kind="milestone", text="pushed", source=comms.Source("agent"))
-            deadline = time.monotonic() + JOIN
-            while time.monotonic() < deadline and not slack.posted:
-                time.sleep(0.05)
-            assert [text for _, _, text in slack.posted] == ["🏁 pushed"]
-        finally:
-            conn.stop()
-            shutdown()
-            thread.join(timeout=JOIN)
+        with _reserved_port() as reserved:
+            log, slack, conn = self._connector(tmp_path, reserved.getsockname()[1])
+            served = None
+            try:
+                conn.start()
+                time.sleep(QUIET)  # nothing is listening; the connector must still be alive
+                assert not slack.posted
+                served = self._serve_on(log, reserved)
+                log.append(kind="milestone", text="pushed", source=comms.Source("agent"))
+                deadline = time.monotonic() + JOIN
+                while time.monotonic() < deadline and not slack.posted:
+                    time.sleep(0.05)
+                assert [text for _, _, text in slack.posted] == ["🏁 pushed"]
+            finally:
+                conn.stop()
+                if served:
+                    thread, shutdown = served
+                    shutdown()
+                    thread.join(timeout=JOIN)
 
     def test_a_supervisor_that_answers_without_a_bus_is_a_definite_no(self, tmp_path):
         """Not every refusal is worth waiting on: a pre-#407 image answers, and
         waiting 15 minutes for a bus it will never grow is not the behaviour."""
-        port = _free_port()
-        log, slack, conn = self._connector(tmp_path, port, budget=outlast(JOIN))
-        buf = supervisor.OutputBuffer(limit=4096)
-        app = supervisor._build_fastapi_app(buf, lambda data: len(data), "tok")  # no comms
-        thread, shutdown = supervisor._start_fastapi_server(app, "127.0.0.1", port)
+        with _reserved_port() as reserved:
+            log, slack, conn = self._connector(tmp_path, reserved.getsockname()[1], budget=outlast(JOIN))
+            thread, shutdown = self._serve_on(None, reserved)
+            said: list = []
+            conn._notify = said.append
+            try:
+                conn.start()
+                deadline = time.monotonic() + JOIN
+                while time.monotonic() < deadline and not said:
+                    time.sleep(0.05)
+                assert said and "never came up" in said[0], "a definite no must not wait out the budget"
+            finally:
+                conn.stop()
+                shutdown()
+                thread.join(timeout=JOIN)
+
+    def test_the_give_up_is_said_out_loud(self, tmp_path):
         said: list = []
-        conn._notify = said.append
-        try:
+        with _reserved_port() as reserved:
+            log, slack, conn = self._connector(
+                tmp_path, reserved.getsockname()[1], budget=CONNECT_EXPIRED, notify=said.append)
             conn.start()
             deadline = time.monotonic() + JOIN
             while time.monotonic() < deadline and not said:
                 time.sleep(0.05)
-            assert said and "never came up" in said[0], "a definite no must not wait out the budget"
-        finally:
             conn.stop()
-            shutdown()
-            thread.join(timeout=JOIN)
-
-    def test_the_give_up_is_said_out_loud(self, tmp_path):
-        port = _free_port()
-        said: list = []
-        log, slack, conn = self._connector(tmp_path, port, budget=CONNECT_EXPIRED, notify=said.append)
-        conn.start()
-        deadline = time.monotonic() + JOIN
-        while time.monotonic() < deadline and not said:
-            time.sleep(0.05)
-        conn.stop()
         assert said and "never came up" in said[0] and "will not hear the session" in said[0]
 
     def test_stopping_during_the_wait_says_nothing(self, tmp_path):
         """A session that ends while the connector is still waiting is not a
         failure to report."""
-        port = _free_port()
         said: list = []
-        log, slack, conn = self._connector(tmp_path, port, notify=said.append)
-        conn.start()
-        time.sleep(QUIET)
-        conn.stop()
-        time.sleep(QUIET)
+        with _reserved_port() as reserved:
+            log, slack, conn = self._connector(tmp_path, reserved.getsockname()[1], notify=said.append)
+            conn.start()
+            time.sleep(QUIET)
+            conn.stop()
+            time.sleep(QUIET)
         assert said == []
 
 

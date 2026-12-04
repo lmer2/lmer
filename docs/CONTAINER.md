@@ -50,8 +50,8 @@ This project provides a FIPS 140-2 compliant development environment using Oracl
 # Build the container image
 make build
 
-# Run lmer with Claude in a fresh container
-make lmer
+# Run lmer with Claude in a fresh container (lmer needs a task)
+make lmer ARGS="chat https://github.com/org/repo"
 
 # Run tests locally
 make test
@@ -160,7 +160,7 @@ hashlib.md5(b'test').hexdigest()
 
 2. **Run lmer (Claude inside a fresh container)**
    ```bash
-   make lmer
+   make lmer ARGS="chat https://github.com/org/repo"
    # or directly:
    ./lmer chat https://github.com/org/repo
    ```
@@ -276,7 +276,7 @@ make build-nocache  # Build container image without cache
 make rebuild        # Full rebuild from scratch (no cache)
 
 # Run lmer
-make lmer           # Run lmer with Claude in a fresh container
+make lmer ARGS="<task> <target>"  # Run lmer with Claude in a fresh container
 make lmer-shell     # Get a shell in a fresh lmer container
 
 # Testing (local)

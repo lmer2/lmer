@@ -343,6 +343,13 @@ class TestEntrypointRuntimeAddonBlock:
 
 
 class TestCliVariantAndAddonFlags:
+    @pytest.fixture(autouse=True)
+    def _no_session_addons(self, monkeypatch):
+        """The add-on list is each launch's alone: a session's own list, or its
+        image variant (browser adds chromium), must not reach it."""
+        for name in ("LMER_ADDONS", "LMER_NO_ADDONS", "LMER_ACTIVE_ADDONS", "LMER_IMAGE_VARIANT"):
+            monkeypatch.delenv(name, raising=False)
+
     def test_parse_args_accepts_variant_and_addon_flags(self):
         from lmer_cli.cli import parse_args
 

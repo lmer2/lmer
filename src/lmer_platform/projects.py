@@ -363,8 +363,10 @@ def _ensure_schema(db):
     """Build the schema unless the file already records this one.
 
     Decided by the database's own ``user_version``, never by the file's inode:
-    a file restored or truncated in place keeps its inode and loses its tables,
-    and it heals on its next connection here. The check and the build share one
+    a file restored or truncated in place keeps its inode, and with it emptied
+    its ``user_version`` reads 0, so it is rebuilt on its next connection here. A
+    file that lost its tables but kept its header keeps its number and is not
+    rebuilt (docs/PLATFORM-QUICKSTART.md, "Schema versions"). The check and the build share one
     ``BEGIN IMMEDIATE`` so two first connections cannot both add a column.
     """
     if db.execute("PRAGMA user_version").fetchone()[0] == PROJECTS_SCHEMA:

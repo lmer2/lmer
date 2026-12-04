@@ -11,6 +11,7 @@ both what it was told and a document.
 """
 
 import json
+import threading
 import time
 
 import pytest
@@ -22,6 +23,7 @@ from lmer_cli.user_harnesses import (
 from lmer_platform import config as cfg
 from lmer_platform import registry, spawn, statusline, store
 from tests.conftest import strip_lmer_env
+from tests.spawn_reaping import end_spawned_sessions
 
 #: What the stub publishes, in the shape the renderer publishes it.
 PUBLISHED = {
@@ -57,7 +59,9 @@ def _no_user_harnesses(tmp_path, monkeypatch, _clean_lmer_env):
 def platform_root(tmp_path, monkeypatch):
     root = tmp_path / "platform"
     monkeypatch.setattr(store, "PLATFORM_DIR", str(root))
-    return root
+    before = set(threading.enumerate())
+    yield root
+    end_spawned_sessions(before)
 
 
 @pytest.fixture

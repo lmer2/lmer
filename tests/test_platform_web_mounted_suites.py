@@ -13,7 +13,8 @@ list's "most expensive now" order; issue #663 Enter-to-send in the three
 message boxes; issue #649 the thread release dialog; issue #699 the terminal's
 silence towards xterm's automatic replies, including through the minifier;
 issue #631 forgetRun's session route for a row with no run identity; issue
-#755 the tab title and the "need you" split).
+#755 the tab title and the "need you" split; issue #771 eleven suites that
+had no runner at all).
 """
 import os
 from pathlib import Path
@@ -29,6 +30,7 @@ WEB = Path(__file__).resolve().parents[1] / "web"
 SUITES = [
     "tests/ActivityChip.test.js",
     "tests/AnswerBox.test.js",
+    "tests/ApiAnswerResume.test.js",
     "tests/ApiForget.test.js",
     "tests/AskChannel.test.js",
     "tests/AssistantHistory.test.js",
@@ -36,30 +38,39 @@ SUITES = [
     "tests/AssistantSettings.test.js",
     "tests/AttachmentCards.test.js",
     "tests/Chat.test.js",
+    "tests/Clipboard.test.js",
     "tests/ComposerKeys.test.js",
+    "tests/Conversation.test.js",
     "tests/DocumentComments.test.js",
     "tests/DocumentCommentsView.test.js",
     "tests/DocumentRender.test.js",
     "tests/DocumentStrip.test.js",
     "tests/DocumentViewer.test.js",
     "tests/FleetOrder.test.js",
+    "tests/FleetRelationsFallback.test.js",
     "tests/FleetTitle.test.js",
     "tests/ForgetCompleted.test.js",
     "tests/HarnessAuthSettings.test.js",
+    "tests/numberField.test.js",
     "tests/OperatorChat.test.js",
     "tests/OperatorTasks.test.js",
     "tests/PrivateSend.test.js",
     "tests/Projects.test.js",
+    "tests/ProjectSlots.test.js",
     "tests/Ratchet.test.js",
     "tests/RequestRecovery.test.js",
     "tests/RotateAll.test.js",
     "tests/RunCardUsage.test.js",
+    "tests/RunKeyUid.test.js",
+    "tests/RunRefUid.test.js",
+    "tests/RunRowChips.test.js",
     "tests/SessionsPerTarget.test.js",
     "tests/StaleDaemon.test.js",
     "tests/StatusStrip.test.js",
     "tests/TerminalBundle.test.js",
     "tests/TerminalQueries.test.js",
     "tests/TerminalReplies.test.js",
+    "tests/ThreadLinks.test.js",
     "tests/ThreadRelease.test.js",
     "tests/TimeEntries.test.js",
     "tests/TimeSettings.test.js",
@@ -68,6 +79,7 @@ SUITES = [
     "tests/UsageRollup.test.js",
     "tests/UsageStrip.test.js",
     "tests/UsageTab.test.js",
+    "tests/WorkRepoSchema.test.js",
 ]
 
 

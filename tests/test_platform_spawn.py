@@ -14,12 +14,15 @@ assistant holds its own slot (T75).
 """
 
 import dataclasses
+import inspect
 import json
+import re
 import logging
 import os
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -40,6 +43,7 @@ from lmer_platform import (
 )
 from tests._child_dump import json_dump_python
 from tests.conftest import strip_lmer_env
+from tests.spawn_reaping import WATCHER_PREFIX, end_spawned_sessions
 from work_repo import run_state
 from work_repo.utils import repository_of
 
@@ -77,7 +81,15 @@ def _no_user_harnesses(tmp_path, monkeypatch, _clean_lmer_env):
 def platform_root(tmp_path, monkeypatch):
     root = tmp_path / "platform"
     monkeypatch.setattr(store, "PLATFORM_DIR", str(root))
-    return root
+    before = set(threading.enumerate())
+    yield root
+    end_spawned_sessions(before)
+
+
+def test_the_reaper_waits_on_every_watcher_spawn_names():
+    """tests/spawn_reaping matches watchers by name; a rename would disable it silently."""
+    names = re.findall(r'name=f"(lmer-platform-watch[^"{]*)', inspect.getsource(spawn))
+    assert names and set(names) == {WATCHER_PREFIX}, names
 
 
 @pytest.fixture

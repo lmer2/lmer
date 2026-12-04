@@ -15,7 +15,7 @@ cd ~/Agents/global
 
 # Container workflow (FIPS-compliant)
 make build   # Build the container image
-make lmer    # Run lmer with Claude in a fresh container
+make lmer ARGS="chat https://github.com/org/repo"  # Run lmer with Claude in a fresh container
 make test    # Run tests locally
 make help    # See all targets
 
