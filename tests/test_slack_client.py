@@ -206,7 +206,10 @@ class TestPostMessage:
         ("x" * 2964 + "<https://e.com/search?a=1&b=2&c=3|results>", "<https://e.com/search?a=1&b=2&c=3|results>"),
         ("x" * 2850 + "<https://example.org/" + "a" * 150 + "|label>", "<https://example.org/" + "a" * 150 + "|label>"),
         ("z" * 2991 + "```code```", "```code```"),
-    ], ids=["raw-ampersand-in-link", "link-opened-far-back", "fence-delimiter"])
+        ("z" * 2985 + "`abcdefghij` tail", "`abcdefghij` tail"),
+        ("it`s fine " + "z" * 2974 + " `abcdefghij` tail", "`abcdefghij` tail"),
+    ], ids=["raw-ampersand-in-link", "link-opened-far-back", "fence-delimiter", "inline-code-span",
+            "span-after-a-stray-backtick"])
     def test_a_cut_keeps_a_link_or_a_backtick_run_whole(self, monkeypatch, text, second):
         """Review of !490: a ``&`` inside a link, a link opened long before the
         cut, and a cut through a fence delimiter each left raw characters."""

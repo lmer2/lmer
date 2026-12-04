@@ -405,7 +405,6 @@ _FORGE_FIRST_LABELS = frozenset({"git", "gitlab", "github", "bitbucket", "codebe
 #: not test that they are digits); a Matrix room is ``!id:server`` or
 #: ``#alias:server`` and an event ``$…``, read from the fragment.
 _SLACK_MIN_TS_DIGITS = 7
-_MATRIX_ROOM_RE = re.compile(r"^[!#][^/\s]+:[^/\s]+$")
 _MATRIX_EVENT_RE = re.compile(r"^\$[^/\s?#]+$")
 
 
@@ -423,6 +422,18 @@ def _slack_thread_target(parsed) -> bool:
     return len(segments[2]) - 1 >= _SLACK_MIN_TS_DIGITS
 
 
+def _matrix_room(value) -> bool:
+    """``matrix_chat.permalink._is_room``: a sigil, then ``<a>:<b>`` with neither
+    part empty, ``/`` or whitespace; checked by hand, as the regex form backtracks
+    quadratically (#710)."""
+    if value[:1] not in ("!", "#"):
+        return False
+    rest = value[1:]
+    if "/" in rest or any(ch.isspace() for ch in rest):
+        return False
+    return ":" in rest[1:-1]
+
+
 def _matrix_thread_target(parsed) -> bool:
     """``matrix_chat.permalink.parse_matrix_permalink`` on an already-parsed URL:
     the matrix.to form and the Element ``https://<host>/#/room/…`` form alike."""
@@ -434,7 +445,7 @@ def _matrix_thread_target(parsed) -> bool:
         parts = parts[1:]
     return (
         len(parts) == 2
-        and _MATRIX_ROOM_RE.match(parts[0]) is not None
+        and _matrix_room(parts[0])
         and _MATRIX_EVENT_RE.match(parts[1]) is not None
     )
 

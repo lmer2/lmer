@@ -391,3 +391,32 @@ class TestContainerfileSizeHygiene:
         assert "/opt/addons/service/libexec/podman-remote" in addons_cf
         assert "docker-ce" not in base_cf
         assert "docker-ce" not in addons_cf
+
+
+class TestFallbackRunnerSiblings:
+    """The image-baked claude-runner.sh is a fallback for when /Agents/global
+    has no runner. It sources helpers from its own directory, so each one must
+    be baked beside it or the session loses --add-dir and the global settings.
+    """
+
+    def test_every_sourced_sibling_is_copied_beside_the_runner(self, project_root):
+        runner = (project_root / "libexec" / "claude-runner.sh").read_text()
+        sibling = r'"\$\(dirname "\$0"\)/([\w.-]+)"'
+        sourced = set(re.findall(rf"^\s*source {sibling}", runner, re.M))
+        for var, name in re.findall(rf"^(\w+)={sibling}$", runner, re.M):
+            if re.search(rf'^\s*source "\${var}"', runner, re.M):
+                sourced.add(name)
+        assert {"claude-trust.sh", "claude-agent-files.sh"} <= sourced, sourced
+
+        content = (project_root / "Containerfile").read_text()
+        runner_copy = (
+            "COPY --chown=developer:developer libexec/claude-runner.sh "
+            "/home/developer/claude-runner.sh"
+        )
+        assert runner_copy in content
+        missing = [
+            name for name in sorted(sourced)
+            if f"COPY --chown=developer:developer libexec/{name} /home/developer/{name}"
+            not in content
+        ]
+        assert not missing, f"sourced by the fallback runner but not copied beside it: {missing}"

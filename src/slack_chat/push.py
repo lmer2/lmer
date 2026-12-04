@@ -66,7 +66,8 @@ def _channel_file(root: Path, channel: str, kind: str) -> Path:
 def _read(path: Path) -> dict:
     try:
         value = json.loads(path.read_text())
-    except (OSError, ValueError):
+    except Exception:
+        # Any failure, a crafted file's RecursionError included, reads as no record.
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -214,7 +215,8 @@ class Watch:
         """The daemon is pushing, and a thread reply in this channel arrived since it connected and since the last miss."""
         health = _read(self.root / HEALTH_FILE)
         heartbeat, since = _number(health.get("heartbeat_at")), _number(health.get("connected_since"))
-        if heartbeat is None or since is None or self._clock() - heartbeat > HEALTH_STALE_SECONDS:
+        # Stale either way: skew within the bound is tolerated, a clock stepped far back is not.
+        if heartbeat is None or since is None or abs(self._clock() - heartbeat) > HEALTH_STALE_SECONDS:
             return False
         self._connected_since = since
         event = _number(_read(_channel_file(self.root, self.channel, "event")).get("last_event_at"))

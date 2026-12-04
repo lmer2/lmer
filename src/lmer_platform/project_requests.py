@@ -334,7 +334,8 @@ def _queue(db, row, project_id, ownership):
     raw = db.execute("SELECT assistant_state FROM projects WHERE id=?", (project_id,)).fetchone()
     state = assistant.AssistantState.from_dict(json.loads(raw[0]), memo_spool=project_id)
     note = assistant.PendingNote(at=store.utc_now_iso(), kind="conversation_request",
-                                 note="A conversation request is waiting for its owning project.", data=payload)
+                                 note="A conversation request is waiting for its owning project.",
+                                 data=payload)
     state = replace(state, pending=(*state.pending, note), pending_since=state.pending_since or note.at,
                     pending_seq=state.pending_seq + (not state.pending))
     db.execute("UPDATE projects SET assistant_state=? WHERE id=?", (json.dumps(state.to_dict()), project_id))

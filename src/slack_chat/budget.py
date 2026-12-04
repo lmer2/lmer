@@ -56,6 +56,7 @@ class Exhausted(Exception):
 
 _unusable_lock = threading.Lock()
 _unusable = False
+_unreadable = False
 
 
 def report_usable(error: Optional[BaseException] = None) -> None:
@@ -70,6 +71,17 @@ def report_usable(error: Optional[BaseException] = None) -> None:
                        "until the budget record can be used again", type(error).__name__)
     else:
         logger.warning("slack_budget_recovered: conversations.replies calls are capped again")
+
+
+def _report_unreadable(error: BaseException) -> None:
+    """Log a record that could not be read, once per process."""
+    global _unreadable
+    with _unusable_lock:
+        if _unreadable:
+            return
+        _unreadable = True
+    logger.warning("slack_budget_unreadable error=%s: the record reads as empty and the next call "
+                   "replaces it", type(error).__name__)
 
 
 def token_hash(token: str) -> str:
@@ -133,8 +145,11 @@ class Budget:
         try:
             raw = json.loads(path.read_text()).get("calls", {})
             calls = {name: [float(at) for at in raw.get(name, [])] for name in CLASSES}
-        except Exception:
+        except FileNotFoundError:
+            calls = {name: [] for name in CLASSES}
+        except Exception as exc:
             # Any failure, a crafted file included, reads as a fresh host; the next save replaces it.
+            _report_unreadable(exc)
             calls = {name: [] for name in CLASSES}
         since = now - WINDOW_SECONDS
         # A call stamped after *now* means the clock stepped back. Kept, it would

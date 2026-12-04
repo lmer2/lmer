@@ -272,7 +272,7 @@ def test_runner_sources_the_helper():
     assert "claude-trust.sh" in runner
     assert "claude_add_dir_chain " in runner
     assert 'claude_pretrust_workspace "$CLAUDE_CONFIG_FILE" "$(pwd -P)" "${ADD_DIRS[@]}"' in runner
-    assert '--add-dir $add_dir' in runner
+    assert 'EXTRA_ARGS+=(--add-dir "$add_dir")' in runner
 
 
 # --- #716: every --add-dir folder needs its own trust record ---------------
@@ -500,6 +500,77 @@ def test_runner_trusts_the_mounted_rules_folder(tmp_path):
     projects = json.loads(config.read_text())["projects"]
     for path in [str(workspace.resolve()), *added]:
         assert projects[str(Path(path).resolve())]["hasTrustDialogAccepted"] is True
+
+
+@skip_if_npm_claude_present
+def test_runner_keeps_an_add_dir_path_with_a_space_whole(tmp_path):
+    """An --add-dir folder whose path has a space reaches claude as one argument.
+
+    A missing interpreter fails the self-dev probe, so the global branch runs
+    on any host, including a self-dev container.
+    """
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    global_dir = tmp_path / "global rules"
+    global_dir.mkdir()
+
+    result = run_claude_runner(
+        tmp_path,
+        {"LMER_GLOBAL_DIR": str(global_dir), "LMER_PYTHON": str(tmp_path / "no-python3")},
+        cwd=workspace,
+    )
+
+    assert "Global LMER installation found" in result.output, result.output
+    argv = result.argv
+    added = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"]
+    assert added == [str(global_dir)], argv
+
+
+@skip_if_npm_claude_present
+def test_runner_keeps_a_user_agents_md_path_with_a_space_whole(tmp_path):
+    """The user AGENTS.md under a LMER_GLOBAL_DIR with a space reaches claude as
+    one --append-system-prompt-file argument. The runner reads a fixed
+    /workspace/AGENTS.md first, so a copy pointed elsewhere reaches the
+    user-only branch on any host."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for name in ("claude-trust.sh", "claude-agent-files.sh"):
+        shutil.copy(RUNNER.parent / name, lib / name)
+    runner = lib / "claude-runner.sh"
+    text = RUNNER.read_text()
+    assert text.count('"/workspace/AGENTS.md"') == 2
+    runner.write_text(text.replace('"/workspace/AGENTS.md"', f'"{tmp_path / "none" / "AGENTS.md"}"'))
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    argv_file = tmp_path / "argv.txt"
+    fake_claude = fake_bin / "claude"
+    fake_claude.write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" > "{argv_file}"\n')
+    fake_claude.chmod(0o755)
+    global_dir = tmp_path / "global rules"
+    global_dir.mkdir()
+    (global_dir / "AGENTS.md").write_text("# rules\n")
+
+    proc = subprocess.run(
+        ["bash", str(runner)],
+        env={
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "LMER_GLOBAL_DIR": str(global_dir),
+            "LMER_PYTHON": str(tmp_path / "no-python3"),
+            "LMER_CLAUDE_CONFIG_FILE": str(tmp_path / "claude.json"),
+            "LMER_SETTINGS_LOCAL_FILE": str(tmp_path / "no-settings.local.json"),
+            "LMER_MCP_LOCAL_FILE": str(tmp_path / "no-mcp.local.json"),
+        },
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    argv = argv_file.read_text().splitlines() if argv_file.exists() else []
+    assert "AGENTS.md system prompt: user" in proc.stdout + proc.stderr, proc.stdout + proc.stderr
+    flag = argv.index("--append-system-prompt-file")
+    assert argv[flag + 1] == str(global_dir / "AGENTS.md"), argv
 
 
 @skip_if_npm_claude_present

@@ -1730,6 +1730,7 @@ class TestPushRecordMirror:
         assert guard.PUSH_RESULT_FILE_TEMPLATE == push_result.RESULT_FILE_TEMPLATE
         assert set(guard.PUSH_RESULTS) == set(push_result.RESULTS)
         assert guard.PUSH_PUSHED == push_result.PUSHED
+        assert guard.PUSH_BLOCKED == push_result.BLOCKED
 
     def test_a_written_record_reads_back(self, tmp_path, monkeypatch):
         monkeypatch.setenv(push_result.RESULTS_DIR_ENV, str(tmp_path))
@@ -1841,6 +1842,26 @@ class TestOpenPushRecords:
         first = _push_record(result="blocked")
         retry = _push_record(result=result, ts=AFTER_PUSH)
         assert guard.open_push_records([first, retry], []) == [retry]
+
+    def test_a_later_refusal_does_not_replace_a_failed_push(self):
+        # The failed push may have landed; a refusal pushed nothing and says
+        # nothing about it, so the "check git ls-remote" reminder stays owed.
+        failed = _push_record(result="failed")
+        blocked = _push_record(result="blocked", ts=AFTER_PUSH)
+        assert guard.open_push_records([failed, blocked], []) == [failed, blocked]
+
+    def test_a_later_failure_replaces_a_failed_push(self):
+        failed = _push_record(result="failed")
+        retry = _push_record(result="failed", ts=AFTER_PUSH)
+        assert guard.open_push_records([failed, retry], []) == [retry]
+
+    def test_a_record_without_a_destination_does_not_supersede_one_with_it(self):
+        # gate-push refuses some pushes before it resolves the remote's URLs.
+        failed = _push_record(result="failed", dest=["https://h/a.git"])
+        later = _push_record(result="failed", ts=AFTER_PUSH)
+        assert failed in guard.open_push_records([failed, later], [])
+        pushed = _push_record(ts=AFTER_PUSH)
+        assert failed in guard.open_push_records([failed, pushed], [])
 
     def test_the_same_remote_name_in_another_repository_does_not_clear_it(self):
         blocked = _push_record(result="blocked", dest=["https://h/a.git"])
@@ -2154,6 +2175,25 @@ class TestMainPushRecords:
         transcript = _write_transcript(tmp_path, events)
         out = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
         assert "gate-push BLOCKED refs/heads/feature" in out["reason"]
+
+    @pytest.mark.parametrize("newer", ["pushed", "text"])
+    def test_the_channel_signal_still_covers_what_it_could_clear(
+            self, tmp_path, session, empty_bin, newer):
+        # The signal could not silence the blocked push, but the stop after it
+        # must not remind about the milestone the signal did report.
+        events = list(self.PIPED_PUSH)
+        records = [_push_record(result="blocked")]
+        if newer == "pushed":
+            records.append(_push_record(ref="refs/heads/other", ts=AFTER_PUSH))
+        else:
+            events += [_at(_assistant_bash(MILESTONE_CMD, tool_id="m1"), AFTER_PUSH),
+                       _tool_result("created", tool_use_id="m1")]
+        env = self._env(tmp_path, session, empty_bin, records)
+        _channel_dir(tmp_path, ["000001" + SIGNAL_SUFFIX])
+        transcript = _write_transcript(tmp_path, events)
+        first = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "gate-push BLOCKED refs/heads/feature" in first["reason"]
+        assert _run_hook({"transcript_path": transcript}, env).stdout.strip() == ""
 
     def test_retries_on_one_target_owe_one_reminder(self, tmp_path, session, empty_bin):
         # Review round 2's probe: three refusals must not spend the cap that a

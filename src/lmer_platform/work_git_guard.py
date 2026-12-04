@@ -28,11 +28,30 @@ def _end_group_at_eof(fd: int) -> None:
     os.killpg(0, signal.SIGKILL)
 
 
+def _refuse(message: str) -> None:
+    """Send git an ``ERR`` pkt-line on fd 1, the connection.
+
+    The format is repeated from :mod:`lmer_platform.work_git` because this
+    script imports nothing but the standard library.
+    """
+    payload = f"ERR {message}\n".encode("utf-8")
+    try:
+        os.write(1, f"{len(payload) + 4:04x}".encode("ascii") + payload)
+    except OSError:
+        pass
+
+
 def main(argv: list) -> int:
     fd, command = int(argv[0]), argv[1:]
     os.set_inheritable(fd, False)
-    # Python ignores SIGPIPE; git expects it at its default, as subprocess sets it.
-    pid = os.posix_spawnp(command[0], command, os.environ, setsigdef=(signal.SIGPIPE, signal.SIGXFSZ))
+    try:
+        # Python ignores SIGPIPE; git expects it at its default, as subprocess sets it.
+        pid = os.posix_spawnp(command[0], command, os.environ, setsigdef=(signal.SIGPIPE, signal.SIGXFSZ))
+    except OSError as exc:
+        # Without the ERR line git sees a bare EOF and blames access rights.
+        _refuse(f"the platform's git server could not start {command[0]}: {exc.strerror}")
+        print(f"work_git_guard: cannot start {command[0]}: {exc}", file=sys.stderr)
+        return 127
     threading.Thread(target=_end_group_at_eof, args=(fd,), daemon=True).start()
     while True:
         try:

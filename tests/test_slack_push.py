@@ -68,6 +68,18 @@ def test_a_stale_or_absent_health_record_means_polling(rig):
     assert not watch.live()
 
 
+def test_a_heartbeat_too_far_in_the_future_is_stale(rig):
+    """A clock stepped back must not keep push live; skew within the bound is tolerated."""
+    clock, publisher, watch, _ = rig
+    publisher.connected()
+    clock.now += 1
+    publisher.thread_event(CHANNEL, THREAD, "1700000100.000100")
+    clock.now -= push.HEALTH_STALE_SECONDS
+    assert watch.live(), "a heartbeat a little ahead is clock skew"
+    clock.now -= 2
+    assert not watch.live()
+
+
 def test_a_daemon_in_another_pid_namespace_is_live_while_its_heartbeat_is_fresh(rig):
     """The health record names no PID: the heartbeat's age is the only test."""
     clock, publisher, watch, _ = rig
@@ -220,6 +232,7 @@ def test_replies_from_before_a_restarted_connector_began_are_no_miss(rig):
 @pytest.mark.parametrize("record", [
     {"recent": None}, {"recent": 5}, {"recent": "1700000100.000100"}, {"recent": [1, None, {"a": 1}]},
     {"nudge": [1]}, {"nudge": "soon"}, {"nudge": 1e400}, [], "garbage",
+    pytest.param("[" * 100_000 + "]" * 100_000, id="nested-too-deep"),
 ])
 def test_an_activity_record_of_any_shape_never_raises_and_is_repaired(rig, record):
     clock, publisher, watch, directory = rig
@@ -263,10 +276,11 @@ def test_no_miss_is_judged_while_push_was_not_live(rig):
     assert not watch.missed([{"ts": f"{clock.now - 30:.6f}"}])
 
 
-def test_a_corrupt_record_reads_as_absent(rig):
+@pytest.mark.parametrize("health", ["{", "[" * 100_000 + "]" * 100_000], ids=["truncated", "nested-too-deep"])
+def test_a_corrupt_record_reads_as_absent(rig, health):
     clock, publisher, watch, directory = rig
     publisher.connected()
-    (publisher.root / push.HEALTH_FILE).write_text("{")
+    (publisher.root / push.HEALTH_FILE).write_text(health)
     (directory / push.ACTIVITY_FILE).write_text("[]")
     assert not watch.live() and not watch.due(None, own=())
 

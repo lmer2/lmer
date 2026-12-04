@@ -45,14 +45,20 @@ _GUARD = Path(__file__).with_name("work_git_guard.py")
 # The client's EOF waits on this poll after its service exits.
 _EXIT_POLL_SECONDS = 0.02
 ACCEPT_BACKOFF_SECONDS = (0.05, 2.0)
+# A refused client's unread bytes are drained on the accept thread, so a client
+# that keeps writing must not hold it: at most this much, for at most this long.
+REFUSED_DRAIN_MAX_BYTES = 64 * 1024
+REFUSED_DRAIN_SECONDS = 0.5
 # Forced on every service run, whatever the repo's own config says: the repo
 # may predate `lmer work-repo init` or have had a setting unset.
 SERVER_CONFIG = (
     *local_work_repo.INIT_CONFIG,
     ("receive.maxInputSize", "1g"),
+    ("receive.denyDeleteCurrent", "refuse"),
 )
 BUSY_MESSAGE = "the platform's git server is busy (every connection slot is in use); retry shortly"
 BAD_HEADER_MESSAGE = "the platform's git socket serves git-upload-pack and git-receive-pack only"
+START_FAILED_MESSAGE = "the platform's git server could not start {service}; see the platform log"
 
 
 def _service_argv(service: str, repo: Path) -> list:
@@ -109,15 +115,20 @@ def _close_refused(conn: socket.socket) -> None:
     """Close after a refusal sent before the service line was read.
 
     Closing with unread bytes makes the peer's next read fail with
-    ECONNRESET, so the EOF goes first and whatever the client has sent is
-    drained. The client's own bytes may still arrive after; the bridge reads
-    that reset as the end of the stream.
+    ECONNRESET, so the EOF goes first and what the client has sent is
+    drained, within a bound. The client's own bytes may still arrive after;
+    the bridge reads that reset as the end of the stream.
     """
+    drained = 0
+    deadline = time.monotonic() + REFUSED_DRAIN_SECONDS
     try:
         conn.shutdown(socket.SHUT_WR)
         conn.setblocking(False)
-        while conn.recv(4096):
-            pass
+        while drained < REFUSED_DRAIN_MAX_BYTES and time.monotonic() < deadline:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            drained += len(chunk)
     except OSError:
         pass
     conn.close()
@@ -209,10 +220,12 @@ class WorkGitServer:
         self._listener: Optional[socket.socket] = None
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self._thread: Optional[threading.Thread] = None
-        # Guards _services and _stopping. A service's leader is reaped only
-        # under it, and stop() signals groups only under it.
+        # Guards _services, _unserved and _stopping. A service's leader is
+        # reaped only under it, and stop() signals groups only under it.
         self._lock = threading.Lock()
         self._services: dict = {}
+        # Connections still in their service line, which stop() cuts short.
+        self._unserved: set = set()
         self._workers: set = set()
         self._stopping = False
         # Every service's guard holds the read end; only this process holds the
@@ -263,6 +276,11 @@ class WorkGitServer:
             self._stopping = True
             for service in self._services.values():
                 service.end()
+            for conn in self._unserved:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
             workers = list(self._workers)
             # Under the lock, so no service starts with a closed or reused fd.
             for fd in self._alive or ():
@@ -298,12 +316,15 @@ class WorkGitServer:
             worker = threading.Thread(target=self._serve, args=(conn,), daemon=True)
             with self._lock:
                 self._workers.add(worker)
+                self._unserved.add(conn)
             worker.start()
 
     def _serve(self, conn: socket.socket) -> None:
         try:
             with conn:
                 header = _read_header(conn)
+                with self._lock:
+                    self._unserved.discard(conn)
                 service = SERVICES.get(header or "")
                 if service is None:
                     logger.warning("platform_work_git_refused header=%r", (header or "")[:HEADER_MAX_BYTES])
@@ -317,6 +338,7 @@ class WorkGitServer:
             # Only now: _run returns once the service's processes are gone.
             self._slots.release()
             with self._lock:
+                self._unserved.discard(conn)
                 self._workers.discard(threading.current_thread())
 
     def _run(self, service_name: str, conn: socket.socket) -> None:
@@ -324,20 +346,29 @@ class WorkGitServer:
             if self._stopping:
                 return
             alive = self._alive[0]
-            proc = subprocess.Popen(
-                [sys.executable, "-I", str(_GUARD), str(alive), *_service_argv(service_name, self.repo)],
-                stdin=conn.fileno(),
-                stdout=conn.fileno(),
-                stderr=subprocess.PIPE,
-                env=_git_env(),
-                pass_fds=(alive,),
-                # Its own process group, led by the guard, so the cap, stop()
-                # and the platform's death reach index-pack, unpack-objects
-                # and hooks as well as git itself.
-                start_new_session=True,
-            )
-            service = _Service(proc, conn)
-            self._services[proc.pid] = service
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", str(_GUARD), str(alive), *_service_argv(service_name, self.repo)],
+                    stdin=conn.fileno(),
+                    stdout=conn.fileno(),
+                    stderr=subprocess.PIPE,
+                    env=_git_env(),
+                    pass_fds=(alive,),
+                    # Its own process group, led by the guard, so the cap, stop()
+                    # and the platform's death reach index-pack, unpack-objects
+                    # and hooks as well as git itself.
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                proc = None
+                failure = exc
+            else:
+                service = _Service(proc, conn)
+                self._services[proc.pid] = service
+        if proc is None:
+            logger.warning("platform_work_git_start_failed service=%s error=%s", service_name, failure)
+            _refuse(conn, START_FAILED_MESSAGE.format(service=f"git-{service_name}"))
+            return
         deadline = time.monotonic() + CONNECTION_MAX_SECONDS
         timed_out = False
         try:
@@ -359,6 +390,13 @@ class WorkGitServer:
                 time.sleep(_EXIT_POLL_SECONDS)
             if _group_running(proc.pid):
                 logger.warning("platform_work_git_group_lingering service=%s pgid=%d", service_name, proc.pid)
+            # Waited for outside the lock, as a leader stuck past SIGKILL would
+            # otherwise hold stop(), every new service and the accept loop; it
+            # stays unreaped, so its pid is still not reusable, until below.
+            try:
+                os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+            except ChildProcessError:
+                pass
             with self._lock:
                 returncode = proc.wait()
                 self._services.pop(proc.pid, None)

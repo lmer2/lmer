@@ -1290,12 +1290,13 @@ with the bot token takes its turn from one record per token, a file under
 itself. The daemon, every connector it runs and a host `lmer` with no daemon
 all share it. At most `LMER_SLACK_REPLIES_BUDGET` calls (default 40) are made
 in any 60 s window, counting each 429 retry, since Slack counts those too.
-While the record cannot be read or written (a read-only or full state
+While the record cannot be locked or written (a read-only or full state
 directory, say), the cap lapses rather than stopping thread reads: calls go
 out uncapped, Slack's own 429 handling still applies, and each process logs
 `slack_budget_unavailable` once, then `slack_budget_recovered` when the record
-works again. A record in any unexpected shape reads as empty and is replaced
-by the next call. Two kinds of caller draw on it:
+works again. A record that cannot be read, or is in any unexpected shape,
+reads as empty and is replaced by the next call; each process logs
+`slack_budget_unreadable` the first time. Two kinds of caller draw on it:
 
 - **background**: a connector's poll. It leaves `LMER_SLACK_REPLIES_RESERVE`
   calls (default 10) of every minute unspent and waits for its turn rather than
@@ -1335,7 +1336,10 @@ bot is in. For a reply in a thread a Slack connector holds, the daemon writes
 the reply's `ts` into that connector's directory as a hint. The connectors of a
 host `lmer` and of the platform container share these directories through
 `~/.lmer`, across PID namespaces, so "holds" means the directory's `owner.json`
-names a Slack thread; a connector releasing its thread removes it. For every
+names a Slack thread; a connector releasing its thread removes it. A crashed
+connector leaves its `owner.json` behind, and nothing checks the PID in it, so
+its directory keeps taking hints and nudges until the thread is taken again;
+what piled up there costs the next connector on that thread one read. For every
 channel it hears a thread reply in, connector or not, the daemon also keeps the
 time of the last one, in `push/<token hash>/channel-<id>.event.json`: that is
 how a channel is known to push. It keeps nothing else: no text, nothing in the
@@ -1376,7 +1380,9 @@ each channel decides for itself from what actually arrives:
 - The first pushed reply after a miss re-arms its channel at once.
 - When the heartbeat is more than 15 s old, or the daemon has stopped, every
   channel goes back to polling. The heartbeat's age is the only test of the
-  daemon, never its PID, for the same reason as above.
+  daemon, never its PID, for the same reason as above. A heartbeat stamped
+  more than 15 s in the future counts as stale too: clock skew within that is
+  tolerated, a clock stepped back is not.
 - Socket Mode has no replay. On every connect, the daemon's start included, the
   daemon writes a nudge into the directory of every Slack connector holding a
   thread, and each reads its thread once at once, so replies sent while the

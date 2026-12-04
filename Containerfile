@@ -243,6 +243,9 @@ COPY --chown=developer:developer Ctl/container/entrypoint.sh /home/developer/ent
 COPY --chown=developer:developer Ctl/container/container-limits.sh /home/developer/container-limits.sh
 COPY --chown=developer:developer Ctl/container/venv-guard.sh /home/developer/venv-guard.sh
 COPY --chown=developer:developer libexec/claude-runner.sh /home/developer/claude-runner.sh
+# The runner sources these from its own directory.
+COPY --chown=developer:developer libexec/claude-trust.sh /home/developer/claude-trust.sh
+COPY --chown=developer:developer libexec/claude-agent-files.sh /home/developer/claude-agent-files.sh
 RUN chmod +x /home/developer/entrypoint.sh /home/developer/container-limits.sh /home/developer/venv-guard.sh /home/developer/claude-runner.sh
 
 # ==============================================================================

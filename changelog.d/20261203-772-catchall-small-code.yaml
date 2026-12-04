@@ -1,0 +1,9 @@
+fixed:
+- "Checking a Matrix room id or permalink is now linear in its length; a room ending in a newline is refused"
+- "The image's fallback claude runner copy gets its helper scripts, and an --add-dir path containing a space stays one argument"
+- "A refused gate-push no longer hides an earlier failed push's reminder, and a malformed lease destination is recorded without a ref"
+- "Time routes answer a store failure with a time_store_error message the time bar shows, instead of a bare HTTP 500"
+- "The local work-repo git server refuses deleting the default branch, tells git when it cannot start a service, and stops promptly"
+- "Operator tasks: a blank run clears it, and a slug shared by several executions answers 'ambiguous: name the uid'"
+- "Slack messages split across sections no longer cut an inline code span in two"
+- "Slack push hints survive corrupt or future-dated records, an unwritable miss record, and a push-health failure, which now restarts"

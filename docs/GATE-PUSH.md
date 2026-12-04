@@ -212,9 +212,10 @@ The same outcome is kept as one **result record** (`lmer_cli.push_result`):
 `result` (`pushed` | `blocked` | `failed`), `ref`, `remote` (credentials
 scrubbed), `dest` (the remote's push URLs, scrubbed, once resolved), `sha` on
 a push, `detail`, `exit_code` and `ts` (UTC). A refused lease records its
-`DEST` as the ref. It is
-written to the gate receipt as `data.push` (see [RUN-STATE.md](./RUN-STATE.md))
-and appended to the session's result file, `<dir>/<LMER_SESSION_ID>.jsonl`.
+`DEST` as the ref when that is a `refs/heads/` name, and no ref otherwise.
+It is written to the gate receipt as `data.push` (see
+[RUN-STATE.md](./RUN-STATE.md)) and appended to the session's result file,
+`<dir>/<LMER_SESSION_ID>.jsonl`.
 `<dir>` is `$LMER_GATE_PUSH_RESULTS_DIR`, or `/tmp/lmer-gate-push-<euid>` by
 default. Nothing is written without a session id. The directory and file go
 through `lmer_cli.private_tmp` (#262): the directory must belong to this uid
@@ -227,11 +228,14 @@ checks. It reports a blocked push as blocked even when the transcript shows a
 command that exited 0. A later `lmer-signal` accounts for a `pushed` record.
 It does not clear a `blocked` or `failed` record, because the hook cannot
 read what the signal said. Only a later record for the same target does: the
-same ref, and the same `dest` (the same `remote` when either record has no
-`dest`). A `pushed` record clears it and a refused one replaces it, so
-retries owe one reminder. An open blocked or failed record takes the turn's
-one reminder ahead of any other milestone. Each record is reminded at most
-once, inside the hook's per-session cap.
+same ref (any ref, when the earlier record has none), and the same `dest`. A
+later record without `dest` never matches one with it; when the earlier
+record has no `dest`, the same `remote` decides. A `pushed` record clears it
+and a `failed` one replaces it, so retries owe one reminder. A `blocked`
+one replaces only a `blocked` one: a refusal pushed nothing, so it cannot
+settle whether a `failed` push landed. An open blocked or failed record takes
+the turn's one reminder ahead of any other milestone. Each record is reminded
+at most once, inside the hook's per-session cap.
 
 Git contracts: [explicit leases](https://git-scm.com/docs/git-push),
 [reference transactions](https://git-scm.com/docs/git-update-ref), and

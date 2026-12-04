@@ -797,6 +797,31 @@ async def test_a_failed_push_record_never_takes_ingress_down(monkeypatch, fake_s
 
 
 @pytest.mark.asyncio
+async def test_push_health_starts_over_after_an_unexpected_error(monkeypatch, fake_socket, push_dirs, caplog):
+    """Until the next reconnect push would stay off; it restarts after a pause instead."""
+    push, _ = push_dirs
+    monkeypatch.setattr(push, "HEARTBEAT_SECONDS", 0.0)
+    failures, connects = [RuntimeError("unexpected")], []
+    original_heartbeat, original_connected = push.Publisher.heartbeat, push.Publisher.connected
+
+    def heartbeat(self):
+        if failures:
+            raise failures.pop()
+        return original_heartbeat(self)
+
+    monkeypatch.setattr(push.Publisher, "heartbeat", heartbeat)
+    monkeypatch.setattr(push.Publisher, "connected", lambda self: connects.append(1) or original_connected(self))
+    component = manager(monkeypatch)
+    health = push.push_root(component.env["SLACK_BOT_TOKEN"]) / push.HEALTH_FILE
+    caplog.set_level("INFO")
+    async with component.lifespan(None):
+        await until(lambda: len(connects) == 2)
+        await until(lambda: health.exists())
+        assert component.snapshot()["slack"]["up"] and len(fake_socket[0]) == 1, "the socket never dropped"
+    assert "slack_push_health_failed error=RuntimeError" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_an_sdk_error_on_a_live_socket_is_not_a_reconnect(monkeypatch, fake_socket, push_dirs):
     push, directory = push_dirs
     calls = []

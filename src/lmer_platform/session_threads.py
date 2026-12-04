@@ -167,7 +167,8 @@ def root_message(session_id: str, title: object = None) -> str:
 
 
 def run_label(session_id: str) -> str:
-    """How a thread is told which run is talking to it: the title, else the slug.
+    """How a thread is told which run is talking to it: the title, else
+    the slug.
 
     Not :func:`lmer_platform.connectors._run_label`, whose repository
     coordinates are composed for an operator reading a refusal in their own

@@ -1574,7 +1574,8 @@ def create_parser() -> argparse.ArgumentParser:
         verb.add_argument("--kind", choices=TASK_KINDS)
         verb.add_argument("--state", help="One line of current status, e.g. 'reviewed · green · no threads open'.")
         verb.add_argument("--run", help="The run key the task is for; the operator's time on it is credited "
-                                        "there. Empty clears it on update.")
+                                        "there. It is stored and shown as the run's canonical key; a run the "
+                                        "project does not track is refused (400). Empty clears it on update.")
         source = verb.add_mutually_exclusive_group()
         source.add_argument("--description", help="Markdown body; '-' reads stdin.")
         source.add_argument("--description-file", help="Read the markdown body from this file.")
