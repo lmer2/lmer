@@ -176,7 +176,7 @@ def test_enabled_never_remembers_a_negative_answer(tmp_path, monkeypatch):
 # The schema numbers have to move with the schema. These fingerprints fail the
 # moment the DDL changes; the fix is to bump the number AND update the hash, in
 # that order, so no existing file keeps an old schema behind a current number.
-PROJECTS_FINGERPRINT = "91c9d7da9d254021815a6fc10f837bcd053853ad741a5e06dc4443dff3c6320a"
+PROJECTS_FINGERPRINT = "8c674ae27550062d37a5f7c818003b645d03b19037b71ec5024bd2da9ac1a267"
 HISTORY_FINGERPRINT = "9614f084f2e3c5ac2641488f23ef98be1d82e18d304c32746c558daae4b6a7ab"
 
 
@@ -185,7 +185,7 @@ def test_the_projects_schema_number_moves_with_its_ddl():
     assert hashlib.sha256(source.encode()).hexdigest() == PROJECTS_FINGERPRINT, (
         "projects._SCHEMA or _build_schema changed: bump PROJECTS_SCHEMA, then update this fingerprint"
     )
-    assert projects.PROJECTS_SCHEMA == 1
+    assert projects.PROJECTS_SCHEMA == 4
 
 
 def test_the_history_schema_number_moves_with_its_ddl():

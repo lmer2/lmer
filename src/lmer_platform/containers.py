@@ -131,6 +131,12 @@ def _ids(runtime: str, session_id: Optional[str] = None) -> list:
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
+def has_container(session_id: str) -> bool:
+    """Whether this platform's runtime still holds a container for *session_id*,
+    in any state. Raises :class:`DiscoveryError` when the runtime cannot say."""
+    return bool(_ids(_runtime(), session_id))
+
+
 def _ours(labels: dict) -> bool:
     """The filters again, on the record itself: everything downstream of
     discovery may remove the container."""

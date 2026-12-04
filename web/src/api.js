@@ -137,10 +137,6 @@ export function fetchTimeSettings() {
   return request('api/time/settings')
 }
 
-export function addTimePerson(person) {
-  return request('api/time/people', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(person) })
-}
-
 // A list given replaces the stored one; `add` is ['slack:U…'] moved from whoever had it.
 export function updateTimePerson(key, changes) {
   return request(`api/time/people/${encodeURIComponent(key)}`, {
@@ -148,8 +144,79 @@ export function updateTimePerson(key, changes) {
   })
 }
 
-export function removeTimePerson(key) {
-  return request(`api/time/people/${encodeURIComponent(key)}`, { method: 'DELETE' })
+// People and grants (#754). Every write answers the whole access view:
+// `{projects_mode, grants_active, people, grants, env_lists, people_problems}`.
+export function fetchAccess() {
+  return request('api/access')
+}
+
+// The account the transport confirms for a Slack handle or id, or an MXID.
+export function lookupAccount(transport, query) {
+  return request('api/people/lookup', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ transport, query }) })
+}
+
+export function addPerson(person) {
+  return request('api/people', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(person) })
+}
+
+export function updatePerson(key, changes) {
+  return request(`api/people/${encodeURIComponent(key)}`, {
+    method: 'PATCH', headers: jsonHeaders, body: JSON.stringify(changes),
+  })
+}
+
+export function removePerson(key) {
+  return request(`api/people/${encodeURIComponent(key)}`, { method: 'DELETE' })
+}
+
+// A person's one-time code for the host unlock (#754 slice 4). beginTotp answers
+// `{enrollment: {secret, uri, digits, period, expires_in}}`; confirming saves the
+// secret once a code from it checks out, and answers the access view.
+export function beginTotp(key) {
+  return request(`api/people/${encodeURIComponent(key)}/totp`, { method: 'POST', headers: jsonHeaders, body: '{}' })
+}
+
+export function confirmTotp(key, code) {
+  return request(`api/people/${encodeURIComponent(key)}/totp`, {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify({ code }),
+  })
+}
+
+export function removeTotp(key) {
+  return request(`api/people/${encodeURIComponent(key)}/totp`, { method: 'DELETE' })
+}
+
+// Clears a wrong-code stop on a person's host codes; answers the access view.
+export function clearHostStop(key) {
+  return request(`api/people/${encodeURIComponent(key)}/host-stop`, { method: 'DELETE' })
+}
+
+// A person's run limits (#764): `{per_channel, total}`, each a whole number or
+// null for no limit. Answers the access view.
+export function setPersonLimits(key, limits) {
+  return request(`api/people/${encodeURIComponent(key)}/limits`, {
+    method: 'PUT', headers: jsonHeaders, body: JSON.stringify(limits),
+  })
+}
+
+// Unlocks, locks, lapses, wrong codes, stops and clears, newest first: `{rows: [...]}`.
+export function fetchAccessAudit() {
+  return request('api/access/audit')
+}
+
+// place is 'any' or 'channel'; a channel is an id, #name, link or Matrix room.
+export function addGrant(grant) {
+  return request('api/grants', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(grant) })
+}
+
+export function updateGrant(id, scopes) {
+  return request(`api/grants/${encodeURIComponent(id)}`, {
+    method: 'PATCH', headers: jsonHeaders, body: JSON.stringify({ scopes }),
+  })
+}
+
+export function removeGrant(id) {
+  return request(`api/grants/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
 // null clears a key so the default (or an export) shows through.

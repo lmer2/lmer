@@ -213,7 +213,7 @@ from . import mute
 logger = logging.getLogger("lmer_platform.spawn")
 
 __all__ = [
-    "SpawnError", "CapacityError", "RunAlreadyLive", "SlotOccupied", "ThreadHeld",
+    "SpawnError", "CapacityError", "RunLimitReached", "RunAlreadyLive", "SlotOccupied", "ThreadHeld",
     "live_session_for_run", "concurrent_sessions_note", "schema_two",
     "LAUNCH_UID_FLAG",
     "SpawnRequest", "SpawnResult", "ANSWER_FLAG", "SESSION_FLAG",
@@ -487,6 +487,18 @@ class SpawnError(RuntimeError):
 
 class CapacityError(SpawnError):
     """Raised when the concurrency cap would be exceeded."""
+
+
+class RunLimitReached(CapacityError):
+    """The person whose request this start serves is at a run limit (#764).
+
+    A :class:`CapacityError`, so every start route answers it 429; *refusal* is
+    the structured body :func:`lmer_platform.run_limits.refusal` built.
+    """
+
+    def __init__(self, refusal: dict) -> None:
+        super().__init__(refusal["message"])
+        self.refusal = refusal
 
 
 class RunAlreadyLive(SpawnError):
@@ -3943,8 +3955,9 @@ def _spawn_session(
     publish_registration: Optional[Callable[[Callable[[], None], str, int], None]],
     refuse_held_targets: bool,
 ) -> SpawnResult:
-    # deferred: cycle — project_requests (via assistant) and project_threads (via connectors) import this module at top
-    from . import project_requests, project_threads
+    # run_limits closes its loop through grants → matrix_chat.connector → transcripts.
+    # deferred: cycle — project_requests (via assistant), project_threads (via connectors) and run_limits import this module at top
+    from . import project_requests, project_threads, run_limits
 
     request = request.validate()
     if kind not in registry.SESSION_KINDS:
@@ -3977,6 +3990,17 @@ def _spawn_session(
                 f"concurrency cap reached: {live}/{worker_cap} "
                 "worker sessions already running"
             )
+    owner = run_limits.owner_for(project_requests.acting_request()) if kind == registry.WORKER_KIND else None
+    try:
+        refused = run_limits.refusal(owner)
+    except StoreError as exc:
+        # Refused before any effect, like a limit, so the same request may try again.
+        project_requests.refused_before_effect()
+        raise CapacityError(f"run limits could not be checked: the session registry could not be read ({exc})") from exc
+    if refused:
+        # Before any effect, so the request may start again once a run is shut down.
+        project_requests.refused_before_effect()
+        raise RunLimitReached(refused)
 
     # After the cap, so a host that is simply full says so rather than blaming
     # the slot.
@@ -4247,6 +4271,7 @@ def _spawn_session(
         )
         if projects.enabled():
             projects.bind_session(session_id, workspace_id, run_ref)
+            run_limits.record(session_id, owner)
             if run_ref:
                 projects.bind_run(run_ref, workspace_id)
                 projects.remember_launch(run_ref, request.slot, request.preset)

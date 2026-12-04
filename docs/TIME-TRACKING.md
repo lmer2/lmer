@@ -90,12 +90,17 @@ override:
 - **`name`** is for display and defaults to the key.
 - **`slack`** lists the person's Slack user ids. **`matrix`** lists their MXIDs
   (`@user:server`). An identity may be listed under one person only.
+- **`track_time`** says whether this platform tracks the person's time
+  ([Not tracked](#not-tracked)). Absent means `true`, so everyone listed before
+  the setting existed is tracked. Every add through the API writes it: `false`
+  unless the add asks for `true`, except the first person listed, who is
+  tracked.
 - **`default_person`** is the person the operator credential acts for: the
   control UI, the web chat, and `lmer-ctl` run with the shared secret. It must
-  name a listed person. With exactly one person listed it is optional: that
-  person is the default. With several listed and none named, those surfaces
-  cannot start or stop time (`409 time_no_default_person`), and web-chat
-  messages are not activity.
+  name a listed person, and that person must be tracked. With exactly one
+  person listed it is optional: that person is the default. With several
+  listed and none named, those surfaces cannot start or stop time
+  (`409 time_no_default_person`), and web-chat messages are not activity.
 
 An edit through the settings page, the API or `lmer-ctl` applies to the running
 daemon at once ([Settings](#settings)). A hand edit to `config.json` is read
@@ -115,7 +120,46 @@ thread never starts someone else's clock.
 
 A human the registry does not list is remembered (the last 100 identities) and
 shown as `unmapped` in `GET /api/time/status`, as `slack:<id>` or
-`matrix:<mxid>`. Add them to `people` to track them.
+`matrix:<mxid>`. Add them to `people` to track them. A listed person who is
+not tracked maps to nobody and is not shown as unmapped.
+
+### Not tracked
+
+The operator keeps a person out of time tracking on this platform with
+`track_time: false` (issue #777): the **Time** switch on their row in
+**Platform settings → People and access**, `PATCH /api/time/people/{key}`
+`{"track_time": false}`, or `lmer-ctl time person set KEY --no-track`. The person
+cannot change it. For a person who is not tracked:
+
+- Their messages and actions start, extend and switch nothing, and they are
+  credited to no timer.
+- Every time route an assistant calls for them answers
+  `403 time_not_tracked`, "The operator has turned time tracking off for
+  *name* on this platform.": status, start, stop, away and back, edits,
+  automatic on or off, entries, and `time/me`. So does an assistant's
+  `PATCH /api/time/project` when the person who asked is not tracked; an asker
+  it cannot name is let through, as before.
+- Their grants, run limits and one-time code are unchanged; the `time` scope
+  still decides whether they may ask Ratchet about time at all.
+
+Turning tracking off ends a running timer as removing the person does (see
+[Settings](#settings)); after a hand edit of `config.json`, at the daemon's next
+start. Their entries are kept and written. Turning it back on counts their next
+activity; nothing in between is filled in.
+
+While tracking is off (switched off, or a broken time setting), every per-person
+time route answers `503 time_tracking_off`. `time/me` and an assistant's project
+time settings still refuse a not-tracked person then: they read each person's own
+entry, so a malformed entry elsewhere in the people list does not let one through.
+
+The person the operator credential acts for (`default_person`, or the only
+person listed) cannot be turned off, and a person who is not tracked cannot be
+named `default_person`: either write is refused with `400
+time_settings_invalid`. A hand edit of `config.json` that turns them off leaves
+the operator credential acting for nobody (`409 time_no_default_person`, saying
+that person is not tracked), and the daemon logs
+`platform_default_person_not_tracked` once. Removing the default person is
+refused when it would leave only a person who is not tracked.
 
 ## Settings
 
@@ -128,11 +172,12 @@ the platform-wide time settings, so nothing needs a hand edit to `config.json`:
   at that moment (`manual`). Removing a person ends their running timer the
   same way. Their entries are written when tracking next runs. A hand edit of
   `config.json` and a restart does not end them.
-- **People**: add, edit and remove people, their Slack user ids and Matrix ids,
-  and the default person. Ids that wrote recently but are not listed are shown
-  under **Not listed yet** (status's `unmapped`): **Add to…** puts one on a
-  person in one click, moving it from anyone who had it, or starts a new person
-  with it.
+- **People**: the default person. Ids that wrote recently but are not listed
+  are shown under **Not listed yet** (status's `unmapped`): **Add to…** puts one
+  on a person in one click, moving it from anyone who had it. People themselves,
+  and their Slack and Matrix ids, are added, edited and removed under
+  **Platform settings → People and access**, where the same registry also holds
+  [grants](PEOPLE-AND-GRANTS.md).
 - **Defaults**: the settings in [Platform settings](#platform-settings) below.
   Each field says when an environment variable is exported and wins over it.
   Below them, every project's idle grace, its own or the default it inherits.
@@ -160,8 +205,10 @@ Who may change what:
   is refused. Their Slack or Matrix id is never taken from the request body. A key another person holds
   is refused, so an asker cannot attach themselves to someone else, and with
   nobody listed it lists no one: the first person is the one the operator
-  credential acts for. It sets only its own project's time settings. Everything
-  else answers `403 time_settings_operator_only`.
+  credential acts for. A person it lists this way is not tracked until the
+  operator turns them on ([Not tracked](#not-tracked)). It sets only its own
+  project's time settings, and neither those nor `time/me` for someone who is
+  not tracked. Everything else answers `403 time_settings_operator_only`.
 - **A connector credential** changes nothing.
 
 Listing a second person when nobody was named `default_person` stores the
@@ -803,7 +850,8 @@ ignored. Each credential acts as follows:
      still-queued request is skipped;
   3. the latest human `message` or `answer` on the assistant's own session.
 
-  An author the registry does not map is refused. The daemon does not fall
+  An author the registry does not map is refused, and so is a listed person
+  who is not tracked (`time_not_tracked`). The daemon does not fall
   back to an earlier one, because the latest human is who asked. An assistant
   can track time only on its own project. A start there still switches a timer
   running on another project, because a person has one running timer. A stop
@@ -829,8 +877,8 @@ Every route is under the platform's usual authentication. Refusals answer
 | `PATCH /api/time/current` `{client?, title?, fields?, record?, base?}` | Edit the running timer. An omitted value is left as it is; `""` clears it. A change after time has accrued splits the entry (outcome `split`). `base` holds the values the caller's form loaded: a value equal to it is not an edit. |
 | `PUT /api/time/auto` `{on, record?}` | Turn the acting person's automatic tracking on (`true`) or off (`false`); off stays until turned on. Turning it on ends a running automatic timer at its last activity when tracking was off, and the reply then carries that `entry`, `seq` and `kept` too. The reply carries `automatic` and the running timer; for an assistant on another project, the timer and the finished entry are null. `400 time_invalid` when `on` is not a boolean. |
 | `GET /api/time/settings` | `tracking` (`{switch, runs, problems, live}`), `people` as stored, `default_person` (`{stored, effective}`), `defaults` (per setting: `value`, `source` (`env`, `config.json` or `default`), `stored`, `env`, `kind` (`int`, `bool` or `text`), `default`, and `minimum` for an `int`), `projects` (`[{workspace_id, name, idle_grace_minutes, effective_idle_grace_minutes}]`) and `unmapped`. |
-| `POST /api/time/people` `{key, name?, slack?, matrix?}` | Operator. Add a person. `409 time_person_exists` for a listed key. |
-| `PATCH /api/time/people/{key}` `{name?, slack?, matrix?, add?}` | Operator. A list given replaces the stored one; `add` (`["slack:U…", "matrix:@…"]`) appends ids, moving each from whoever had it. The key cannot change. |
+| `POST /api/time/people` `{key, name?, slack?, matrix?, track_time?}` | Operator. Add a person, not tracked unless `track_time` is `true` (the first person is tracked). `409 time_person_exists` for a listed key. |
+| `PATCH /api/time/people/{key}` `{name?, slack?, matrix?, add?, track_time?}` | Operator. A list given replaces the stored one; `add` (`["slack:U…", "matrix:@…"]`) appends ids, moving each from whoever had it. `track_time` turns tracking on or off ([Not tracked](#not-tracked)). The key cannot change. |
 | `DELETE /api/time/people/{key}` | Operator. Remove a person; a `default_person` naming them is cleared. |
 | `PATCH /api/time/defaults` `{tracking?, default_person?, idle_grace_minutes?, min_entry_seconds?, pause_hours?, title_max_age_days?, sweep_seconds?, writer_name?, writer_email?, count_actions?}` | Operator. `null` or `""` clears a key so the default shows through. |
 | `POST /api/time/me` `{key?, name?, record?}` | Assistant. List the person who asked under a new `key`, or rename them; the reply adds `person`, `created` and `identity`. `409 time_identity_listed` when they are already listed under another key. |
@@ -868,6 +916,7 @@ and handler definitions are read from the mirror.
 | `time_settings_unreadable` | 409 | a people, `default_person` or `time/me` write while `people` in config.json is not a list; fix the file by hand |
 | `time_settings_web_chat` | 422 | `time/me` for a web-chat message, which acts for `default_person` |
 | `time_registry_empty` | 409 | `time/me` with nobody listed: the operator lists the first person |
+| `time_not_tracked` | 403 | the person a call acts for is listed but not tracked ([Not tracked](#not-tracked)); `person` names their key |
 | `time_record_not_asker` | 403 | `time/me` naming a record that is not from the requester |
 | `time_no_request` | 403 | `time/me` listing or renaming outside a delivered conversation request |
 | `time_person_exists` / `time_person_unknown` / `time_identity_listed` | 409 / 404 / 409 | a key already listed, no such person, an asker listed under another key |
@@ -892,8 +941,8 @@ lmer-ctl time auto    on|off [--record ID]
 lmer-ctl time entries [--from DATE] [--to DATE] [--project P] [--client C]
                       [--handler H] [--status S] [--record ID]
 lmer-ctl time settings
-lmer-ctl time person add KEY [--name N] [--slack ID]... [--matrix MXID]...
-lmer-ctl time person set KEY [--name N] [--slack ID]... [--matrix MXID]...
+lmer-ctl time person add KEY [--name N] [--slack ID]... [--matrix MXID]... [--track|--no-track]
+lmer-ctl time person set KEY [--name N] [--slack ID]... [--matrix MXID]... [--track|--no-track]
                       [--add slack:ID|matrix:MXID]... [--clear-slack] [--clear-matrix]
 lmer-ctl time person remove KEY
 lmer-ctl time defaults set [--tracking on|off] [--default-person KEY]
@@ -948,7 +997,9 @@ value and says which one it used, or asks the person in the thread and retries
 with `--field`. A prompt in `status` is answered with
 `lmer-ctl time start --prompt ID --field KEY=VALUE`. A run about more issues
 than its target gets `lmer-ctl runs meta set <run key> --issue URL`. Ratchet
-never invents a value.
+never invents a value. A `time_not_tracked` refusal is the answer: Ratchet tells
+the person their time is not tracked here and the operator turned it off, and
+tries nothing else for them.
 
 "Set up time tracking for me" walks the person through
 [Settings](#settings) from the chat, asking only for what is missing: `time
@@ -1003,7 +1054,12 @@ process, outside lmer.
 - **Sidebar.** The project that is tracking carries a timer icon: plain for
   manual, with arrows for automatic.
 - **Platform settings → Time tracking.** The switch, the people and the
-  platform-wide defaults ([Settings](#settings)).
+  platform-wide defaults ([Settings](#settings)). The default-person picker
+  offers tracked people only.
+- **Platform settings → People and access.** The **Time** switch on each person's
+  row, greyed out for the person the control UI acts for, and a "time not
+  tracked" chip when it is off. The add form's **Track time** switch starts off,
+  or on and fixed for the first person ([Not tracked](#not-tracked)).
 - **Project settings → Time tracking.** Project key, tracking handler, client
   labels and idle grace. The project key offers the work repo's registry
   short names ([Projects](#projects)). The section is hidden while tracking is

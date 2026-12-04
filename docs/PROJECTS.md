@@ -422,7 +422,9 @@ issue #518 drew).
   empty it binds none, so the question is answered on Slack or the platform. On
   a session with a bus, the ask-directory answer route refuses the assistant
   (409) until the question reaches the bus, where the same refusals apply
-  ([COMMS.md](./COMMS.md) §6). A question the session has closed unanswered is
+  ([COMMS.md](./COMMS.md) §6). Once the operator saves the first grant, the
+  `operator` scope decides on both transports instead of that list, except in a
+  run launched from a shell ([People and grants](PEOPLE-AND-GRANTS.md#connected-threads)). A question the session has closed unanswered is
   answered by file for every caller, which returns the reason the session gave.
 - **Wind-down.** A wind-down's prompt names whoever asked for it. The
   operator's says "The operator has asked you to wind this session down". The

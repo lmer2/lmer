@@ -537,6 +537,11 @@ ROUTE_TABLE = [
     (["time", "person", "set", "sam", "--add", "slack:U0NEW", "--clear-matrix"], "PATCH",
      "/api/time/people/sam", None, {"matrix": [], "add": ["slack:U0NEW"]}),
     (["time", "person", "remove", "sam"], "DELETE", "/api/time/people/sam", None, None),
+    # #777: the operator's track-time flag.
+    (["time", "person", "add", "sam", "--track"], "POST", "/api/time/people", None,
+     {"key": "sam", "track_time": True}),
+    (["time", "person", "set", "sam", "--no-track"], "PATCH", "/api/time/people/sam", None,
+     {"track_time": False}),
     (["time", "defaults", "set", "--tracking", "off", "--idle-grace-minutes", "20",
       "--default-person", ""], "PATCH", "/api/time/defaults", None,
      {"tracking": False, "idle_grace_minutes": "20", "default_person": ""}),
@@ -1298,3 +1303,10 @@ def test_task_add_reads_a_description_file_and_refuses_both_sources(tmp_path):
     assert call.body == {"title": "Merge !12", "description": "Merging closes `#34`.\n"}
     with pytest.raises(SystemExit):
         build("task", "add", "Merge !12", "--description", "x", "--description-file", str(body))
+
+
+def test_track_and_no_track_cannot_be_given_together(configured, capsys):
+    transport = Recorder()
+    with pytest.raises(SystemExit):
+        ctl.main(["time", "person", "set", "sam", "--track", "--no-track"], transport=transport)
+    assert transport.calls == []

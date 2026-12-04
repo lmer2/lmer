@@ -134,6 +134,7 @@ from . import session_threads
 from . import statusline
 from . import transcripts
 from . import documents, uploads, usage_api, usage_live, usage_rollup
+from . import grants, host_unlock, open_threads, people_lookup, run_limits, totp
 from .answer import AnswerError, AnswerRequest, answer_run
 from .ask import AskChannelError
 from .uploads import UploadError
@@ -204,6 +205,7 @@ from .slots import (
 from .spawn import (
     CapacityError,
     RunAlreadyLive,
+    RunLimitReached,
     SlotOccupied,
     SpawnError,
     SpawnRequest,
@@ -229,7 +231,7 @@ from .workrepo import (
 )
 from . import channel_routes, projects, project_context as project_scope, project_requests, project_threads
 from . import timesheet_handlers, timetrack, timetrack_activity, timetrack_entries, timetrack_live, timetrack_runs
-from .people import CREDENTIAL_CONNECTOR, CREDENTIAL_OPERATOR, META_CREDENTIAL, Registry
+from .people import CREDENTIAL_CONNECTOR, CREDENTIAL_OPERATOR, META_CREDENTIAL, Registry, parse_registry
 from .people import identity_of as people_identity
 from . import time_settings
 
@@ -396,6 +398,8 @@ _CLOSED_ON_FILE = object()
 #: The commands the assistant may send a worker above ``none`` (#594): lmer's
 #: own, never a name a harness could pass to its model as an untagged turn.
 _DELEGATED_COMMANDS = frozenset({"/followup"})
+#: How often lapsed host unlocks are ended and announced (#754).
+HOST_SWEEP_SECONDS = 60
 
 #: The integer settings' keys in a config request body (issues #244, #317), spelled
 #: as their config fields rather than the launch settings' short names. **Derived**
@@ -2488,7 +2492,8 @@ def _caller_meta(meta: object, kind: str) -> Optional[dict]:
     if not isinstance(meta, dict):
         return None
     kept = {key: value for key, value in meta.items()
-            if key not in (bus_comms.META_AUTHORITY, META_CREDENTIAL, bus_comms.META_QUESTION_SCOPE)}
+            if key not in (bus_comms.META_AUTHORITY, META_CREDENTIAL, bus_comms.META_QUESTION_SCOPE,
+                           bus_comms.META_PERSON, bus_comms.META_PERSON_AUTHORITY)}
     if kind != bus_comms.KIND_QUESTION:
         kept.pop(bus_comms.META_OPERATOR_ONLY, None)
     return kept
@@ -2620,6 +2625,14 @@ def _session_events(hub: "comms.CommsHub", session_id: str):
         yield from events
 
 
+def not_tracked(registry: Registry, key: str) -> TimeRefusal:
+    """The refusal for a listed person the operator keeps out of time tracking (#777)."""
+    person = registry.untracked_person(key)
+    return TimeRefusal(403, "time_not_tracked",
+                       f"The operator has turned time tracking off for {person.name if person else key} "
+                       "on this platform.", person=key)
+
+
 def _record_person(registry: Registry, message: dict) -> str:
     """The person *message* speaks for, or the refusal saying why it speaks for nobody."""
     record = message.get("id")
@@ -2629,6 +2642,9 @@ def _record_person(registry: Registry, message: dict) -> str:
     person = registry.person_for(message)
     if person is not None:
         return person
+    untracked = registry.untracked_for(message)
+    if untracked is not None:
+        raise not_tracked(registry, untracked)
     identity = registry.unmapped(message)
     if identity is not None:
         raise TimeRefusal(403, "time_identity_unmapped",
@@ -2666,7 +2682,9 @@ def time_actor(caller: "Caller", registry: Registry, *, hub: "comms.CommsHub",
     - a connector credential acts for nobody.
 
     An author the registry does not map is refused, not passed over for an
-    earlier one: the latest human is who asked. Raises :class:`TimeRefusal`.
+    earlier one: the latest human is who asked. So is a listed person the
+    operator keeps out of time tracking (``time_not_tracked``, #777). Raises
+    :class:`TimeRefusal`.
     """
     acting = {"person": None, "name": None, "via": None, "record": None, "request_id": None}
     if caller.kind == CALLER_OPERATOR:
@@ -2674,6 +2692,11 @@ def time_actor(caller: "Caller", registry: Registry, *, hub: "comms.CommsHub",
             raise TimeRefusal(400, "time_record_not_operator",
                               "record names who asked on an assistant's session; the operator "
                               "credential always acts for default_person.")
+        if not registry.default_person and registry.untracked_default:
+            raise TimeRefusal(409, "time_no_default_person",
+                              f"default_person {registry.untracked_default!r} is not tracked, so the "
+                              "operator credential acts for nobody. Turn time tracking on for them in "
+                              "Platform settings → People and access, or name another default_person.")
         if not registry.default_person:
             raise TimeRefusal(409, "time_no_default_person",
                               "No default_person is set in the platform config, so the operator "
@@ -2695,6 +2718,9 @@ def time_actor(caller: "Caller", registry: Registry, *, hub: "comms.CommsHub",
     elif request_id and _handling(request_id, caller.session_id):
         row = project_requests.get(request_id)
         person = registry.person_for_sender(row["transport"], row["sender"])
+        untracked = registry.untracked_sender(row["transport"], row["sender"])
+        if untracked is not None:
+            raise not_tracked(registry, untracked)
         if person is None:
             raise TimeRefusal(403, "time_identity_unmapped",
                               f"The conversation request's sender {row['transport']}:{row['sender']} "
@@ -2705,7 +2731,8 @@ def time_actor(caller: "Caller", registry: Registry, *, hub: "comms.CommsHub",
         for event in _session_events(hub, caller.session_id):
             message = event.message
             if message.get("kind") in _HUMAN_KINDS and (
-                    registry.person_for(message) or registry.unmapped(message)):
+                    registry.person_for(message) or registry.untracked_for(message)
+                    or registry.unmapped(message)):
                 latest = message
         if latest is None:
             raise TimeRefusal(422, "time_no_record",
@@ -2890,11 +2917,21 @@ def create_app(
         def _shared_build(_status):
             return lambda: (builder(config), None)
 
+    async def _host_sweeper():
+        """End and announce lapsed host unlocks (#754, spec section 9)."""
+        while True:
+            await asyncio.sleep(HOST_SWEEP_SECONDS)
+            try:
+                await asyncio.to_thread(host_unlock.sweep)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("host_unlock_sweep_failed error=%s", type(exc).__name__)
+
     @contextlib.asynccontextmanager
     async def lifespan(app_):
         # The monitor runs on the loop it measures; it needs no pool thread, so
         # it still reports when the pool is full.
         task = asyncio.create_task(monitor.run(), name="platform-loop-monitor")
+        sweeper = asyncio.create_task(_host_sweeper(), name="platform-host-sweeper")
         try:
             if ingress:
                 async with ingress.lifespan(app_):
@@ -2903,9 +2940,10 @@ def create_app(
                 yield
         finally:
             auth_manager.shutdown()
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            for running in (task, sweeper):
+                running.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await running
 
     app = FastAPI(title="lmer platform", version=str(SCHEMA_VERSION), lifespan=lifespan)
     app.router.route_class = project_api.WorkspaceRoute
@@ -3511,6 +3549,14 @@ def create_app(
             "  PATCH /api/time/people/{key} edit one {name?,slack?,matrix?,add?}\n"
             "                              (operator)\n"
             "  DELETE /api/time/people/{key} remove one (operator)\n"
+            "  GET  /api/access            people, grants and what the host allow\n"
+            "                              lists still decide (read only)\n"
+            "  POST /api/people/lookup     confirm an account {transport,query}\n"
+            "  POST|PATCH|DELETE /api/people[/{key}]  the registry (operator)\n"
+            "  PUT  /api/people/{key}/limits {per_channel,total} live runs;\n"
+            "                              null is no limit (operator)\n"
+            "  POST|PATCH|DELETE /api/grants[/{id}]   {person,place,scopes,channel?}\n"
+            "                              (operator; never through chat)\n"
             "  PATCH /api/time/defaults    {tracking?,default_person?,<setting>?};\n"
             "                              null clears (operator)\n"
             "  POST /api/time/me           list or rename the person an assistant\n"
@@ -3652,14 +3698,29 @@ def create_app(
         return value
 
     def _time_acting(tracker: "timetrack.Tracker", caller: Caller, record: Optional[str]) -> dict:
+        return _time_actor_for(Registry.from_config(tracker.config), caller, record)
+
+    def _time_actor_for(registry: Registry, caller: Caller, record: Optional[str]) -> dict:
         request_id = None
         if caller.is_assistant and record is None:
             binding = project_api.capture()
             request_id = binding.get("request_id")
             if not request_id and binding.get("workspace_id"):
                 request_id = project_requests.bound(binding["workspace_id"])
-        return time_actor(caller, Registry.from_config(tracker.config), hub=_require_hub(),
-                          record=record, request_id=request_id)
+        return time_actor(caller, registry, hub=_require_hub(), record=record, request_id=request_id)
+
+    def _refuse_untracked_asker(caller: Caller, record: Optional[str]) -> None:
+        """Refuse an assistant's time-settings write for a person the operator keeps
+        out of time tracking (#777). An asker it cannot name is let through, as
+        before the flag: that is not a person known to be kept out."""
+        if not caller.is_assistant:
+            return
+        try:
+            _time_actor_for(Registry.not_tracked(load_config()), caller, record)
+        except TimeRefusal as exc:
+            if exc.detail.get("code") == "time_not_tracked":
+                project_requests.refused_before_effect()
+                raise
 
     def _time_scope(caller: Caller, workspace_id: Optional[str]) -> Optional[str]:
         """*workspace_id*, or for an assistant its own project, refusing any other."""
@@ -3991,10 +4052,22 @@ def create_app(
         """The registry, the switch and the platform-wide time defaults, with where each came from."""
         return _time_settings_reply(caller)
 
+    enrollments = totp.Enrollments()
+
+    def _forget_person(key: str) -> None:
+        """What a removed person, or a reused key, leaves behind (#754): grants, a
+        pending or saved one-time code, an open host unlock, and run limits (#764)."""
+        grants.remove_person(key)
+        run_limits.remove_person(key)
+        enrollments.cancel(key)
+        with contextlib.suppress(totp.TotpError):  # not a person key: nothing was saved under it
+            totp.remove(key)
+        host_unlock.forget(key)
+
     @app.post("/api/time/people", dependencies=guard)
     def time_person_add(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
         _time_operator_only(caller, "Adding a person")
-        return _time_store(lambda current: time_settings.add_person(current, body), caller)
+        return _time_store(_adding(body), caller)
 
     @app.patch("/api/time/people/{key}", dependencies=guard)
     def time_person_edit(key: str, body: Optional[dict] = None,
@@ -4005,7 +4078,237 @@ def create_app(
     @app.delete("/api/time/people/{key}", dependencies=guard)
     def time_person_remove(key: str, caller: Caller = Depends(require_secret)) -> dict:
         _time_operator_only(caller, "Removing a person")
-        return _time_store(lambda current: time_settings.remove_person(current, key), caller)
+        reply = _time_store(lambda current: time_settings.remove_person(current, key), caller)
+        _forget_person(key)
+        return reply
+
+    # --- people and grants (issue #754, docs/PEOPLE-AND-GRANTS.md) ---
+    #
+    # Read by the operator and by Ratchet, which explains them; written by the
+    # operator credential only, whatever scopes a chat request carries (G7).
+
+    def _access_operator_only(caller: Caller, what: str) -> None:
+        if caller.kind != CALLER_OPERATOR:
+            raise TimeRefusal(403, "access_operator_only",
+                              f"{what} is for the operator: Platform settings → People and access. "
+                              "People and grants never change through chat.")
+
+    def _adding(body: Optional[dict]) -> Callable[[dict], dict]:
+        """The add's ``config.json`` compute. Once :func:`time_settings.add_person`
+        has passed its duplicate check against the stored list, the key is nobody's,
+        so any grants under it were left by an earlier person (a hand edit leaves
+        them) and go before the person is written: a later failure leaves no new
+        identity holding them, and a listed key never reaches the drop."""
+        def compute(current: dict) -> dict:
+            changes = time_settings.add_person(current, body)
+            key = (body or {}).get("key")
+            if isinstance(key, str) and key.strip():
+                _forget_person(key.strip())
+            return changes
+        return compute
+
+    def _access_reply(home: Optional[str] = None, *, everything: bool = True) -> dict:
+        """The access view; for an assistant (*everything* false), only the grants
+        that reach its own project *home*, and nobody's transport ids."""
+        config = load_config()
+        registry = Registry.for_access(config)
+        listed = grants.listing()
+        stopped = set(host_unlock.stopped_people()) if projects.enabled() else set()
+        limits, live_runs = run_limits.all_limits(), run_limits.live_counts() if everything else {}
+        people_rows = [{"key": person.key, "name": person.name, "slack": list(person.slack),
+                        "matrix": list(person.matrix), "track_time": person.track_time,
+                        "totp": totp.enrolled(person.key),
+                        "host_stopped": person.key in stopped,
+                        "limits": limits.get(person.key) or {"per_channel": None, "total": None},
+                        "live_runs": live_runs.get(person.key, 0)}
+                       for person in registry.persons]
+        problems = list(registry.problems)
+        if not everything:
+            listed = [grant for grant in listed if grant["place"] == grants.PLACE_ANY or grant["project_id"] == home]
+            keys = {grant["person"] for grant in listed}
+            people_rows = [{**row, "slack": [], "matrix": [], "totp": False, "host_stopped": False, "live_runs": None}
+                           for row in people_rows if row["key"] in keys]
+            problems = ["the people list in config.json has a problem; the operator sees it"] if problems else []
+        return {
+            "projects_mode": projects.enabled(),
+            "grants_active": grants.active(),
+            # Whom the operator credential acts for; their tracking cannot be turned off (#777).
+            "default_person": parse_registry(config.people, config.default_person)[1]
+            if everything and not problems else None,
+            "people": people_rows,
+            "people_problems": problems,
+            "grants": listed,
+            # A people list with a problem lists nobody; its grants are not orphans.
+            "orphaned_grants": [grant["id"] for grant in listed
+                                if grant["person"] not in {row["key"] for row in people_rows}]
+            if everything and not problems else [],
+            "env_lists": grants.env_lists(),
+        }
+
+    @app.post("/api/access/poster", dependencies=guard)
+    def access_poster(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """Who a human post in a connected thread is, and what it carries (#754 slice 3).
+
+        For the connectors: ``active`` is whether grants decide; ``person`` the
+        registry key behind *sender*; ``scopes`` what their grants give in the
+        run's own project from this conversation; ``open`` whether the
+        connection relays people without a grant. Without a *session* (a run
+        launched from a shell) grants do not decide.
+        """
+        if caller.kind != CALLER_OPERATOR:
+            # The connectors ask with the host's secret; nobody else learns who holds grants.
+            raise TimeRefusal(403, "access_operator_only", "Only this host's connectors ask who a thread's poster is.")
+        body = body or {}
+        transport, sender = body.get("transport"), body.get("sender")
+        conversation, root, session = body.get("conversation"), body.get("root"), body.get("session")
+        if not all(isinstance(value, str) and value for value in (transport, sender, conversation, root)):
+            raise TimeRefusal(400, "access_poster_invalid", "transport, sender, conversation and root are needed.")
+        if not isinstance(session, str) or not session or not grants.active():
+            # No platform session is a shell-launched run: grants do not apply to it (#754).
+            return {"active": False, "person": None, "scopes": [], "open": False}
+        try:
+            home = projects.session_home(session)
+            known = home is not None or read_session(session) is not None
+        except RegistryError:
+            known = False
+        if not known:
+            # Not 404, which a connector reads as a daemon from before grants. A
+            # guess at the run's project could hand out another project's grants.
+            raise TimeRefusal(409, "access_poster_session_unknown",
+                              "This daemon has no session by that id; the post waits.")
+        person = Registry.for_access(load_config()).person_for_sender(transport, sender)
+        home = home or projects.GENERAL
+        held = grants.scopes_in_thread(person, transport, conversation, home) if person else ()
+        return {"active": True, "person": person, "scopes": list(held),
+                "open": open_threads.is_open(session, open_threads.thread_key(transport, conversation, root))}
+
+    @app.get("/api/access", dependencies=guard)
+    def access_read(caller: Caller = Depends(require_secret)) -> dict:
+        """People, grants, and what the host allow lists still decide."""
+        if caller.kind == CALLER_OPERATOR:
+            return _access_reply()
+        if caller.is_assistant:
+            return _access_reply(projects.session_home(caller.session_id), everything=False)
+        raise TimeRefusal(403, "access_operator_only", "People and grants are read by the operator and the assistant.")
+
+    @app.post("/api/people/lookup", dependencies=guard)
+    def people_lookup_route(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """The account a Slack handle or id, or an MXID, names, as the transport confirms it."""
+        _access_operator_only(caller, "Looking up an account")
+        body = body or {}
+        try:
+            return {"account": people_lookup.lookup(body.get("transport"), body.get("query")).to_dict()}
+        except people_lookup.LookupRefused as exc:
+            raise TimeRefusal(exc.status, f"lookup_{exc.code}", str(exc)) from exc
+        except ThreadError as exc:
+            raise TimeRefusal(exc.status, "lookup_unavailable", str(exc)) from exc
+
+    @app.post("/api/people", dependencies=guard)
+    def people_add(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        _access_operator_only(caller, "Adding a person")
+        _time_write(_adding(body), caller)
+        _time_apply()
+        return _access_reply()
+
+    @app.patch("/api/people/{key}", dependencies=guard)
+    def people_edit(key: str, body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        _access_operator_only(caller, "Editing a person")
+        _time_write(lambda current: time_settings.edit_person(current, key, body or {}), caller)
+        _time_apply()
+        return _access_reply()
+
+    @app.delete("/api/people/{key}", dependencies=guard)
+    def people_remove(key: str, caller: Caller = Depends(require_secret)) -> dict:
+        _access_operator_only(caller, "Removing a person")
+        _time_write(lambda current: time_settings.remove_person(current, key), caller)
+        _time_apply()
+        _forget_person(key)
+        return _access_reply()
+
+    @app.get("/api/access/audit", dependencies=guard)
+    def access_audit(caller: Caller = Depends(require_secret)) -> dict:
+        """Unlocks, locks, lapses, wrong codes and stops of ``host``, newest first (#754 slice 4)."""
+        _access_operator_only(caller, "Reading the host audit")
+        return {"rows": host_unlock.audit_rows() if projects.enabled() else []}
+
+    def _enrolling(key: str, caller: Caller):
+        """The registered person *key* is, for the operator's TOTP enrollment."""
+        _access_operator_only(caller, "Enrolling a one-time code")
+        person = next((person for person in Registry.for_access(load_config()).persons if person.key == key), None)
+        if person is None:
+            raise TimeRefusal(404, "totp_person_unknown", f"{key!r} is not in the people list.")
+        return person
+
+    @app.post("/api/people/{key}/totp", dependencies=guard)
+    def people_totp(key: str, body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """Enroll *key* for the ``host`` unlock (#754 slice 4): an empty body
+        begins with a fresh secret, ``{"code": …}`` confirms and saves it."""
+        _enrolling(key, caller)
+        body = body or {}
+        try:
+            if "code" not in body:
+                return {"enrollment": enrollments.begin(key, f"{key}@lmer")}
+            replacing = totp.enrolled(key)
+            enrollments.confirm(key, body.get("code"))
+        except totp.TotpError as exc:
+            raise TimeRefusal(exc.status, exc.code, str(exc)) from exc
+        if replacing:
+            host_unlock.end(key, "ended_code_replaced")
+        return _access_reply()
+
+    @app.delete("/api/people/{key}/totp", dependencies=guard)
+    def people_totp_remove(key: str, caller: Caller = Depends(require_secret)) -> dict:
+        _enrolling(key, caller)
+        enrollments.cancel(key)
+        totp.remove(key)
+        host_unlock.end(key, "ended_code_removed")
+        return _access_reply()
+
+    @app.delete("/api/people/{key}/host-stop", dependencies=guard)
+    def people_host_stop_clear(key: str, caller: Caller = Depends(require_secret)) -> dict:
+        """The operator clears a wrong-code stop on *key*'s host codes (#754, spec section 9)."""
+        _access_operator_only(caller, "Clearing a host code stop")
+        if not projects.enabled() or not host_unlock.clear_stop(key):
+            raise TimeRefusal(404, "host_stop_none", f"{key!r} has no host code stop to clear.")
+        return _access_reply()
+
+    @app.put("/api/people/{key}/limits", dependencies=guard)
+    def people_limits(key: str, body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """Set *key*'s run limits (#764): ``{per_channel, total}``, each a whole
+        number or ``null`` for no limit; both ``null`` clears them."""
+        _access_operator_only(caller, "Setting run limits")
+        known = [person.key for person in Registry.for_access(load_config()).persons]
+        run_limits.set_limits(key, body or {}, known=known)
+        return _access_reply()
+
+    @app.post("/api/grants", dependencies=guard)
+    def grant_add(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        _access_operator_only(caller, "Granting access")
+        body = body or {}
+        known = [person.key for person in Registry.for_access(load_config()).persons]
+        try:
+            grants.add(body.get("person"), body.get("place"), body.get("scopes"),
+                       channel=body.get("channel"), known=known)
+        except ThreadError as exc:
+            raise TimeRefusal(exc.status, "grant_channel_unresolved", str(exc)) from exc
+        return _access_reply()
+
+    @app.patch("/api/grants/{grant_id}", dependencies=guard)
+    def grant_edit(grant_id: int, body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        _access_operator_only(caller, "Changing a grant")
+        _host_left(grants.update(grant_id, (body or {}).get("scopes"))["person"])
+        return _access_reply()
+
+    @app.delete("/api/grants/{grant_id}", dependencies=guard)
+    def grant_remove(grant_id: int, caller: Caller = Depends(require_secret)) -> dict:
+        _access_operator_only(caller, "Removing a grant")
+        _host_left(grants.remove(grant_id))
+        return _access_reply()
+
+    def _host_left(person: str) -> None:
+        """A grant change that leaves *person* without ``host`` ends their unlock."""
+        if not grants.holds(person, host_unlock.SCOPE_HOST):
+            host_unlock.end(person, "ended_no_host")
 
     @app.patch("/api/time/defaults", dependencies=guard)
     def time_defaults(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
@@ -4084,6 +4387,18 @@ def create_app(
             key, name = _time_text(body, "key"), _time_text(body, "name")
             identity = _asker_identity(caller, _time_text(body, "record"),
                                        writing=key is not None or name is not None)
+            time_registry = Registry.not_tracked(load_config())
+            untracked = time_registry.untracked_sender(*identity)
+            if untracked is not None:
+                raise not_tracked(time_registry, untracked)
+            if (key is not None or name is not None) and grants.active():
+                # Who an id belongs to decides whose grants it carries (#754):
+                # past renaming the asker's own entry, that is the operator's.
+                held = Registry.for_access(load_config()).person_for_sender(*identity)
+                if held is None or key not in (None, held):
+                    raise TimeRefusal(403, "access_operator_only",
+                                      "Once grants are active, only the operator maps a Slack or Matrix id to a "
+                                      "person: Platform settings → People and access.")
             _time_write(compute, caller)
         except TimeRefusal:
             project_requests.refused_before_effect()
@@ -4110,6 +4425,7 @@ def create_app(
         workspace_id = _time_scope(caller, _time_text(body, "project"))
         if not workspace_id:
             raise TimeRefusal(400, "time_project_required", "Name the project: project is its workspace id.")
+        _refuse_untracked_asker(caller, _time_text(body, "record"))
         changes = {named[key]: (None if value == "" else value)
                    for key, value in body.items() if key in named}
         if not changes:
@@ -4244,6 +4560,27 @@ def create_app(
     # function, so the string annotation would not resolve.
     _request_state.__annotations__["request"] = Request
 
+    def _health_access() -> dict:
+        """Health's small share of the access view (#754): whether grants decide,
+        and once they do, the set lists left deciding DMs only. The full view is
+        ``GET /api/access``; liveness must not fail on the projects database."""
+        try:
+            active = grants.active()
+        except (sqlite3.Error, OSError, projects.ProjectError) as exc:
+            logger.warning("platform_health_access_unreadable error=%s", exc)
+            return {"grants_active": "unknown"}
+        if not active:
+            return {"grants_active": False}
+        try:
+            stopped = host_unlock.stopped_people()
+        except (sqlite3.Error, OSError, projects.ProjectError) as exc:
+            logger.warning("platform_health_host_stops_unreadable error=%s", exc)
+            stopped = []
+        return {"grants_active": True, "dm_only": [row["name"] for row in grants.env_lists(on=True)
+                                                   if row["set"] and row["status"] == grants.ENV_DM_ONLY],
+                # People whose host codes are stopped until the operator clears it (#754).
+                "host_stopped": stopped}
+
     def _health_body() -> dict:
         nonlocal started_ui
         status = mirror_status(config)
@@ -4256,6 +4593,7 @@ def create_app(
             "at": utc_now_iso(),
             "bind": config.base_url,
             "ingress": ingress_status.snapshot(),
+            "access": _health_access(),
             "ui": {"stale": bool(started_ui and serving_ui and serving_ui != started_ui)},
             "mirror": {
                 "present": status.present,
@@ -4431,6 +4769,9 @@ def create_app(
                 supervisor_authority_capped=caller.kind != CALLER_OPERATOR,
             )
             result = spawn_session(config, request)
+        # Before CapacityError, which it subclasses: the structured refusal names the runs (#764).
+        except RunLimitReached as exc:
+            raise HTTPException(status_code=429, detail=exc.refusal)
         except CapacityError as exc:
             raise HTTPException(status_code=429, detail=str(exc))
         # 409, and before SpawnError, which this subclasses: the request is well
@@ -5252,6 +5593,11 @@ def create_app(
         """
         channel, permalink = body.get("channel"), body.get("permalink")
         by = _author_of(caller, None) or caller.source_channel
+        # Relays posts from people without a grant too, stamped none (#754).
+        wants_open = body.get("open") is True
+        if wants_open and caller.kind != CALLER_OPERATOR:
+            # Opening a thread to people without a grant is access policy, as grants are (#754).
+            raise HTTPException(status_code=403, detail="only the operator opens a thread to people without a grant")
         try:
             if channel and permalink:
                 raise connectors.ThreadError(
@@ -5260,7 +5606,7 @@ def create_app(
                 )
             if channel:
                 record = session_threads.open_for(
-                    session_id, channel, title=body.get("title"), by=by,
+                    session_id, channel, title=body.get("title"), by=by, open_=wants_open,
                     # A root the *platform* posted, and stamped as such (#427):
                     # nobody's session wrote it, and the run this thread is being
                     # opened for should read it as the operator addressing it
@@ -5268,7 +5614,7 @@ def create_app(
                     poster=thread_posts.Poster.for_platform(_thread_label(caller, config)),
                 )
             else:
-                record = session_threads.connect(session_id, permalink, by=by)
+                record = session_threads.connect(session_id, permalink, by=by, open_=wants_open)
         except connectors.ThreadError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
         _note_check(caller, session_id=session_id)
@@ -6614,6 +6960,8 @@ def create_app(
         # catches a live session the recorded slug did not lead to.
         except RunAlreadyLive as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except RunLimitReached as exc:
+            raise HTTPException(status_code=429, detail=exc.refusal) from exc
         except CapacityError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except SpawnError as exc:
@@ -6695,6 +7043,8 @@ def create_app(
         # (no code) rather than as a request for another field, which is right.
         except RunAlreadyLive as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except RunLimitReached as exc:
+            raise HTTPException(status_code=429, detail=exc.refusal) from exc
         # Before SpawnError, which CapacityError subclasses: the cap is a 429 with
         # the numbers in it, and continuing a run is not a reason to exceed it.
         except CapacityError as exc:
@@ -7018,8 +7368,9 @@ def create_app(
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 
     @app.get("/api/assistant/requests", dependencies=guard)
-    def conversation_requests() -> dict:
-        return {"requests": project_requests.listing(project_scope.current())}
+    def conversation_requests(caller: Caller = Depends(require_secret)) -> dict:
+        return {"requests": project_requests.listing(project_scope.current(),
+                                                     include_refused=caller.kind == CALLER_OPERATOR)}
 
     @app.post("/api/assistant/requests/{request_id}/reply", dependencies=guard)
     def conversation_reply(request_id: str, body: dict, caller: Caller = Depends(require_secret)) -> dict:

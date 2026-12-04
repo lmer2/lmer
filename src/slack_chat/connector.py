@@ -25,7 +25,7 @@ from typing import Callable, Iterable, Mapping, Optional
 import requests
 
 from ask_channel import bus
-from lmer_cli import thread_access, thread_posts
+from lmer_cli import person_access, thread_access, thread_posts
 from lmer_cli.comms import CHANNEL_UBER, META_OPERATOR_ONLY, assistant_display_name, off_thread
 from lmer_cli.connector_delivery import RecoveryRequired, verified_rejection
 from lmer_cli.connector_lifecycle import PLATFORM_SESSION_ENV, ConnectorLifecycle
@@ -486,6 +486,9 @@ class SlackConnector(ConnectorLifecycle):
         self._launch_settings: Optional[dict] = None
         #: questions whose one free-text chance has been used (`_first_since`)
         self._answered_freely: set = set()
+        self._holds = person_access.Holds("slack_connector")
+        #: questions whose thread has been told who may answer them (#754)
+        self._answer_refusals: set = set()
         #: Whether the thread has been told this connector is listening — and so
         #: whether it is owed the line saying it has stopped.
         self._announced = False
@@ -634,11 +637,19 @@ class SlackConnector(ConnectorLifecycle):
                     self._state.save()
                 posted = resumed
                 for message, poster in ready:
-                    self._post_inbound(message, poster)
+                    try:
+                        self._post_inbound(message, poster)
+                    except person_access.PosterUnknown as exc:
+                        # Held, not failed (#754): this and the rest wait, in order,
+                        # for the next poll; the cursor does not move past them.
+                        self._holds.held(exc)
+                        self._stop.wait(self._holds.pause())
+                        return posted
                     with self._state.lock:
                         self._posters.ack(message)
                         self._state.save()
                     posted += 1
+                self._holds.clear()
             with self._state.lock:
                 latest = max((message.get("ts", "") for message in messages if message.get("ts")), default=None)
                 if latest and (self._cursor_ts is None or latest > self._cursor_ts):
@@ -712,14 +723,21 @@ class SlackConnector(ConnectorLifecycle):
                     self._accept_inbound(ts)
                     self._state.save()
                 return {}
+        refused = []
+
         def prepare():
+            human = poster is None and self._is_human(message)
+            # Asked first: a dropped or held post must not bring files into the store.
+            access = self._person_access(message) if human else None
+            if access is not None and not access.relayed:
+                logger.info("slack_connector_poster_without_grant ts=%s sender=%s", ts, message.get("user"))
+                return None
             body, attachments, unstaged = self._inbound_body(message)
             text = _with_references(body, attachments, unstaged)
             if not text:
                 return None
             if not ts:
                 raise ValueError("Slack input has no source timestamp")
-            human = poster is None and self._is_human(message)
             source = {"channel": CHANNEL, "author": self._author(message, poster),
                       "ref": f"{self.config.channel}:{self.config.thread_ts}:{ts}"}
             if human:
@@ -727,20 +745,41 @@ class SlackConnector(ConnectorLifecycle):
             kind, in_reply_to = "message", None
             oldest = self._oldest_open_question()
             if oldest is not None:
-                bound = answer_binding(text, oldest, first_since_question=self._first_since(oldest),
-                                       refuse_operator_only=not human)
+                # Once grants decide, binding a question follows the poster's scopes:
+                # operator for an operator-only one, answer for any other (#754).
+                # Before, any human here could answer either.
+                if access is not None and not access.may_answer(oldest):
+                    bound = None
+                    if answer_binding(text, oldest, first_since_question=self._first_since(oldest)) is not None:
+                        refused.append(oldest)
+                else:
+                    bound = answer_binding(text, oldest, first_since_question=self._first_since(oldest),
+                                           refuse_operator_only=not human)
                 if bound is not None:
                     kind, in_reply_to, text = "answer", oldest.get("id"), bound
-            human = poster is None and self._is_human(message)
-            return {"question": oldest.get("id") if oldest else None,
+            meta = thread_posts.relay_meta(poster, human)
+            if access is not None:
+                meta = {**(meta or {}), **access.meta()}
+            # Only a post that could have answered uses up the question's free-text slot.
+            could_answer = oldest is not None and (access is None or access.may_answer(oldest))
+            return {"question": oldest.get("id") if could_answer else None,
                     "human_receipt": human,
                     "request": {"kind": kind, "text": text, "source": source, "in_reply_to": in_reply_to,
-                                "meta": thread_posts.relay_meta(poster, human),
+                                "meta": meta,
                                 "attachments": [{k: v for k, v in item.items() if k != "reference"} for item in attachments]}}
-        return self._post_prepared(ts, prepare, lambda: self._accept_inbound(ts)) or {}
+        result = self._post_prepared(ts, prepare, lambda: self._accept_inbound(ts)) or {}
+        if refused:
+            self._note_answer_refused(refused[0], person_access.needed_scope(refused[0]))
+        return result
 
     def _accept_inbound(self, ref):
         self._accepted_inbound.add(ref)
+
+    def _person_access(self, message: dict):
+        """The poster's grant here, ``None`` while grants do not decide (#754).
+        Raises :class:`PosterUnknown` to hold the post for the next poll."""
+        return person_access.poster(CHANNEL, message.get("user"), self.config.channel,
+                                    self.config.thread_ts, self.config.platform_session)
 
     def _first_since(self, question: dict) -> bool:
         """Whether no human message has been accepted since this question."""

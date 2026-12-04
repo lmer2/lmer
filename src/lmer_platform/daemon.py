@@ -92,7 +92,7 @@ from .workrepo import (
     resolve_run_dir,
     run_dirs,
 )
-from . import projects, assistant, containers, detect, mute, project_context
+from . import projects, assistant, containers, detect, grants, mute, project_context
 
 logger = logging.getLogger("lmer_platform.daemon")
 
@@ -420,6 +420,24 @@ def _watch_for_attention(config) -> Detector:
     return detector
 
 
+def _access_notice() -> str:
+    """Which host allow lists are set and what they still decide, once grants
+    are active; empty before (the lists then work as they always did)."""
+    if not grants.active():
+        return ""
+    rows = [row for row in grants.env_lists() if row["set"]]
+    if not rows:
+        return "👥 Grants decide who reaches the assistant (Platform settings → People and access)."
+    ignored = [row["name"] for row in rows if row["status"] == grants.ENV_IGNORED]
+    dm_only = [row["name"] for row in rows if row["status"] == grants.ENV_DM_ONLY]
+    parts = ["👥 Grants decide who reaches the assistant."]
+    if dm_only:
+        parts.append(f"{', '.join(dm_only)} now decide direct messages only.")
+    if ignored:
+        parts.append(f"{', '.join(ignored)} is ignored, except in the threads of runs launched from a shell.")
+    return " ".join(parts)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     # deferred: import cost — uvicorn (~85 ms) loads only for `platform run`
     import uvicorn
@@ -472,6 +490,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(notice, flush=True)
 
     projects.migrate()
+    access_notice = _access_notice()
+    if access_notice:
+        print(access_notice, flush=True)
+        logger.info("platform_access %s", access_notice)
 
     # Before the detector's first tick sweeps: the sweep's strict registry read
     # treats a missing sessions directory as a lost registry and removes

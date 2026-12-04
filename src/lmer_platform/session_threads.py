@@ -50,7 +50,7 @@ SHORT_SESSION_CHARS = 4
 
 
 @session_operation
-def connect(session_id: str, permalink: object, *, by: str) -> dict:
+def connect(session_id: str, permalink: object, *, by: str, open_: bool = False) -> dict:
     """Connect *session_id* to the thread *permalink* names, and record it."""
     component = connectors.ensure_connectors()
     try:
@@ -61,7 +61,7 @@ def connect(session_id: str, permalink: object, *, by: str) -> dict:
         assistant.refuse_unusable_thread_list(session_id, permalink)
     except assistant.AssistantError as exc:
         raise _refused(exc) from None
-    record = component.connect(session_id, permalink, by=by)
+    record = component.connect(session_id, permalink, by=by, open_=open_)
     project_threads.remember(session_id, record["permalink"])
     assistant.note_thread_change(session_id, record["permalink"], connected=True)
     return record
@@ -104,6 +104,7 @@ def open_for(
     *,
     by: str,
     title: object = None,
+    open_: bool = False,
     env: Optional[dict] = None,
     where: str = thread_access.DAEMON_ENVIRONMENT,
     poster: Optional[Poster] = None,
@@ -129,7 +130,7 @@ def open_for(
     )
     permalink = opened["thread"]["permalink"]
     try:
-        return connect(session_id, permalink, by=by)
+        return connect(session_id, permalink, by=by, open_=open_)
     except ThreadError as exc:
         raise ThreadError(
             f"the thread is open at {permalink} — the root message is posted — "

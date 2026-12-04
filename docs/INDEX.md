@@ -97,6 +97,18 @@ install + Node build, and walking the container-platform spike.
 
 ---
 
+### [PEOPLE-AND-GRANTS.md](./PEOPLE-AND-GRANTS.md)
+**Who may reach the assistant from Slack and Matrix**
+
+The one people registry, and the grants that give each person a place and a set
+of scopes:
+- Adding people by Slack handle or MXID, confirmed by the transport
+- Places, the project a grant reaches, scopes and presets
+- How mentions are admitted and stamped, and what the host allow lists still decide
+- Run limits: how many live runs a person may own per channel and in total
+
+---
+
 ### [TIME-TRACKING.md](./TIME-TRACKING.md)
 **Human time tracking**
 
@@ -562,6 +574,7 @@ One-time, operator-performed production configuration receipts for the lmer rele
 - **Talking to a session from Slack, matrix or the chat pane?** See [COMMS.md](./COMMS.md)
 - **Announcing runs that want a human into a Matrix room?** See [MATRIX-CHAT.md](./MATRIX-CHAT.md)
 - **Tracking people's time per project?** See [TIME-TRACKING.md](./TIME-TRACKING.md)
+- **Deciding who may talk to the assistant, and what they may ask?** See [PEOPLE-AND-GRANTS.md](./PEOPLE-AND-GRANTS.md)
 - **Migrating a work repo to the schema?** Start with [SCHEMA-GUIDE.md](./SCHEMA-GUIDE.md) for the plan and the checks, and read [SCHEMA.md](./SCHEMA.md) for the normative layout
 - **Need to troubleshoot?** All documents include troubleshooting sections
 

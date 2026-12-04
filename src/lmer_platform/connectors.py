@@ -47,7 +47,7 @@ from slack_chat.connector import ATTACH_FROM_NOW_ENV, ATTACH_SINCE_ENV, poll_int
 from matrix_chat.client import MatrixClient, MatrixError
 
 from . import comms as platform_comms
-from . import config, meta, registry, runs, session_io, uploads
+from . import config, meta, open_threads, registry, runs, session_io, uploads
 from .comms import comms_dir
 from .store import (
     StoreError, ensure_state_dir, logs_dir, mutating, read_json, utc_now_iso,
@@ -205,6 +205,7 @@ class ThreadConnectors:
             records = self._sessions.pop(session_id, [])
             if records:
                 self._save()
+        open_threads.forget_session(session_id)
         for record in records:
             self._stop_process((session_id, record["id"]))
             self._notify_disconnected(session_id, record)
@@ -213,8 +214,9 @@ class ThreadConnectors:
 
     # -- connect / disconnect --------------------------------------------------
 
-    def connect(self, session_id: str, permalink: object, *, by: str) -> dict:
-        """Attach *session_id* to the thread *permalink* names.
+    def connect(self, session_id: str, permalink: object, *, by: str, open_: bool = False) -> dict:
+        """Attach *session_id* to the thread *permalink* names; *open_* relays
+        people without a grant too, once grants decide (#754).
 
         Every refusal happens before anything is written or started, so a
         refused connect leaves the fleet exactly as it was.
@@ -232,6 +234,8 @@ class ThreadConnectors:
             self._refuse_if_full(records)
             self._refuse_if_held_elsewhere(session_id, ref)
             record = _record(ref, by=by, origin="live")
+            # Written once, before the connector can poll: open or not from its first post.
+            (open_threads.mark if open_ else open_threads.clear)(session_id, record)
             self._sessions.setdefault(session_id, []).append(record)
             self._save()
         self._clear_backoff((session_id, ref.id))
@@ -257,6 +261,7 @@ class ThreadConnectors:
                     f"this run has no connection {thread_id!r}", status=404,
                 )
         self._stop_process((session_id, record["id"]))
+        open_threads.clear(session_id, record)
         self._notify_disconnected(session_id, record)
         self._forget((session_id, record["id"]))
         logger.info(
@@ -948,6 +953,7 @@ class ThreadConnectors:
                 self._sessions.pop(session, None)
             self._save()
         for session in gone:
+            open_threads.forget_session(session)
             for key in [k for k in list(self._exits) + list(self._detail) if k[0] == session]:
                 self._forget(key)
             logger.info("platform_thread_records_pruned session=%s", session)

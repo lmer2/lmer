@@ -12,6 +12,13 @@ import uuid
 
 from .connector_ownership import Lease, OwnershipError, ThreadKey, read_json, sync_directory, write_json
 
+#: Snapshot fields a checkpoint from older code may lack; restore keeps their
+#: defaults, so a restart across an upgrade needs no recovery.
+_ADDED_SINCE = frozenset({
+    "_receipt_pending", "_delivery_health", "_undecrypted",
+    "_answer_refusals", "_held_events",  # #754
+})
+
 
 class IdentityUnavailable(RuntimeError):
     pass
@@ -103,7 +110,7 @@ class DeliveryState:
                 if (saved.get("version") != 1 or saved.get("session") != session
                         or saved.get("thread") != self.key.parts
                         or not isinstance(saved.get("transport"), dict)
-                        or not (set(self.snapshot()) - {"_receipt_pending", "_delivery_health", "_undecrypted"}).issubset(saved["transport"])
+                        or not (set(self.snapshot()) - _ADDED_SINCE).issubset(saved["transport"])
                         or type(saved["transport"].get("_bus_cursor")) is not int
                         or saved["transport"]["_bus_cursor"] < 0):
                     raise RecoveryRequired("incompatible connector checkpoint; state preserved")

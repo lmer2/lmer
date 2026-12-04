@@ -17,7 +17,7 @@ from .config import (
     _time_text_reason,
     time_settings,
 )
-from .people import _TRANSPORTS, parse_registry
+from .people import _TRANSPORTS, TRACK_TIME, parse_registry
 
 __all__ = ["SettingsRefused", "DEFAULT_KEYS", "add_person", "edit_person", "remove_person",
            "patch_defaults", "map_identity", "parse_identity", "view"]
@@ -28,7 +28,7 @@ DEFAULT_KEYS = {
     "default_person": "default_person",
     **{key: spec[0] for key, spec in TIME_SETTING_KEYS.items()},
 }
-_PERSON_KEYS = ("key", "name", "slack", "matrix")
+_PERSON_KEYS = ("key", "name", "slack", "matrix", TRACK_TIME)
 
 
 class SettingsRefused(Exception):
@@ -53,10 +53,17 @@ def _stored_people(current: dict) -> list:
 
 
 def _checked(people: list, default_person: object) -> dict:
-    """``{"people": people}``, refused when the registry would not parse."""
-    _persons, _default, problems = parse_registry(people, default_person)
+    """``{"people": people}``, refused when the registry would not parse, or
+    when the person the operator credential acts for would not be tracked (#777)."""
+    persons, default, problems = parse_registry(people, default_person)
     if problems:
         raise SettingsRefused(400, "time_settings_invalid", "; ".join(problems), problems)
+    # *default* is the named one, or the only person listed.
+    if default and any(person.key == default and not person.track_time for person in persons):
+        problem = (f"{default!r} is the person the control UI and lmer-ctl act for "
+                   "(default_person), and must be tracked: turn time tracking on for them, "
+                   "or name another default_person first")
+        raise SettingsRefused(400, "time_settings_invalid", problem, [problem])
     return {"people": people}
 
 
@@ -104,11 +111,22 @@ def _person(body: dict, *, key: str) -> dict:
         ids = _ids(body, transport)
         if ids:
             entry[transport] = ids
+    if body.get(TRACK_TIME) is not None:
+        if not isinstance(body[TRACK_TIME], bool):
+            raise SettingsRefused(400, "time_settings_invalid", f"{TRACK_TIME} must be true or false.")
+        entry[TRACK_TIME] = body[TRACK_TIME]
     return entry
 
 
 def add_person(current: dict, body: dict) -> dict:
-    """Add the person *body* describes (``key``, ``name``, ``slack``, ``matrix``)."""
+    """Add the person *body* describes (``key``, ``name``, ``slack``, ``matrix``,
+    ``track_time``).
+
+    A new person is not tracked unless *body* says ``track_time: true`` (#777),
+    except the first one listed, who becomes the person the operator credential
+    acts for and must be tracked. The value is always written, because an
+    absent one means tracked for everyone listed before the flag existed.
+    """
     if not isinstance(body, dict):
         raise SettingsRefused(400, "time_settings_invalid", "send the person as an object.")
     people = _stored_people(current)
@@ -117,17 +135,19 @@ def add_person(current: dict, body: dict) -> dict:
     if any(isinstance(entry, dict) and entry.get("key") == key for entry in people):
         raise SettingsRefused(409, "time_person_exists", f"A person {key!r} is already listed.")
     sole = [entry.get("key") for entry in people if isinstance(entry, dict)]
-    people.append(_person(body, key=key))
-    changes = _checked(people, current.get("default_person"))
+    entry = _person(body, key=key)
+    entry.setdefault(TRACK_TIME, not sole)
+    people.append(entry)
     if len(sole) == 1 and not current.get("default_person"):
         # One listed person is the default without being named; a second would end
         # that silently and leave the operator credential acting for nobody.
-        changes["default_person"] = sole[0]
-    return changes
+        return {**_checked(people, sole[0]), "default_person": sole[0]}
+    return _checked(people, current.get("default_person"))
 
 
 def edit_person(current: dict, key: str, body: dict) -> dict:
-    """Change person *key*'s name or identity lists; ``add`` appends identities.
+    """Change person *key*'s name, identity lists or ``track_time``; ``add``
+    appends identities.
 
     A list given replaces the stored one, and a field left out is kept. An
     identity added here moves from any other person who had it, so one click
@@ -148,6 +168,8 @@ def edit_person(current: dict, key: str, body: dict) -> dict:
             entry.pop(transport, None)
             if changed.get(transport):
                 entry[transport] = changed[transport]
+    if TRACK_TIME in changed:
+        entry[TRACK_TIME] = changed[TRACK_TIME]
     for item in body.get("add") or ():
         transport, raw = parse_identity(item)
         for other in people:
@@ -163,6 +185,11 @@ def remove_person(current: dict, key: str) -> dict:
     """Remove person *key*; a ``default_person`` that named them is cleared."""
     people = _stored_people(current)
     people.pop(_index(people, key))
+    left = [entry for entry in people if isinstance(entry, dict)]
+    if len(left) == 1 and left[0].get(TRACK_TIME) is False and current.get("default_person") in (None, key):
+        problem = (f"removing {key!r} leaves only {left[0].get('key')!r}, who is not tracked and would "
+                   "become the person the control UI acts for: turn time tracking on for them first")
+        raise SettingsRefused(400, "time_settings_invalid", problem, [problem])
     changes = {}
     default = current.get("default_person")
     if default == key:

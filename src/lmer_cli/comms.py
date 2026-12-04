@@ -30,6 +30,7 @@ from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from ask_channel import protocol as ask_protocol
 
+from . import person_scopes
 from . import supervisor_scopes as scopes
 from .util import get_bool_env
 
@@ -52,7 +53,7 @@ __all__ = [
     "AskDirProjection", "message_id", "parse_message_ref", "option_index",
     "option_conflict", "RESERVED_META_KEYS", "relay_payload", "relay_label", "one_turn",
     "utc_now_iso", "SUPERVISOR_AUTHORITY_LEVELS", "AUTHORITY_NONE",
-    "META_AUTHORITY", "META_OPERATOR_ONLY", "META_QUESTION_SCOPE", "ASSISTANT_CHANNELS", "CHANNEL_PEER_UL",
+    "META_AUTHORITY", "META_PERSON", "META_PERSON_AUTHORITY", "META_OPERATOR_ONLY", "META_QUESTION_SCOPE", "ASSISTANT_CHANNELS", "CHANNEL_PEER_UL",
     "NOTIFICATION_CONNECTOR_HEALTH", "NOTIFICATION_CONNECTOR_STATUS", "META_CONNECTOR_STATE",
     "CONNECTOR_FAILING", "CONNECTOR_RECOVERED",
 ]
@@ -73,6 +74,11 @@ AUTHORITY_NONE = scopes.NONE
 #: The stamp, which only the daemon's grant produces, on the assistant's own
 #: records: ``answer+confirm`` or ``none``.
 META_AUTHORITY = "authority"
+#: Who a Slack or Matrix post is from and what their grant gives them in the
+#: run's project (#754). Only a connector's record keeps them; the bus drops them
+#: from any other channel, so a post cannot claim a person or a stamp.
+META_PERSON = "person"
+META_PERSON_AUTHORITY = "person_authority"
 #: On a question the agent asked: no assistant may answer or close it (#518).
 META_OPERATOR_ONLY = "operator_only"
 #: On a question the agent asked: the scope an assistant's answer to it needs
@@ -899,6 +905,7 @@ class MessageLog:
             extra.pop(reserved, None)
         if off_thread:
             extra[META_OFF_THREAD] = True
+        _keep_person_stamp(extra, source.channel)
         stamped = self._declared_stamp(kind, source, authority, grant, scope)
         if stamped is not None:
             extra[META_AUTHORITY] = stamped
@@ -1288,6 +1295,18 @@ class MessageLog:
 # ---------------------------------------------------------------------------
 
 
+def _keep_person_stamp(meta: dict, channel: str) -> None:
+    """Keep a person stamp only on a connector's Slack or Matrix record, and only
+    when it is a canonical stamp for a plain person key; drop it otherwise."""
+    person, stamp = meta.get(META_PERSON), meta.get(META_PERSON_AUTHORITY)
+    valid = (channel in (CHANNEL_SLACK, CHANNEL_MATRIX) and isinstance(person, str)
+             and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", person) is not None
+             and person_scopes.parse_stamp(stamp) is not None)
+    if not valid:
+        meta.pop(META_PERSON, None)
+        meta.pop(META_PERSON_AUTHORITY, None)
+
+
 def relay_label(message: Message, question: Optional[Message] = None, *, assistant_name: Optional[str] = None) -> str:
     """The bracketed tag an inbound record is introduced with."""
     if message.source.channel == "peer-ul":
@@ -1306,6 +1325,9 @@ def relay_label(message: Message, question: Optional[Message] = None, *, assista
         label = f"{name} · {message.source.author}" if message.source.author else name
     if message.source.channel == CHANNEL_UBER and message.meta.get(META_AUTHORITY):
         label = f"{label} · authority={message.meta[META_AUTHORITY]}"
+    elif message.source.channel in (CHANNEL_SLACK, CHANNEL_MATRIX) and message.meta.get(META_PERSON_AUTHORITY):
+        label = (f"{message.source.channel} · {message.meta.get(META_PERSON)} · "
+                 f"authority={message.meta[META_PERSON_AUTHORITY]}")
     if message.kind != KIND_ANSWER or question is None:
         return f"[{label}]"
     head = question.text.strip().splitlines()[0] if question.text.strip() else ""

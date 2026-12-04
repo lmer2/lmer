@@ -55,7 +55,10 @@ from pathlib import Path
 from typing import List, Optional
 
 from lmer_cli import thread_requests as _threads
-from lmer_cli.comms import CHANNEL_UBER, META_AUTHORITY, META_OPERATOR_ONLY, META_QUESTION_SCOPE
+from lmer_cli.comms import (
+    CHANNEL_MATRIX, CHANNEL_SLACK, CHANNEL_UBER, META_AUTHORITY, META_OPERATOR_ONLY, META_PERSON,
+    META_PERSON_AUTHORITY, META_QUESTION_SCOPE,
+)
 from lmer_cli.supervisor_scopes import SCOPES
 from lmer_cli.routing_receipts import emit as routing_receipt
 from lmer_cli.session_end import request_session_end
@@ -769,11 +772,16 @@ def _who(record: dict) -> str:
     who = source.get("channel", "?")
     if source.get("author"):
         who = f"{who} · {source['author']}"
-    authority = (record.get("meta") or {}).get(META_AUTHORITY)
+    meta = record.get("meta") or {}
+    authority = meta.get(META_AUTHORITY)
     # Only the assistant's channel is ever stamped; elsewhere the key is a
     # sender's own meta that an older supervisor kept.
     if authority and source.get("channel") == CHANNEL_UBER:
         who = f"{who} · authority={authority}"
+    # A person's stamp on a connected thread's post (#754), kept by the bus
+    # for those two channels only, and shown as the relay shows it.
+    elif source.get("channel") in (CHANNEL_SLACK, CHANNEL_MATRIX) and meta.get(META_PERSON_AUTHORITY):
+        who = f"{source['channel']} · {meta.get(META_PERSON)} · authority={meta[META_PERSON_AUTHORITY]}"
     return who
 
 

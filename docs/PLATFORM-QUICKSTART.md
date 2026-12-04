@@ -531,6 +531,11 @@ every channel for mentions and needs no public HTTP endpoint.
 - Set `LMER_SLACK_DM_ALLOWED_USERS` to permitted Slack IDs or confirmed handles.
   Unset or empty admits nobody, including channel mentions. Handle entries need
   `users:read`; exact IDs avoid that lookup.
+- With projects on, prefer **Platform settings → People and access**: add people
+  by handle or id and grant each one channels and scopes. From the first grant,
+  grants decide channel mentions and the allow lists decide DMs only. See
+  [People and grants](PEOPLE-AND-GRANTS.md). Adding people by handle needs
+  `users:read`.
 
 ### Matrix account requirements
 

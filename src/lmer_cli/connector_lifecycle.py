@@ -93,7 +93,7 @@ class ConnectorLifecycle:
             self._posters.lock = self._state.lock
 
     def _snapshot(self):
-        fields = ["_bus_cursor", "_answered_freely", "_announced", "_questions",
+        fields = ["_bus_cursor", "_answered_freely", "_answer_refusals", "_announced", "_questions",
                   "_pending_inbound", "_replayed", "_receipt_pending", "_delivery_health", *self._transport_fields]
         return {
             **{field: sorted(getattr(self, field)) if isinstance(getattr(self, field), set)
@@ -105,7 +105,7 @@ class ConnectorLifecycle:
         for field, value in saved.items():
             if field == "posters":
                 self._posters.restore(value)
-            elif field in {"_answered_freely", "_seen", "_accepted_inbound"}:
+            elif field in {"_answered_freely", "_answer_refusals", "_seen", "_accepted_inbound"}:
                 setattr(self, field, set(value))
             elif field in self._snapshot():
                 setattr(self, field, copy.deepcopy(value))
@@ -484,6 +484,29 @@ class ConnectorLifecycle:
         for ref in pending:
             self._post_prepared(ref, lambda: None, lambda: self._accept_inbound(ref))
         return len(pending)
+
+    def _note_answer_refused(self, question: dict, needed) -> None:
+        """Tell the thread, once per question, why a reply that reads as its
+        answer went in as a message: the poster's grants lack *needed* (#754)."""
+        qid = question.get("id") if isinstance(question, dict) else None
+        with self._state.lock:
+            if not qid or qid in self._answer_refusals:
+                return
+        what = f"`{needed}`" if needed else "a scope this question can be answered with"
+        try:
+            receipt = self._send_notice(
+                f"Only a reply from someone whose grants give {what} for this thread answers this "
+                "question; other replies go in as messages.",
+                footer=self._footer(),
+            )
+        except Exception as error:  # noqa: BLE001
+            # Not recorded, so the next refused reply tries again.
+            logger.warning("connector_answer_refused_notice_failed question=%s error=%s", qid, error)
+            return
+        with self._state.lock:
+            self._answer_refusals.add(qid)
+            self._remember_notice(receipt)
+            self._state.save()
 
     def _notice(self, text, kind, footer=None):
         source = {"notice": kind, "text": text}

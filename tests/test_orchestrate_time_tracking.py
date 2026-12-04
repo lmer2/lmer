@@ -182,3 +182,11 @@ def test_a_hold_is_one_call_in_the_persons_words_and_names_nobody():
     assert "\"I am away reviewing PRs for an hour\" is one call" in prose
     assert "--note 'reviewing PRs' --for 1h" in prose
     assert "anything over two hours is 2h" in prose
+
+
+def test_a_person_the_operator_keeps_out_of_tracking_is_told_and_nothing_else_is_tried():
+    """#777: the refusal is the answer, and it names the operator as the decider."""
+    prose = time_prose()
+    assert "`time_not_tracked` means the operator keeps this person out of time tracking" in prose
+    assert "the operator turned it off" in prose
+    assert "try nothing else for them: no other time verb, no project time settings, no handler definition" in prose

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from lmer_platform import connectors, registry, spawn, store
+from lmer_platform import connectors, open_threads, registry, spawn, store
 from matrix_chat import client as matrix_client
 from slack_chat import client as slack_client
 from slack_chat import registry as thread_registry
@@ -1258,3 +1258,48 @@ def test_the_connector_environment_carries_the_matrix_operator_list(platform_roo
     )
     env = threads._environment(SimpleNamespace(host="127.0.0.1", port=1234, token="tok"), "s-1", {})
     assert env["LMER_MATRIX_OPERATOR_USERS"] == "@operator:example.org"
+
+
+# ---------------------------------------------------------------------------
+# Open connections (#754)
+# ---------------------------------------------------------------------------
+
+
+class TestOpenConnections:
+    def test_the_flag_is_written_before_the_connector_starts_and_goes_with_the_connection(
+            self, platform_root, monkeypatch):
+        live_session()
+        threads = component(platform_root)
+        seen = []
+        real = threads._ensure
+
+        def ensure(key, record, **kwargs):
+            seen.append(open_threads.is_open("s-1", open_threads._key_of(record)))
+            return real(key, record, **kwargs)
+
+        monkeypatch.setattr(threads, "_ensure", ensure)
+        record = threads.connect("s-1", SLACK_LINK, by="operator", open_=True)
+        assert seen == [True], "open from the connector's first poll"
+        threads.disconnect("s-1", record["id"])
+        assert not open_threads.is_open("s-1", open_threads._key_of(record))
+
+    def test_a_plain_connect_clears_a_flag_an_earlier_connection_left(self, platform_root):
+        live_session()
+        threads = component(platform_root)
+        record = threads.connect("s-1", SLACK_LINK, by="operator", open_=True)
+        with threads._lock:
+            threads._sessions.pop("s-1")  # forgotten on a path that kept the flag
+        threads._stop_process(("s-1", record["id"]))
+        threads.connect("s-1", SLACK_LINK, by="operator")
+        assert not open_threads.is_open("s-1", open_threads._key_of(record))
+
+    @pytest.mark.parametrize("forget", ["drop_session", "prune"])
+    def test_forgetting_a_sessions_connections_forgets_its_flags(self, platform_root, forget):
+        live_session()
+        threads = component(platform_root)
+        threads.connect("s-1", SLACK_LINK, by="operator", open_=True)
+        if forget == "drop_session":
+            threads.drop_session("s-1")
+        else:
+            threads._prune({"s-other": {}})
+        assert "s-1" not in open_threads._read()
