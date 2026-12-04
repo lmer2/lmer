@@ -57,7 +57,9 @@ or a **Section** select on a phone:
 |---|---|
 | Fleet | Capacity: shared worker and assistant limits |
 | Assistants | Launch defaults, Reminders, Rotate all |
+| Accounts | Harness accounts |
 | Chat and display | Chat display (working transcript, tint my messages), Operator channel dock |
+| Time tracking | Time tracking, People, Defaults |
 | Graph | Graph groups |
 | Service slots | Slot administration |
 | Projects | Archived projects, with Restore |

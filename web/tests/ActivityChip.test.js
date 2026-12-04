@@ -315,7 +315,8 @@ describe('on the assistant send row', () => {
       running: true, lifecycle: 'running', session_id: 's-alpha', activity: work('waiting', { waiting_on: 'input' }),
     })
     const wrapper = mountPane(AssistantChat, { workspace, mood: 'idle', moodReason: 'idle' })
-    await vi.waitFor(async () => { await flushPromises(); expect(wrapper.find('.composer').exists()).toBe(true) })
+    // Mounting the whole pane took 3.5 s on a loaded host; waitFor's default is 1 s.
+    await vi.waitFor(async () => { await flushPromises(); expect(wrapper.find('.composer').exists()).toBe(true) }, { timeout: 20000 })
     const row = wrapper.get('.composer .send-row')
     const chip = row.get('.composer-status [data-testid="activity-chip"]')
     expect(chip.text()).toBe('Waiting for input')
@@ -326,7 +327,7 @@ describe('on the assistant send row', () => {
     expect(row.find('.v-spacer').exists()).toBe(false)
     expect(wrapper.find('.composer-above').exists()).toBe(false)
     wrapper.unmount()
-  })
+  }, 30000)
 
   it('is absent when the assistant is not running', async () => {
     fetchAssistant.mockResolvedValue({ running: false, lifecycle: 'stopped', session_id: null, history_session: 's-old' })

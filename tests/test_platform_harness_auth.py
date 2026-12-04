@@ -21,6 +21,7 @@ from lmer_platform import api, config as cfg, harness_auth, projects, store
 from lmer_platform import project_context as scope
 from tests.conftest import strip_lmer_env
 from tests.test_platform_projects import fleet  # noqa: F401
+from tests.timing_budgets import stretch, wait_until
 
 SECRET = "test-secret-value"
 VALID_GOOGLE_AUTH_URL = (
@@ -481,6 +482,9 @@ class TestFlowEngine:
             flow2 = mgr.start_flow("agy", mode="oob")
             expired = _wait_for_flow_state(mgr, "agy", flow2["flow_id"], {"expired"}, timeout=2.0)
             assert "timed out" in expired["error"].lower()
+            # Expiry publishes the state before the flow thread cleans up (#768).
+            wait_until(lambda: handles[1][0].cleaned_up and not handles[1][1].exists(),
+                       budget=stretch(10.0))
             assert handles[1][0].cleaned_up
             assert not handles[1][1].exists()
 

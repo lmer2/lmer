@@ -14,8 +14,9 @@ MAX_BACKLOG = 100
 OPERATION_BUSY = "project_operation_busy"
 #: Calls :func:`forward` makes while the daemon answers busy. Each busy answer
 #: already took the daemon's 30 s wait, so two calls (30 + 2 + 30 s) stay near the
-#: 60 s one call could wait before #744: the Matrix listener does not sync while
-#: it forwards (#752).
+#: 60 s one call could wait before #744 while the daemon stays busy; a late lock
+#: then a slow homeserver makes it about 92 s (30 + 2 + 60). The Matrix listener
+#: does not sync while it forwards (#752).
 BUSY_ATTEMPTS = 2
 _sleep = time.sleep
 

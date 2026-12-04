@@ -8,6 +8,7 @@ Code 2.1.326 prompts for them too, every folder the runner adds with
 claude-runner.sh.
 """
 import json
+import os
 import shutil
 import stat
 import subprocess
@@ -21,7 +22,9 @@ HELPER = REPO_ROOT / "libexec" / "claude-trust.sh"
 RUNNER = REPO_ROOT / "libexec" / "claude-runner.sh"
 
 
-def _pretrust(config: Path, workspace: str, *add_dirs: str) -> subprocess.CompletedProcess:
+def _pretrust(
+    config: Path, workspace: str, *add_dirs: str, env: dict | None = None
+) -> subprocess.CompletedProcess:
     """Source the helper and run claude_pretrust_workspace against a temp config."""
     script = f'source "{HELPER}"\nclaude_pretrust_workspace "$@"\n'
     return subprocess.run(
@@ -29,6 +32,7 @@ def _pretrust(config: Path, workspace: str, *add_dirs: str) -> subprocess.Comple
         capture_output=True,
         text=True,
         timeout=30,
+        env=None if env is None else {**os.environ, **env},
     )
 
 
@@ -289,9 +293,25 @@ def test_added_dirs_cost_one_write(tmp_path):
     """The host config is shared by every container: one merge, not one per path."""
     config = tmp_path / ".claude.json"
     config.write_text(json.dumps({"numStartups": 3}))
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    calls = tmp_path / "jq-calls"
+    shim = shim_dir / "jq"
+    shim.write_text(
+        "#!/bin/bash\n"
+        f'printf "%s\\n" "$*" >> "{calls}"\n'
+        f'exec "{shutil.which("jq")}" "$@"\n'
+    )
+    shim.chmod(0o755)
 
-    result = _pretrust(config, "/workspace", "/Agents/global")
+    result = _pretrust(
+        config, "/workspace", "/Agents/global",
+        env={"PATH": f"{shim_dir}:{os.environ['PATH']}"},
+    )
 
+    merges = [line for line in calls.read_text().splitlines() if "reduce" in line]
+    assert len(merges) == 1, calls.read_text()
+    assert "/workspace" in merges[0] and "/Agents/global" in merges[0]
     assert result.stdout.count("Pre-trusted for claude") == 1, result.stdout
     data = json.loads(config.read_text())
     assert data["numStartups"] == 3
@@ -341,9 +361,12 @@ def test_added_dirs_are_resolved_and_deduplicated(tmp_path):
 
 
 def test_option_shaped_path_cannot_rewrite_the_config(tmp_path):
-    """jq 1.6 reads a positional "-n…" as --null-input, which would drop every key.
+    """An option-shaped path reaches jq as a positional, never as an option.
 
     realpath cannot resolve this one, so the raw string is what reaches jq.
+    Without the ``--`` after ``--args``, jq 1.6 refuses ``-n/missing/x`` as an
+    unknown option and the folder stays untrusted; only a bare ``-n`` would be
+    read as ``--null-input`` and drop every key, and realpath resolves that one.
     """
     config = tmp_path / ".claude.json"
     config.write_text(json.dumps({"oauthAccount": {"a": 1}}))
@@ -451,9 +474,10 @@ def test_runner_trusts_the_mounted_rules_folder(tmp_path):
     """The launch path #716 was confirmed on: a worker whose workspace is not
     the lmer repository, with no ~/.lmer, gets --add-dir /Agents/global.
 
-    /Agents/global is hardcoded in the runner, so this branch runs only on a
-    host that has it (an lmer container); elsewhere the test names the branch
-    it got instead.
+    A container-only smoke test: /Agents/global is hardcoded in the runner, so
+    the branch it is named for runs only inside an lmer container, never in
+    CI. Elsewhere it checks the branch it got instead;
+    test_chain_falls_back_to_the_mounted_rules covers the decision everywhere.
     """
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -478,6 +502,7 @@ def test_runner_trusts_the_mounted_rules_folder(tmp_path):
         assert projects[str(Path(path).resolve())]["hasTrustDialogAccepted"] is True
 
 
+@skip_if_npm_claude_present
 def test_lone_runner_copy_warns_and_still_launches(tmp_path):
     """Legacy image-baked copy: no sibling claude-trust.sh, so no chain."""
     lone = tmp_path / "lone"

@@ -31,13 +31,15 @@ def _run_helper(
 
     `env` entries overlay os.environ for the bash subprocess (used by the
     dispatch-lane tests to plant LMER_DISPATCH_* and point PYTHONPATH at
-    the development tree).
+    the development tree). A ``None`` value removes that variable, so a test
+    that means "unset" holds inside a session that exports it (#705).
     """
     quoted = " ".join(f'"{a}"' for a in args)
     script = f'source "{HELPERS}"\n{func_name} {quoted}\n'
     merged_env = None
     if env is not None:
         merged_env = {**os.environ, **env}
+        merged_env = {k: v for k, v in merged_env.items() if v is not None}
     return subprocess.run(
         ["bash", "-c", script],
         capture_output=True,
@@ -618,7 +620,7 @@ class TestClaudeApplyOutputStyle:
         path.write_text(json.dumps(data, indent=2))
 
     def _apply(self, settings: Path, styles: Path, style: str | None):
-        env = {} if style is None else {"LMER_CLAUDE_OUTPUT_STYLE": style}
+        env = {"LMER_CLAUDE_OUTPUT_STYLE": style}
         return _run_helper(
             "claude_apply_output_style", str(settings), str(styles), env=env
         )

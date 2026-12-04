@@ -20,6 +20,7 @@ does), on a mirror built by ``tests/schema2_fixtures``.
 
 import os
 import re
+import threading
 import time
 
 import pytest
@@ -30,6 +31,7 @@ from lmer_platform import config as cfg
 from lmer_platform import meta, registry, runs, spawn, store
 from tests.conftest import strip_lmer_env
 from tests.schema2_fixtures import build_schema2_plexus
+from tests.spawn_reaping import end_spawned_sessions
 
 HOST = "gitlab.example.com"
 PROJECT = "acme/widgets"
@@ -63,7 +65,9 @@ def _no_user_harnesses(tmp_path, monkeypatch, _clean_lmer_env):
 def platform_root(tmp_path, monkeypatch):
     root = tmp_path / "platform"
     monkeypatch.setattr(store, "PLATFORM_DIR", str(root))
-    return root
+    before = set(threading.enumerate())
+    yield root
+    end_spawned_sessions(before)
 
 
 @pytest.fixture

@@ -227,9 +227,10 @@ def node_binary():
     function's.
 
     Calls :func:`tests.webdeps.ensure_web_deps` first, for the reason that module
-    documents: Node's presence and ``web/node_modules``' presence are independent,
-    and every session container has the former while a fresh checkout never has
-    the latter. Each per-module copy of this resolver used to make the call; the
+    documents: Node's presence and ``web/node_modules``' presence are independent.
+    A session container has Node only with ``--addon node`` or the platform's
+    pinned toolchain (the ``base`` image has none), and a fresh checkout never
+    has ``web/node_modules``. Each per-module copy of this resolver used to make the call; the
     chokepoint moved here with the resolver, so it is still the one place a
     node-using test passes through.
     """

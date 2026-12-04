@@ -778,8 +778,11 @@ request waited as long as the change in front of it took. Who resends it:
   two minutes before `lmer-ctl` gives up.
 - The host listeners' mention forwarding (`POST /api/assistant/requests`)
   sends a mention twice at most, pausing 2 s between, so it gives up after about
-  62 s, close to the 60 s one request could wait before. The Matrix listener
-  does not sync while it forwards (#752), so a longer resend would stall it.
+  62 s while the daemon stays busy, close to the 60 s one request could wait
+  before. When the second call gets the lock late and then meets a slow
+  homeserver, the listener can go about 92 s without a sync (30 + 2 + 60). The
+  Matrix listener does not sync while it forwards (#752), so a longer resend
+  would stall it.
 - The web UI shows the message; try again.
 
 A `project_operation_busy` answer without `retryable: true` (and without
@@ -1446,9 +1449,16 @@ connection, so a file moves between releases in either direction with no extra
 step. A file truncated to empty, or restored from a copy made before
 versioning, has `user_version` 0 and is rebuilt on its next connection. A file
 whose tables were dropped while its header survived still records its number
-and is not rebuilt: every call then fails with `no such table`. Set
-`PRAGMA user_version = 0` on it through the `sqlite3` CLI, and the next
-connection rebuilds what is missing.
+and is not rebuilt: a call that touches a dropped table then fails with
+`no such table`. Set its `user_version` back to 0 and the next connection
+rebuilds what is missing. Use Python's `sqlite3` module, as below for
+`projects.sqlite3`; the `sqlite3` CLI is often not installed (the lmer image has
+none):
+
+```bash
+python3 -c "import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute('PRAGMA user_version = 0')" \
+    ~/.lmer/platform/projects.sqlite3
+```
 
 **Backup.** Copying the main file alone while the platform runs can miss
 committed data that is still in `-wal`. Take a consistent copy through SQLite

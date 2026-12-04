@@ -54,15 +54,21 @@ help: ## Show this help message
 	@echo ""
 	@echo "Examples:"
 	@echo "  make build        # Build the container image"
-	@echo "  make lmer         # Run lmer with Claude in a fresh container"
+	@echo "  make lmer ARGS=\"chat <repo-url>\"  # Run lmer with Claude in a fresh container"
 	@echo "  make test         # Run the test suite locally"
 	@echo ""
 
 ## Run lmer
-lmer: build ## Build and run lmer with Claude (resource-limited)
+# lmer needs a task, so the target takes it: make lmer ARGS="<task> <target>".
+lmer: ## Build and run lmer with Claude: make lmer ARGS="<task> <target>"
+	@if [ -z "$(strip $(ARGS))" ]; then \
+		echo 'usage: make lmer ARGS="<task> <target>"  (e.g. ARGS="chat https://github.com/org/repo")' >&2; \
+		exit 2; \
+	fi
+	@$(MAKE) --no-print-directory build
 	@echo "$(GREEN)🤖 Starting lmer with Claude...$(NC)"
 	@echo "$(YELLOW)Resource limits: 1 CPU, 2GB RAM, 512 process limit$(NC)"
-	@./lmer
+	@./lmer $(ARGS)
 
 lmer-shell: build ## Get a shell in the lmer container
 	@echo "$(GREEN)🐚 Entering lmer container shell...$(NC)"

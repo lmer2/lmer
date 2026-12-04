@@ -181,6 +181,23 @@ def test_create_private_never_closes_a_descriptor_for_a_visible_file(tmp_path, m
         assert path.with_name(path.name + "-shm").exists()
 
 
+def test_create_private_publishes_the_path_only_by_its_link(tmp_path, monkeypatch):
+    """The property behind the test above, whatever API a regression closes through:
+    nothing creates the published path before the link that publishes it."""
+    path = tmp_path / "x.sqlite3"
+    seen = []
+    real_link = sqlite_wal.os.link
+
+    def link(src, dst):
+        seen.append(path.exists())
+        real_link(src, dst)
+
+    monkeypatch.setattr(sqlite_wal.os, "link", link)
+    sqlite_wal.create_private(path)
+    assert seen == [False]
+    assert path.exists()
+
+
 def test_create_private_keeps_the_file_a_racing_caller_published(tmp_path, monkeypatch):
     path = tmp_path / "x.sqlite3"
     real_link = sqlite_wal.os.link

@@ -145,6 +145,8 @@ The variables read needs the Maintainer role. A run account should not need Main
   - a **group access token** (group → Settings → Access tokens), which reads every project in the group. Use it only when several projects on the host use the baseline, since there is one variable per host.
 
   Give it an expiry date and rotate it like any other access token.
+
+  On a GitLab that offers **fine-grained personal access tokens**, a narrower token also works: limited to the project, with the permissions **Project: Read**, **Pipeline: Read** and **CI Config: Read**, owned by an account with the Maintainer role on the project. It covers all five reads the gate makes and cannot read the project's CI/CD variables, which the `read_api` tokens above can (verified on 2026-11-25).
 - **What it can read:** read-only does not mean harmless. A Maintainer can read things a Developer cannot, among them the **values of the project's CI/CD variables**, masked and protected ones included (`GET /projects/:id/variables`). With a group token, that covers every project in the group. Treat it as a secret at that level.
 - **Where:** in `~/.lmer/.env`, beside `GITLAB_TOKEN_<host>`:
 
@@ -153,6 +155,8 @@ The variables read needs the Maintainer role. A run account should not need Main
   ```
 
   lmer merges `.env` files into the session environment, but passes `LMER_CI_BASELINE_TOKEN_*` only into a session whose **resolved** `LMER_GATE_CI_BASELINE` is on (see [Turning it on](#turning-it-on)). Which sessions those are depends on the tier you turned it on at. The bare global `LMER_GATE_CI_BASELINE=1` turns it on for every session that no narrower tier switches off, chat and review included, and so hands each of them the token. Turn it on with a task-scoped form instead, such as `LMER_DEVELOP_GATE_CI_BASELINE=1` or `LMER_DEVELOP__<REPO>__GATE_CI_BASELINE=1`. A baseline session does receive the token, and any agent in it could read what the token can read. A variable that is only exported in the host shell does not reach the session.
+
+  A private token file holds the whole `NAME=<token>` line; only the text after the first `=` is the token. Passing the file's contents as the token (`"$(< FILE)"`) sends the name too, and GitLab answers 401.
 
   Do **not** put it in the lmer checkout's own `.env`. In developer mode that file is mounted into every session at `/Agents/global/.env`, whatever the toggle says, and the environment filter cannot reach a mounted file.
 

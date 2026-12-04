@@ -7,8 +7,12 @@ reads directly, then pin that the memo standing in for repeated scrubs never
 serves text a scrub would have masked.
 """
 
+import json
 import pathlib
 import sqlite3
+import subprocess
+import sys
+import textwrap
 import threading
 
 import pytest
@@ -18,6 +22,25 @@ from tests.conftest import strip_lmer_env
 from tests.test_platform_transcripts import plant_session
 
 STRINGS_PER_NOTE = 10
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+# One spool-load measurement, run in a fresh interpreter (#707).
+_MEASURE = textwrap.dedent("""
+    import json, sys
+    import pytest
+    from lmer_platform import config, project_context, projects, store
+    from tests import test_platform_spool_scrub_cost as cost
+    store.PLATFORM_DIR = sys.argv[1] + "/platform"
+    config.ensure_secret(config.load({"lmer_bin": sys.argv[1] + "/lmer"}))
+    projects.migrate()
+    for workspace in (None, "alpha", "beta"):
+        with project_context.bound(workspace):
+            config.mint_assistant_credential()
+    patch = pytest.MonkeyPatch()
+    # Fills one-time memos (the secret's resolved path) that would otherwise
+    # count against whichever size went first.
+    cost._cold_load_cost(patch, 1)
+    print(json.dumps([cost._cold_load_cost(patch, 3), cost._cold_load_cost(patch, 300)]))
+""")
 
 
 @pytest.fixture
@@ -108,12 +131,21 @@ def _cold_load_cost(monkeypatch, count):
     return reads.connects, reads.files
 
 
-def test_a_large_spool_costs_the_same_reads_as_a_small_one(fleet, monkeypatch):
-    # The first load fills one-time memos (the secret's resolved path) that
-    # would otherwise count against whichever size went first.
-    _cold_load_cost(monkeypatch, 1)
-    small = _cold_load_cost(monkeypatch, 3)
-    large = _cold_load_cost(monkeypatch, 300)
+def test_a_large_spool_costs_the_same_reads_as_a_small_one(tmp_path, monkeypatch):
+    """Measured in a fresh interpreter on a platform directory of its own (#707).
+
+    The credential memo in config is one slot for the whole process, so any
+    other thread resolving a credential between two lookups in one load (a
+    watcher or reconcile loop an earlier test left pointed at the current
+    PLATFORM_DIR) evicts it and adds one read: ``(2, 4) != (2, 3)``.
+    """
+    strip_lmer_env(monkeypatch)
+    child = subprocess.run(
+        [sys.executable, "-c", _MEASURE, str(tmp_path / "isolated")],
+        cwd=REPO_ROOT, capture_output=True, text=True, timeout=300,
+    )
+    assert child.returncode == 0, child.stderr[-4000:]
+    small, large = (tuple(cost) for cost in json.loads(child.stdout.splitlines()[-1]))
     assert large == small
     connects, files = large
     assert connects < 10 and files < 10

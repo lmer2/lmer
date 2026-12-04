@@ -151,7 +151,9 @@ def test_stalled_receipt_does_not_prevent_shutdown_or_reload(
             "import atexit, os, runpy, socket, time\n"
             "from pathlib import Path\n"
             "def block(*args, **kwargs):\n"
-            f"    Path({str(marker)!r}).write_text(str(os.getpid()))\n"
+            # Renamed into place: the test reads the pid as soon as the marker exists.
+            f"    Path({str(marker) + '.tmp'!r}).write_text(str(os.getpid()))\n"
+            f"    os.replace({str(marker) + '.tmp'!r}, {str(marker)!r})\n"
             "    time.sleep(60)\n"
             + ("socket.getaddrinfo = block\n" if stall == "dns" else "atexit.register(block)\n")
             + f"runpy.run_path({str(slack_client._REACTION_WORKER)!r}, run_name='__main__')\n"
