@@ -456,6 +456,13 @@ copies stay correct. If the pull fails (offline, say), the cached
 registry it used into the container as `LMER_REGISTRY=<value>`, so the
 sessions look in the same place even when the value came from a `.env` file.
 
+Because the `<sha7>` tags never move, nothing replaces them either: each newer
+next-release you launch leaves its `lmer:<sha7>-core`,
+`lmer-addon-platform:<sha7>` and `lmer:<sha7>` images on the host, and lmer
+removes none of them. On a long-lived next-release host, list them with
+`podman images 'lmer*'` and `podman rmi` the sha tags other than the current
+one.
+
 Two settings still override the pins. `LMER_ADDON_REGISTRY`, when set, is the
 source of every addon, `service` included, which the GitLab registry does not
 publish: leave it unset on this channel. `LMER_IMAGE`, when set, is forwarded
@@ -474,6 +481,16 @@ What it needs:
 
   ```bash
   uv tool install --force "lmer @ git+https://<gitlab-host>/<project-path>.git@prep-release"
+  ```
+
+  The project is private and uv clones through git, so the clone needs
+  credentials: on a host with no git credential helper this fails (or
+  prompts). Either set up a credential helper or a token with
+  `read_repository` for `<gitlab-host>`, or install over SSH with a key the
+  project accepts:
+
+  ```bash
+  uv tool install --force "lmer @ git+ssh://git@<gitlab-host>/<project-path>.git@prep-release"
   ```
 
   The host `lmer` only launches the container: the platform and its sessions
@@ -505,6 +522,12 @@ so a session starts only when the addon is already on the host under its local
 name. Seed one from GHCR with, for example,
 `podman pull ghcr.io/lmer2/lmer-addon-claude:latest` followed by
 `podman tag ghcr.io/lmer2/lmer-addon-claude:latest lmer-addon-claude:latest`.
+An addon already on the host stops refreshing on this channel: once it is a
+day old (under the default `LMER_ADDON_PULL=daily`), each spawn tries
+`${LMER_REGISTRY}-addon-<name>:latest`, fails, warns
+"Could not refresh addon" and starts on the cached copy, so the harness CLIs
+stay at that version for as long as the host is on next-release. The same
+pull-and-tag from GHCR refreshes one.
 
 The upgrade to a daemon that keys schema-2 runs by uid (`host/project/<uid>`)
 re-keys tracked runs in place, without an operator step. Its first state
