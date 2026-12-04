@@ -117,6 +117,11 @@ ARG LMER_BUILD_COMMIT=unknown
 ENV LMER_BUILD_COMMIT=${LMER_BUILD_COMMIT}
 RUN printf '%s\n' "${LMER_BUILD_COMMIT}" > /Agents/global/BUILD_INFO
 
+# The stamp, readable without running the image: `lmer platform --container
+# --release-channel next-release` pins the platform addon and the sessions to
+# this commit (#780). Same argument the version check above verified.
+LABEL io.lmer.local-version="${LMER_LOCAL_VERSION}"
+
 WORKDIR /home/developer
 CMD ["/bin/bash"]
 

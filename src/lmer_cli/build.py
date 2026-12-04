@@ -245,6 +245,17 @@ def build_image_local(
 _NEXT_RELEASE_LABEL = re.compile(r"g([0-9a-f]{7,})")
 
 
+def next_release_sha(local_version: str) -> str | None:
+    """The short sha a next-release local version label (``g<sha>``) names, else None.
+
+    The one parser for the label `scripts/ci-image.sh local-version` makes: the
+    package version's ``+`` suffix (#758) and the core image's
+    ``io.lmer.local-version`` label (#780) both carry it.
+    """
+    match = _NEXT_RELEASE_LABEL.fullmatch(local_version.strip())
+    return match.group(1) if match else None
+
+
 def _image_tag_for_version(version: str) -> str:
     """The session-image tag an installed package version names.
 
@@ -254,8 +265,8 @@ def _image_tag_for_version(version: str) -> str:
     so that sha is the tag. Any other version is its own tag, as before.
     """
     _, plus, local = version.partition("+")
-    match = _NEXT_RELEASE_LABEL.fullmatch(local) if plus else None
-    return match.group(1) if match else version
+    sha = next_release_sha(local) if plus else None
+    return sha or version
 
 
 def resolve_installed_image_tag() -> str | None:

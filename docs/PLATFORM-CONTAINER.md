@@ -68,6 +68,7 @@ invocation with every host invariant encoded. Useful flags include `--foreground
 `--detach`, `--image <ref>`, `--name <name>`, `--socket <path>`,
 `--mount-ro <path>`, `--mount-rw <path>`, `--env <NAME>`,
 `--runtime-arg <ARG>`, `--no-build`, `--addon-pull <policy>`, `--local <path>`,
+`--release-channel <channel>` ([Running next-release](#running-next-release)),
 and `-n`/`--print` (plus `-- <platform-args>` for passthrough subcommands such
 as `status`, `secret`, or `run --bind 0.0.0.0`).
 
@@ -425,14 +426,85 @@ its tag from *its own* environment/install unless `LMER_IMAGE` says otherwise, s
 a `core` container from a newer commit will pull or look for the matching session
 image tag unless you pin `LMER_IMAGE`.
 
-To run what is about to be released, use `<tag>` `next-release`: every push to
-the next-release branch moves it ([CI.md](CI.md#the-next-release-tag)). Such an
-image reports version `<release>+g<sha7>`, and its `lmer` then looks for the
-session image `lmer:<sha7>` — the session image built from the same commit —
-because `+` cannot appear in an image tag. Only the GitLab registry carries
-that tag (GHCR has no prep-release session images), so set `LMER_REGISTRY` to
-the project's GitLab registry on a next-release host; left at the GHCR
-default, starting a session fails to pull it.
+To run what is about to be released, see
+[Running next-release](#running-next-release).
+
+### Running next-release
+
+`lmer platform --container --release-channel next-release` runs the newest
+build of the next-release branch instead of the build matching the host
+`lmer`'s own version. `LMER_RELEASE_CHANNEL=next-release`, exported or in
+`~/.lmer/.env`, does the same; the flag wins over it, and `release` (the
+default) is the behaviour described above, unchanged.
+
+Every push to the next-release branch moves the `next-release-core` tag
+([CI.md](CI.md#the-next-release-tag)). On each launch the launcher pulls it,
+reads which commit it was built from (the image's `io.lmer.local-version`
+label, `g<sha7>`), and pins everything else to that commit:
+
+| Piece | Runs as | Pulled from |
+|-------|---------|-------------|
+| core | `lmer:<sha7>-core` | `${LMER_REGISTRY}:next-release-core` |
+| `platform` addon | `lmer-addon-platform:<sha7>` | `${LMER_REGISTRY}/addons/platform:<sha7>` |
+| `service` addon | `lmer-addon-service:latest` | GHCR (`ghcr.io/lmer2/lmer-addon-service`), whatever `LMER_REGISTRY` says |
+| sessions | `lmer:<sha7>` | `${LMER_REGISTRY}:<sha7>`, resolved by the `lmer` inside core, which reports `<release>+g<sha7>` |
+
+So the API, the UI and the sessions are always one commit, and a launch after a
+newer push moves all three together. The `<sha7>` tags never move, so cached
+copies stay correct. If the pull fails (offline, say), the cached
+`next-release-core` runs, with a note saying so. The launcher passes the
+registry it used into the container as `LMER_REGISTRY=<value>`, so the
+sessions look in the same place even when the value came from a `.env` file.
+
+Two settings still override the pins. `LMER_ADDON_REGISTRY`, when set, is the
+source of every addon, `service` included, which the GitLab registry does not
+publish: leave it unset on this channel. `LMER_IMAGE`, when set, is forwarded
+and names the session image instead of `lmer:<sha7>`; the launcher notes it,
+and sessions stay on the pinned commit only once it is unset.
+
+What it needs:
+
+- **`LMER_REGISTRY` set to the project's GitLab container registry** (the
+  repository CI calls `${CI_REGISTRY_IMAGE}`), the only registry that carries
+  next-release images. Unset, or left at the GHCR default, the launcher refuses
+  with exit 2 before pulling anything. Log in to it once with
+  `podman login <registry host>`.
+- **A host `lmer` that has `--release-channel`.** Until it is in a release,
+  only the next-release branch has it, so install the host `lmer` from there:
+
+  ```bash
+  uv tool install --force "lmer @ git+https://<gitlab-host>/<project-path>.git@prep-release"
+  ```
+
+  The host `lmer` only launches the container: the platform and its sessions
+  run the next-release build, whichever commit the host `lmer` came from.
+
+`--local` is refused on this channel, since it builds from a checkout instead
+of pulling. `--image <ref>` replaces the core image: it is pulled only when
+missing and runs as given, and the addon is pinned to that image's label.
+`--print` pulls nothing: it pins from the local copy of `next-release-core`
+and fails, saying how to pull it, when there is none. `--no-build` uses the
+cached copy without refreshing it.
+
+To switch a running platform to next-release:
+
+```bash
+podman rm -f lmer-platform
+export LMER_REGISTRY=<the project's GitLab registry>   # or set it in ~/.lmer/.env
+lmer platform --container --release-channel next-release
+```
+
+To go back to the release, remove the container again, unset
+`LMER_REGISTRY` (or remove it from `~/.lmer/.env`) so release images come from
+GHCR again, and start it without `--release-channel`.
+
+Known gap: sessions on a next-release host also need their harness addons
+(`claude`, `node`, …). The spawning `lmer` pulls those from
+`${LMER_REGISTRY}-addon-<name>`, which the GitLab registry does not publish,
+so a session starts only when the addon is already on the host under its local
+name. Seed one from GHCR with, for example,
+`podman pull ghcr.io/lmer2/lmer-addon-claude:latest` followed by
+`podman tag ghcr.io/lmer2/lmer-addon-claude:latest lmer-addon-claude:latest`.
 
 The upgrade to a daemon that keys schema-2 runs by uid (`host/project/<uid>`)
 re-keys tracked runs in place, without an operator step. Its first state

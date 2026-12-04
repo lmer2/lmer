@@ -14,7 +14,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from .build import (
     DEFAULT_REGISTRY,
@@ -431,9 +431,14 @@ def pull_addon(
     registry: str | None = None,
     *,
     tag: str | None = None,
+    remote_ref: str | None = None,
 ) -> int:
-    """Pull prebuilt addon overlay *name* from the registry and tag locally."""
-    remote_ref = registry_addon_image(name, registry=registry, tag=tag)
+    """Pull prebuilt addon overlay *name* from the registry and tag locally.
+
+    *remote_ref* names the exact image to pull instead of deriving it from
+    *registry* (the next-release channel's per-addon sources, #780).
+    """
+    remote_ref = remote_ref or registry_addon_image(name, registry=registry, tag=tag)
     local_ref = local_addon_image(name, tag=tag)
     info(f"Pulling addon {name} from {remote_ref}...")
     rc = subprocess.call([runtime, "pull", remote_ref])
@@ -486,10 +491,14 @@ def ensure_addons(
     skip_build: bool = False,
     pull_policy: str | None = None,
     source_mode: str | None = None,
+    tags: Mapping[str, str] | None = None,
+    remote_refs: Mapping[str, str] | None = None,
 ) -> tuple[bool, list[tuple[str, str]]]:
     """Ensure every active addon image is available locally for mounting.
 
     Returns ``(ok, [(addon_name, local_image_ref), ...])``.
+    *tags* and *remote_refs* override, per addon, the resolved tag and the
+    image pulled for it (the next-release channel's pins, #780).
     Honors ``LMER_ADDON_PULL`` (``daily`` default refreshes overlays older than
     24h, falling back fail-soft to the cached local image when offline or when
     a refresh build fails). In local checkout mode, changes to
@@ -511,8 +520,12 @@ def ensure_addons(
     resolved: list[tuple[str, str]] = []
     for name in names:
         spec = ADDONS[name]
-        tag = resolve_addon_tag(name, repo_root, source_mode=mode)
+        tag = (tags or {}).get(name) or resolve_addon_tag(
+            name, repo_root, source_mode=mode
+        )
+        remote_ref = (remote_refs or {}).get(name)
         tag_kwargs = {"tag": tag} if tag != spec.tag else {}
+        pull_kwargs = {**tag_kwargs, "remote_ref": remote_ref} if remote_ref else tag_kwargs
         local_ref = local_addon_image(name, tag=tag)
         exists = image_exists(runtime, local_ref)
 
@@ -570,11 +583,11 @@ def ensure_addons(
                     f"Addon image {local_ref} not found locally and addon pulls are disabled"
                 )
                 return False, []
-            rc = pull_addon(runtime, name, **tag_kwargs)
+            rc = pull_addon(runtime, name, **pull_kwargs)
             if rc != 0:
                 error(
                     f"Failed to pull required addon {name!r} from "
-                    f"{registry_addon_image(name, tag=tag)}."
+                    f"{remote_ref or registry_addon_image(name, tag=tag)}."
                 )
                 error("Build locally from a checkout (`lmer build --local <checkout> --addon all`, or `--addon <name>`) or check registry access.")
                 return False, []
@@ -586,7 +599,7 @@ def ensure_addons(
             policy == "daily" and not spec.versioned and addon_is_stale(name)
         )
         if should_refresh and not skip_build:
-            rc = pull_addon(runtime, name, **tag_kwargs)
+            rc = pull_addon(runtime, name, **pull_kwargs)
             if rc == 0:
                 record_addon_pull(name)
                 success(f"Refreshed addon {name} ({local_ref})")

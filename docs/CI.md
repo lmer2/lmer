@@ -113,10 +113,16 @@ line. A host pulls the `next-release` (`next-release-core` for `core`) tags to r
   registry always names a next-release (or rehearsal) build. **A next-release
   host must therefore set `LMER_REGISTRY` to this project's GitLab registry**
   (`${CI_REGISTRY_IMAGE}`, the repository `build-container` pushes to);
-  `lmer platform --container` forwards it into the platform container (and if
-  pulling the `platform` addon from GitLab, set
-  `LMER_ADDON_REGISTRY=${CI_REGISTRY_IMAGE}/addons` alongside a local or GHCR
-  `service` addon). Left at the GHCR default, starting a session fails to pull
+  `lmer platform --container` forwards it into the platform container.
+  `lmer platform --container --release-channel next-release` is the switch
+  that runs next-release: it reads the commit from `next-release-core`'s
+  `io.lmer.local-version` label and pins core, the `platform` addon
+  (`${CI_REGISTRY_IMAGE}/addons/platform:<sha7>`) and the sessions to it, and
+  refuses to start without `LMER_REGISTRY`
+  ([PLATFORM-CONTAINER.md](PLATFORM-CONTAINER.md#running-next-release)). It
+  relies on the `addons/platform:<sha7>` tag `build-platform-addon` pushes and
+  the session `:<sha7>` tag `build-container` pushes; core it pulls as
+  `next-release-core` and tags locally. Left at the GHCR default, starting a session fails to pull
   `lmer:<sha7>`:
   the GitHub workflow (`.github/workflows/container.yml`) would build
   prep-release, but the GitHub mirror does not receive the prep-release branch,

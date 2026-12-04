@@ -419,13 +419,36 @@ def apply_env_file_defaults(
             for key in set(os.environ) - before:
                 sources[key] = f".env ({location})"
             continue
-        for key, value in dotenv_values(dotenv_path=str(env_file)).items():
-            if only is not None and key not in only:
-                continue
-            if key not in os.environ and value is not None:
-                os.environ[key] = value
-                sources[key] = f".env ({location})"
+    for key, (value, location) in read_env_file_defaults(candidates, only=only).items():
+        if key not in os.environ:
+            os.environ[key] = value
+            sources[key] = f".env ({location})"
     return sources
+
+
+def read_env_file_defaults(
+    candidates: "list[tuple[str, Path]]",
+    *,
+    only: "Iterable[str] | None" = None,
+) -> "dict[str, tuple[str, str]]":
+    """``{var: (value, location)}`` the ``.env`` files define, first file wins.
+
+    The file half of :func:`apply_env_file_defaults`, without touching
+    ``os.environ``, for callers that must see the files' values without
+    seeding the environment (``lmer platform --container --print``, #780).
+    ``${VAR}`` references resolve file-first, as there.
+    """
+    wanted = set(only) if only is not None else None
+    found: "dict[str, tuple[str, str]]" = {}
+    for location, env_file in candidates:
+        if not env_file.exists():
+            continue
+        for key, value in dotenv_values(dotenv_path=str(env_file)).items():
+            if wanted is not None and key not in wanted:
+                continue
+            if value is not None and key not in found:
+                found[key] = (value, location)
+    return found
 
 
 def env_file_disagreements(
