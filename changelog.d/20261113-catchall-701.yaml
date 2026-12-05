@@ -1,9 +1,0 @@
-fixed:
-- "Time tracking asks the homeserver about a hanging room alias once per backoff window, counted from when the request ended (#644)."
-- "A thread whose root is bound both by room id and by a now-deleted alias credits nobody, instead of guessing the room-id binding (#644)."
-- "A connector child whose parent releases it late now says which bound ran out (`LMER_CONNECTOR_HANDOFF_SECONDS`, default 10 s) and how long it waited (#697)."
-added:
-- "`LMER_CONNECTOR_HANDOFF_SECONDS` sets how long a connector child waits for its parent's handoff; test fixtures raise it (#697)."
-- "`spawn-harness --read CHILD [--messages N]` prints a claude or pi fan-out child's last messages from its transcript, by session id or agent name (#672)."
-changed:
-- "`spawn-harness` refuses to run inside a fan-out child (the fan-out marker in its own environment or in the start-time environment of a process above it), so a child that runs it gets exit 2, not an uncounted grandchild (#676)."

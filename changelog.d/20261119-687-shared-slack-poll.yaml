@@ -1,4 +1,0 @@
-added:
-- "Slack thread connectors read a reply as soon as Socket Mode pushes it, once the app subscribes to `message.channels` / `message.groups`."
-changed:
-- "Slack thread reads on one host share one `conversations.replies` budget per bot token (`LMER_SLACK_REPLIES_BUDGET`, default 40 a minute)."

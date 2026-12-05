@@ -1,2 +1,0 @@
-added:
-- "Codex sessions get lmer's default status line when lmer provisions their config (an existing config, seed or work-repo override keeps its own) and honour LMER_STATUSLINE"

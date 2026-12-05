@@ -1,3 +1,0 @@
-fixed:
-- "Platform: lookups, thread-ownership checks and timesheet/ingress reads stop taking the database write lock, so they no longer queue behind run starts and stops."
-- "Slack and Matrix listeners: checking for projects mode no longer blocks the listener's event loop while the database is busy."

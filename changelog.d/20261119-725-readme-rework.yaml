@@ -1,4 +1,0 @@
-changed:
-- "The README now leads with what lmer does, getting started with the platform and Ratchet, and request-by-request examples; developer and release detail moved to docs/."
-fixed:
-- "The standalone CLI install points at PyPI instead of a stale mirror branch, and the docs name ANTHROPIC_API_KEY instead of the unread CLAUDE_API_KEY."

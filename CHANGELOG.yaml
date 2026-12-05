@@ -5,6 +5,377 @@ unreleased:
   deprecated: []
   removed: []
   security: []
+0.15.0:
+  added:
+  - Run views and a chip above the assistant's input show whether a live session's
+    harness is working, waiting, idle or unknown.
+  - '`LMER_CONNECTOR_HANDOFF_SECONDS` sets how long a connector child waits for its
+    parent''s handoff; test fixtures raise it (#697).'
+  - '`spawn-harness --read CHILD [--messages N]` prints a claude or pi fan-out child''s
+    last messages from its transcript, by session id or agent name (#672).'
+  - Ratchet can file non-blocking tasks for the operator, such as an MR ready to merge,
+    shown in a collapsible strip atop its chat with a count in the app bar.
+  - '`lmer-ctl task list|add|update|done` lets Ratchet manage its task list; clearing
+    a task, with an optional note, reaches Ratchet as a digest.'
+  - '`LMER_HOST` names the machine in thread posts'' "Sent by" line; it defaults to
+    the short hostname and is passed into containers.'
+  - '`lmer-ctl spawn --supervisor-scopes` and `LMER_SUPERVISOR_SCOPES`; Project settings
+    offers the recommended scopes as one click.'
+  - Slack thread connectors read a reply as soon as Socket Mode pushes it, once the
+    app subscribes to `message.channels` / `message.groups`.
+  - Multi-stage Containerfile (`base`, `dev`, `browser`) upgraded to Python 3.14,
+    shrinking the default runtime image to core OS + lmer venv.
+  - '`Containerfile.addons` producing `FROM scratch` OCI runtime overlay images (`node`,
+    `claude`, `codex`, `pi`, `agy`, `chromium`, `service`) mounted read-only via Podman
+    `--mount=type=image` at `/opt/addons/<name>`, wired dynamically by `Ctl/container/entrypoint.sh`.'
+  - '`lmer_cli.addons` with dependency closure (`codex`/`pi`/`chromium` -> `node`),
+    `LMER_IMAGE_VARIANT` / `--variant`, `LMER_ADDONS` / `--addon`, `LMER_NO_ADDONS`
+    / `--no-addon`, and `LMER_ADDON_PULL` (`missing`/`daily`/`always`/`never`) with
+    fail-soft offline fallback and local input-hash rebuilds.'
+  - Built-in `agy` (Google Antigravity CLI) harness support (`HARNESSES['agy']`, `libexec/agy-runner.sh`,
+    `agent-files/agy/settings.json`).
+  - '`lmer build --variant <base|dev|browser|all> --addon <name|all> --addons-only`
+    CLI options.'
+  - 'Check the launch target repository against `LMER_PUSH_ALLOW_LIST` (and trusted
+    taskdef `push_allow`) at CLI and platform spawn time, on the repo half of each
+    entry: fail fast on push-delivering tasks when configured and no entry names the
+    repository unless the override is given (`--allow-unlisted-push`, `lmer platform
+    spawn --allow-unlisted-push`, or `"allow_unlisted_push": true` on the spawn, resume
+    and answer routes), note ref-limited grants, and surface `LMER_PUSH_ALLOW_WARNING`
+    in the session brief. A taskdef declares itself push-delivering with `push_delivery`
+    in its trusted `task.yaml` (#196).'
+  - Re-read `LMER_PUSH_ALLOW_LIST` from `.env` at every platform spawn, as the release
+    credentials are (#467), so allow-list edits take effect without a daemon restart
+    (#196).
+  - Mount executable RAM-backed `tmpfs` on container `/tmp` by default when `--memory`
+    is active (50% of container `--memory`, `exec` + `mode=1777`), configurable via
+    `LMER_TMPFS_TMP` and `LMER_TMPFS_TMP_SIZE`
+  - 'Optional local work repo: `lmer work-repo init` creates one, and the platform
+    serves it to sessions, so no hosted remote is needed (docs/LOCAL-WORK-REPO.md).'
+  - 'Runs can show documents to the operator: `lmer-signal offer`/`withdraw` fill
+    a strip above the run (and Ratchet''s chat) that opens rendered markdown or highlighted
+    code.'
+  - Document viewer draws mermaid code blocks as charts in light and dark themes;
+    a block that does not parse shows its source
+  - Documents strip can clear a document for good, or all of them, and takes no space
+    when nothing is shown
+  - A long chat message is shown collapsed to its opening with a control that expands
+    it in place
+  - 'Time tracking: Away (bar or `lmer-ctl time away`) holds your running entry while
+    you work outside lmer, and keeps your note on it.'
+  - "Platform settings \u2192 People and access: add people by Slack handle or MXID,\
+    \ and grant each one channels and scopes for reaching the assistant."
+  - lmer-ctl threads connect --open relays posts from people without a grant too,
+    stamped authority=none.
+  - "Platform UI & API: add **Settings \u2192 Accounts** click-auth flows for `agy`\
+    \ (Google), `claude` (Anthropic), and `codex` (OpenAI, including `--device-auth`\
+    \ for remote browsers) (`src/lmer_platform/harness_auth.py`, `/api/harness-auth/*`,\
+    \ `web/src/components/HarnessAuthSettings.vue`), operator-only (assistant and\
+    \ connector credentials are refused in and out of projects mode), defaulting to\
+    \ the remote-safe pasted-code / device-code flow (`mode: loopback` is an explicit\
+    \ API opt-in), running ephemeral addon containers via Podman, saving credentials\
+    \ under `~/.lmer/harness-auth/<harness>/` (`0600`), and teaching `plan_credential_mounts`\
+    \ to prefer `~/.lmer/harness-auth/<harness>/` over host home files."
+  - '`agy` slash commands: render `agent-files/claude/commands/*.md` into `~/.gemini/config/skills/<name>/SKILL.md`
+    at session start (`--format agy-skills` in `lmer_cli.container.prompt_templates`,
+    `harness_render_agy_skills`) so `/start`, `/followup`, and `/gate-*` commands
+    work natively in `agy`.'
+  - 'People and access enrolls a person''s one-time code (TOTP, shown as a QR code)
+    for the host scope; a host holder unlocks it with a direct message of their current
+    code and locks it with `lock`. Unlocks lapse after 30 idle minutes or 12 hours
+    and end on a daemon restart; five wrong codes in 15 minutes stop codes being checked
+    until the operator clears the stop in People and access; the stop and the count
+    survive a restart, and every page of the control UI warns while one is in place.
+    An unlock does not yet lift any limit: what host lets its holder do comes later.'
+  - 'Host audit: each unlock, lock, lapse, wrong code, stop and clear is recorded
+    and shown in People and access (GET /api/access/audit), written to the platform
+    event log and sent as a DM on the person''s other transport.'
+  - Every push to prep-release publishes the session, platform and Matrix bridge images
+    under a moving `next-release` tag, reporting version `<release>+g<short sha>`.
+  - Added `core` stage in `Containerfile` (minimal OL9 FIPS + Python 3.14 + git +
+    `procps-ng` + `/Agents/global/.venv`, without `gh`, `glab`, `uv`, `sudo`, or agent
+    harnesses) and the `platform` OCI overlay addon in `Containerfile.addons` (depending
+    on `service` for `podman-remote`, carrying the prebuilt Vue UI and `Ctl/container/platform-entrypoint.sh`).
+  - Added `lmer platform --container` (`lmer_platform.container_run`) to auto-build/pull
+    and launch the containerized orchestrator daemon on `core` with the `service`
+    and `platform` overlays and all host-path/network invariants.
+  - Added `LMER_INSTALL_MODE` (`installed` / `developer`) in `lmer_cli.runtime` (stripped
+    from spawned session containers) so the containerized platform treats `/Agents/global`
+    as an installed package.
+  - 'Unified lazy CLI dispatcher (`lmer <group> <verb>` across Core, Gate, Work &
+    Schema, Forge, Session, and Chat) backed by bundled `lmer_resources` wheel packaging
+    so installed wheels work standalone without a checkout at `/Agents/global` (part
+    of #656).'
+  - Scoped host-only `~/.lmer/.env` fallback for `lmer gate push` (`LMER_PUSH_ALLOW_LIST`,
+    mirrored in `pre-push` hook) and the forge CLIs (`lmer gitlab`, `lmer github`;
+    `GITLAB_*`, `GITHUB_*`, `GH_TOKEN*` only) when running outside containers.
+  - Pure-Python ports under `lmer_cli.commands` replacing `doctor`, `lmer-reset`,
+    `target-exec`, `target-logs`, `target-switch`, `claude-status`, and `chrome-agent-launch`,
+    with quiet legacy `bin/*` shims.
+  - Codex sessions get lmer's default status line when lmer provisions their config
+    (an existing config, seed or work-repo override keeps its own) and honour LMER_STATUSLINE
+  - The operator can limit how many live runs a person may own per channel and in
+    total; the assistant's starts past a limit are refused.
+  - Operators can comment on a document a run or Ratchet offers, then send the comments
+    to it as one message with a saved copy.
+  - The operator can keep a person out of time tracking from People and access; newly
+    added people are not tracked until turned on.
+  - '`lmer platform --container --release-channel next-release` runs the next-release
+    build, with core, platform UI and sessions pinned to one commit.'
+  fixed:
+  - gate-check's security check scans only the files a commit or push changes, and
+    no longer flags commented-out or `$VAR`-only password assignments
+  - gate-check accepts a repository's own standalone `AGENTS.md` in place of `rules/git.md`
+    and `rules/testing.md`
+  - Fixed `lmer --no-task --exec` silently opening bash when the command lacked `--`;
+    lmer now warns, and the command's exit status is lmer's.
+  - Fixed container shells activating a host-built virtualenv whose interpreter does
+    not exist inside the container, which broke `pytest`, `pip` and `python`.
+  - Time tracking asks the homeserver about a hanging room alias once per backoff
+    window, counted from when the request ended (#644).
+  - A thread whose root is bound both by room id and by a now-deleted alias credits
+    nobody, instead of guessing the room-id binding (#644).
+  - A connector child whose parent releases it late now says which bound ran out (`LMER_CONNECTOR_HANDOFF_SECONDS`,
+    default 10 s) and how long it waited (#697).
+  - The web app no longer sends a failing `GET /api/time/status` on every refresh
+    while time tracking is off; the timer appears on the first refresh after tracking
+    turns on.
+  - Forget now dismisses crashed cards for untracked or unidentified runs, which previously
+    needed a full prune; registry evidence and logs are kept.
+  - Platform state writes are now serialized across processes, so a host-local command
+    such as `lmer platform forget` can no longer lose a concurrent daemon write. A
+    change whose lock cannot be taken is refused rather than written unprotected.
+  - The assistant chat's message count no longer includes hidden connector notices,
+    and a hidden notice can no longer settle a pending message.
+  - 'A blocked gate-push no longer reads as success when piped: it ends with a GATE-PUSH
+    verdict line, and the signal reminder calls it blocked.'
+  - Claude sessions no longer stop at Claude Code 2.1.326's trust prompt for the lmer
+    rules folder at every start.
+  - An encrypted Matrix file lmer-matrix-bridge cannot decrypt now reads "it could
+    not be decrypted" again, not "lmer-matrix-bridge answered HTTP 422".
+  - A Slack thread connector's Slack calls, including auth.test and its notices, now
+    time out instead of hanging the connector.
+  - Switching time tracking off no longer loses the time of a message accepted just
+    before the switch.
+  - A crashed session's attention note now names the exit code or signal its watcher
+    recorded, and reads 137 or signal 9 as killed (out of memory likely).
+  - The time bar's slim Start says why it is greyed out.
+  - The full-width time bar clears a phone's notch again.
+  - Answering a time prompt from the bar keeps a deliberate pick of the value it showed,
+    and shows the answered field afterwards.
+  - The standalone CLI install points at PyPI instead of a stale mirror branch, and
+    the docs name ANTHROPIC_API_KEY instead of the unread CLAUDE_API_KEY.
+  - 'Use portable `#!/usr/bin/env python3` shebangs with `lmer_cli.venv_bootstrap.ensure_repo_venv`
+    in `bin/` gate and pipeline scripts (`gate-check`, `gate-commit`, `gate-push`,
+    `gate-checkpoint`, `gitlab-pipeline`). The bootstrap keeps the current interpreter
+    when it can import the script''s modules, otherwise re-execs into the first candidate
+    that passes an import probe (checkout or main-worktree `.venv`, `LMER_PYTHON`,
+    `/Agents/global/.venv`, or the environment owning the `lmer` console script, such
+    as a `uv tool install`), so host checkouts and git worktrees run the gates. Part
+    of #560 (the `gate-push` after `gate-commit --bypass` half of #560 remains open).'
+  - Expose host-scoped session `GIT_CONFIG_*` fallback credential helpers (`~/.git-credentials-host-*`)
+    for ambient forge tokens in `clone_and_exec` so same-host private Git dependencies
+    cloned by `uv`/`pip` during `gate-check` authenticate while keeping per-repo `useHttpPath=true`
+    credentials isolated (#568).
+  - Treat absent os.pidfd_open or signal.pidfd_send_signal (e.g. standalone Python
+    builds) as unavailable pidfd signaling instead of raising AttributeError during
+    orphan connector reclamation.
+  - 'Close the two residual IPv6 push-allow-list gaps from !184: reject unbracketed
+    IPv6 entries and accept host-only bracketed URL entries in the generated pre-push
+    hook''s `url_entry_authorizes`, reject slashes/brackets inside `_split_bracketed`,
+    and route `GateSystem._normalize_remote_url` through `push_allow._split_bracketed`
+    (#188).'
+  - 'Platform: run every platform SQLite file (`projects`, `ingress`, `timesheet`,
+    per-project `assistant-history`) in WAL mode, so reads and commits no longer block
+    each other. In rollback-journal mode a run starting or stopping could queue the
+    daemon behind one commit until plain reads, such as a Slack connector''s `projects.enabled()`,
+    failed with `database is locked` after 30 s and the UI stopped responding. The
+    switch happens once per file, with a 1 s lock wait so it can never stall a request,
+    and `projects.enabled()` now also watches the `-wal` file so it still notices
+    changes made by other connections. `ingress` and `timesheet` keep `synchronous=FULL`,
+    so a commit there survives a power loss; the others run `synchronous=NORMAL`.
+    **Deploy:** stop the daemon and every listener and connector (`lmer-slack-listener`,
+    `lmer-matrix-listener`) and start them together on the new release; an older process
+    left running against a file in WAL can make another process delete its live `-wal`/`-shm`
+    (`disk I/O error`, risk of corruption). **Rollback:** with every process stopped,
+    switch the files back out of WAL first (`PRAGMA journal_mode=DELETE` on every
+    `*.sqlite3` under `~/.lmer/platform/`, each project''s `assistant-history.sqlite3`
+    included), then install the older release. See docs/PLATFORM-QUICKSTART.md, "Platform
+    SQLite files".'
+  - 'Platform: lookups, thread-ownership checks and timesheet/ingress reads stop taking
+    the database write lock, so they no longer queue behind run starts and stops.'
+  - 'Slack and Matrix listeners: checking for projects mode no longer blocks the listener''s
+    event loop while the database is busy.'
+  - Files attached to a chat message with `--attach` now appear as cards under that
+    message and open in the document viewer.
+  - Operator task rows show the title first; a long state wraps under it without making
+    the row taller
+  - A chat pane that showed an old connector's retrying note now also shows its recovered
+    note
+  - Chat messages are kept whole up to 256,000 characters and keep their beginning
+    instead of their end
+  - An opened document takes the run view's place when the window, centre band or
+    Ratchet's drawer leaves too little room
+  - The document viewer no longer shows a document's HTML comments in the rendered
+    view; the source view keeps them
+  - '`agy` harness: mount host Antigravity/Gemini config, onboarding state (`jetski_state.pbtxt`,
+    `cache/onboarding.json`), and file-based OAuth credentials (`antigravity-oauth-token`)
+    read-only at `.host` side paths and seed writable copies inside the container
+    (`libexec/agy-runner.sh` and `spawn-harness`; the `~/.config/antigravity` copies
+    are refreshed from the host on every launch, since `~/.config` is shared and persistent),
+    fixing the config-save `EBUSY` (`device or resource busy`) hang on `settings.json`,
+    carrying over Google/Antigravity config, setting `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`
+    and `AGY_CLI_DISABLE_AUTO_UPDATE=true`, and forwarding GCP/Gemini env vars.'
+  - '`agy` unattended startup & auto-start: mark onboarding complete (`cache/onboarding.json`),
+    pre-trust the workspace and `--add-dir` paths (`trustedWorkspaces`), disable nested
+    terminal sandboxing (`enableTerminalSandbox: false`), enable `allowNonWorkspaceAccess`
+    when unset or in `LMER_DANGER_ZONE=1`, default `colorScheme` to `terminal`, fix
+    `LMER_SELF_DEV` check in `libexec/agy-runner.sh`, and configure `SupervisorProfile.ready_marker
+    = b"? for shortcuts"` (`ready_timeout=60.0`) so `lmer-supervisor` auto-starts
+    cleanly after `agy` finishes booting.'
+  - '`scripts/platform-container-run.sh`: mount `$HOME/.gemini`, `$HOME/.config/antigravity`,
+    and `$HOME/.config/gcloud` read-only and forward `agy` (`GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+    `AGY_ADC_AUTH`, `GOOGLE_CLOUD_*`, `GOOGLE_GEMINI_BASE_URL`) and runtime addon
+    (`LMER_IMAGE_VARIANT`, `LMER_ADDONS`, `LMER_NO_ADDONS`, `LMER_ADDON_*`) environment
+    variables by name.'
+  - 'Slack: signed thread posts and connection notices set `expand` on their section
+    blocks, so Slack should stop collapsing them behind "Show more". Live after the
+    image rebuild and a restart of the Slack connectors, the listener and the platform
+    daemon; confirm on a long thread post.'
+  - Timesheet commits are always authored by the timesheet writer, never by an operator
+    identity from the environment or global git config
+  - 'Gate check reliability: resolve `project_root` via git work-tree discovery (#378),
+    scope `AGENTS.md`/`rules/` documentation checks to lmer-configured repos and self-checkouts
+    (#345), union `.lmer-provisioned-docs` across runs (#485), skip `pytest` exit
+    code 5 on non-Python repos (#178), skip missing `.pre-commit-config.yaml` (#330,
+    #411), exempt whole-value shell parameter/command indirection (`${VAR:-}`, `${VAR:-$OTHER}`,
+    `$(...)`) from secret heuristics while literal fallback words stay flagged (part
+    of #400), and add `lmer gate push --bypass`, which still runs the secret and permission
+    scans (#560).'
+  - 'Venv bootstrap (`#742`): avoid misidentifying `#!/bin/sh` trampoline console
+    scripts as the Python interpreter.'
+  - Checking a Matrix room id or permalink is now linear in its length; a room ending
+    in a newline is refused
+  - The image's fallback claude runner copy gets its helper scripts, and an --add-dir
+    path containing a space stays one argument
+  - A refused gate-push no longer hides an earlier failed push's reminder, and a malformed
+    lease destination is recorded without a ref
+  - Time routes answer a store failure with a time_store_error message the time bar
+    shows, instead of a bare HTTP 500
+  - The local work-repo git server refuses deleting the default branch, tells git
+    when it cannot start a service, and stops promptly
+  - 'Operator tasks: a blank run clears it, and a slug shared by several executions
+    answers ''ambiguous: name the uid'''
+  - Slack messages split across sections no longer cut an inline code span in two
+  - Slack push hints survive corrupt or future-dated records, an unwritable miss record,
+    and a push-health failure, which now restarts
+  changed:
+  - Changed `lmer --exec` to run every command in a `bash -lc` login shell, with one
+    rule whether or not `--no-task`/`--no-clone` is given.
+  - '`spawn-harness` refuses to run inside a fan-out child (the fan-out marker in
+    its own environment or in the start-time environment of a process above it), so
+    a child that runs it gets exit 2, not an uncounted grandchild (#676).'
+  - Run rows show the run's status as an icon chip, and the older idle time only when
+    the activity chip cannot say; the chat's activity chip sits beside send.
+  - Slack and Matrix thread posts now name their session in a muted "Sent by" line
+    under the text, including host and short session id, instead of a leading tag.
+  - The signal reminder Stop hook now also nudges a headless session that is orchestrated
+    (`LMER_ASK_DIR` set); only spawn-harness fan-out children are skipped.
+  - Supervisor authority is now a set of scopes (answer, confirm, steer, scope, lifecycle)
+    per project; existing levels convert automatically.
+  - The assistant declares a message's scope with `lmer-ctl send --scope`; undeclared
+    messages approve nothing, and an ungranted scope is refused.
+  - An assistant's answer needs the scope its question names (`lmer-signal ask --kind`);
+    questions without one need answer and confirm. Its close of such a question, or
+    a reply to it while open, is refused the same way. While the platform cannot tell
+    whether a session keeps a bus, it refuses the assistant's answer with a 409 instead
+    of filing it; on a session with no bus, it checks the grant itself before filing.
+  - 'A worker on an image from before scopes is sent the #594 level `approvals` only
+    when answer, confirm and steer are all granted. On a project or a per-spawn override
+    stored as `approvals` (answer and confirm), such a worker stops taking the assistant''s
+    approvals after the daemon upgrade: its bus accepts the assistant''s answer, but
+    the answer approves nothing and the worker asks again, until it restarts on the
+    new image. Upgrade the daemon before the images.'
+  - A wind-down the assistant or a connector requests now names them, not the operator,
+    in its first sentence.
+  - Slack thread reads on one host share one `conversations.replies` budget per bot
+    token (`LMER_SLACK_REPLIES_BUDGET`, default 40 a minute).
+  - The README now leads with what lmer does, getting started with the platform and
+    Ratchet, and request-by-request examples; developer and release detail moved to
+    docs/.
+  - Session container image size reduced from 5.56 GB local / 4.18 GB CI to 3.49 GB
+    by disabling RPM docs and weak dependencies (the image no longer includes the
+    docker buildx and compose CLI plugins), eliminating mise layer duplication, cleaning
+    package-manager build caches, and excluding local untracked state directories
+    (`.worktrees/`, `container-home/`, `test_home/`, `.playwright-mcp/`, `.agents/`,
+    `.codex/`) and nested Python caches (`__pycache__/`, `*.egg-info/`, `*.py[cod]`)
+    in `.dockerignore`.
+  - 'Slimmed default `base` session image: replaced system Python 3.12 with Python
+    3.14, and moved `node`/`npm` (restore with `--addon node`), `gcc`/`make`/`python3.14-devel`/interactive
+    CLI utilities (`--variant dev`), and `chrome-agent`/Chromium (`--variant browser`)
+    out of the default image into opt-in variants or runtime addons. Host-exported
+    `GEMINI_API_KEY`/`GOOGLE_API_KEY`/`AGY_ADC_AUTH` are forwarded only when `agy`
+    is active.'
+  - Resolve service containers and platform slot probes from a single running-container
+    snapshot (querying the active engine's local `podman.socket` HTTP API first with
+    single `podman ps --format json` fallback), eliminating repeated CLI spawns and
+    transient systemd scope churn
+  - 'Platform: a change waiting over 30 s behind another (an assistant start, stop
+    or launch) is now refused with a retryable 503 `project_operation_busy` that applied
+    nothing. `lmer-ctl` sends it again, up to 4 calls in all, and the host listeners''
+    mention forwarding once more; the web terminal still waits as before.'
+  - Installed `gh` (`2.105.0`) and `glab` (`1.131.0`) directly in the `base` container
+    image (`Containerfile`) from release tarballs verified against SHA-256 values
+    pinned per architecture (`amd64`/`arm64`) in the `Containerfile`.
+  - 'Timesheets now record more time: a task''s done, typing into a run and run controls
+    start or extend your timer; `time_count_actions` turns this off.'
+  - With projects on, once the first grant is saved, grants decide who may mention
+    the assistant; the DM allow lists then decide direct messages only.
+  - 'With grants active, connected Slack and Matrix threads relay only posts from
+    people with a grant there, stamped with their scopes; operator-only answers need
+    the operator scope, a question asked with a kind needs the scope that carries
+    it, and the thread is told once when a reply could not answer. Before the first
+    grant nothing changes and the daemon is not asked. Runs launched from a shell
+    are not under grants: their threads relay every post unstamped, as before.'
+  - Replaced standalone `Dockerfile.platform` and `scripts/platform-container-run.sh`
+    with the `core` container target, the version-pinned `platform` overlay addon,
+    and `lmer platform --container`.
+  - '`lmer platform --container` carries the local work repo support (#726) the shell
+    launcher had: a `LMER_WORK_REPO` outside `~/.lmer` (`file://` URL, `~/...` or
+    absolute path) is mounted read-write at the same path, a missing one is noted
+    with its `lmer work-repo init` command, and `config.json`''s `work_repo_url` is
+    audited against the mounts.'
+  - GitLab CI builds `core` (`build-core-container`) and the `platform` addon (`build-platform-addon`,
+    pushed to `${CI_REGISTRY_IMAGE}/addons/platform`) on the rootless buildah/skopeo
+    templates, with rehearsal twins; `${CI_REGISTRY_IMAGE}/lmer-platform` is no longer
+    published. Operators on `scripts/platform-container-run.sh` switch to `lmer platform
+    --container` after `podman rm -f lmer-platform` (same default container name).
+  - Stalled or stuck-ending runs no longer read as waiting, count as need you, or
+    post to Matrix, unless stuck at an approval or input prompt
+  - A document opened from Ratchet's pane now opens in the same viewer and place as
+    a run's document, and says where it came from.
+  deprecated:
+  - '`lmer-ctl spawn --supervisor-authority LEVEL` and level names in `supervisor_authority`;
+    use scope lists.'
+  removed:
+  - "Removed Docker container runtime support across the host CLI, platform orchestrator,\
+    \ session Containerfile (`podman-remote` + `CONTAINER_HOST=unix:///run/podman/podman.sock`),\
+    \ Dockerfile.platform, Makefile, helper scripts, and test suite; LMER now requires\
+    \ Podman exclusively. Upgrade notes: hosts with only Docker must install Podman\
+    \ and remove any `LMER_CONTAINER_RUNTIME=docker` setting (now a hard error); recreate\
+    \ existing platform containers with the new `scripts/platform-container-run.sh`\
+    \ (stop, rm, re-run \u2014 `restart` keeps old Docker env vars); rebuild the session\
+    \ image before using service mode."
+  - 'Removed `mise` from the container image: `node`, `gh`, `glab`, `actionlint` and
+    `claude-powerline` are no longer installed from `.mise.toml` (`node` now comes
+    from `--addon node`; `gh`/`glab` ship directly in `base`; `actionlint` and `claude-powerline`
+    are no longer shipped), tools added with `mise use -g` no longer persist in the
+    container-home or reach sessions, and `LMER_TRUST_MISE` workspace config trust
+    is gone. `__MISE_SESSION` in `gate_cache.py` is kept for host callers.'
+  - Removed `Dockerfile.platform` and `scripts/platform-container-run.sh`.
+  security:
+  - AGENTS.md and the auth docs no longer tell agents to print the environment; they
+    list variable names only, so tokens stay out of transcripts.
 0.14.0:
   added:
   - "A release session warns when a release credential exported in the environment\

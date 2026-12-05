@@ -1,7 +1,0 @@
-added:
-- "Unified lazy CLI dispatcher (`lmer <group> <verb>` across Core, Gate, Work & Schema, Forge, Session, and Chat) backed by bundled `lmer_resources` wheel packaging so installed wheels work standalone without a checkout at `/Agents/global` (part of #656)."
-- "Scoped host-only `~/.lmer/.env` fallback for `lmer gate push` (`LMER_PUSH_ALLOW_LIST`, mirrored in `pre-push` hook) and the forge CLIs (`lmer gitlab`, `lmer github`; `GITLAB_*`, `GITHUB_*`, `GH_TOKEN*` only) when running outside containers."
-- "Pure-Python ports under `lmer_cli.commands` replacing `doctor`, `lmer-reset`, `target-exec`, `target-logs`, `target-switch`, `claude-status`, and `chrome-agent-launch`, with quiet legacy `bin/*` shims."
-fixed:
-- "Gate check reliability: resolve `project_root` via git work-tree discovery (#378), scope `AGENTS.md`/`rules/` documentation checks to lmer-configured repos and self-checkouts (#345), union `.lmer-provisioned-docs` across runs (#485), skip `pytest` exit code 5 on non-Python repos (#178), skip missing `.pre-commit-config.yaml` (#330, #411), exempt whole-value shell parameter/command indirection (`${VAR:-}`, `${VAR:-$OTHER}`, `$(...)`) from secret heuristics while literal fallback words stay flagged (part of #400), and add `lmer gate push --bypass`, which still runs the secret and permission scans (#560)."
-- "Venv bootstrap (`#742`): avoid misidentifying `#!/bin/sh` trampoline console scripts as the Python interpreter."

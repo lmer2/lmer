@@ -1,4 +1,0 @@
-added:
-- "Runs can show documents to the operator: `lmer-signal offer`/`withdraw` fill a strip above the run (and Ratchet's chat) that opens rendered markdown or highlighted code."
-fixed:
-- "Files attached to a chat message with `--attach` now appear as cards under that message and open in the document viewer."

@@ -1,4 +1,0 @@
-changed:
-- "Run rows show the run's status as an icon chip, and the older idle time only when the activity chip cannot say; the chat's activity chip sits beside send."
-fixed:
-- "The assistant chat's message count no longer includes hidden connector notices, and a hidden notice can no longer settle a pending message."
