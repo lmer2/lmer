@@ -1,2 +1,0 @@
-changed:
-- "Platform: a change waiting over 30 s behind another (an assistant start, stop or launch) is now refused with a retryable 503 `project_operation_busy` that applied nothing. `lmer-ctl` sends it again, up to 4 calls in all, and the host listeners' mention forwarding once more; the web terminal still waits as before."

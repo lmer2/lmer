@@ -1,3 +1,0 @@
-added:
-- "Ratchet can file non-blocking tasks for the operator, such as an MR ready to merge, shown in a collapsible strip atop its chat with a count in the app bar."
-- "`lmer-ctl task list|add|update|done` lets Ratchet manage its task list; clearing a task, with an optional note, reaches Ratchet as a digest."

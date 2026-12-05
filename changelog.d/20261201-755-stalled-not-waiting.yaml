@@ -1,2 +1,0 @@
-changed:
-- "Stalled or stuck-ending runs no longer read as waiting, count as need you, or post to Matrix, unless stuck at an approval or input prompt"

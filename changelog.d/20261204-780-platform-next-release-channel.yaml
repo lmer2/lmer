@@ -1,2 +1,0 @@
-added:
-- "`lmer platform --container --release-channel next-release` runs the next-release build, with core, platform UI and sessions pinned to one commit."

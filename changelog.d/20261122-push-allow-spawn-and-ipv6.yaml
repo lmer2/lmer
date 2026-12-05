@@ -1,5 +1,0 @@
-added:
-- "Check the launch target repository against `LMER_PUSH_ALLOW_LIST` (and trusted taskdef `push_allow`) at CLI and platform spawn time, on the repo half of each entry: fail fast on push-delivering tasks when configured and no entry names the repository unless the override is given (`--allow-unlisted-push`, `lmer platform spawn --allow-unlisted-push`, or `\"allow_unlisted_push\": true` on the spawn, resume and answer routes), note ref-limited grants, and surface `LMER_PUSH_ALLOW_WARNING` in the session brief. A taskdef declares itself push-delivering with `push_delivery` in its trusted `task.yaml` (#196)."
-- "Re-read `LMER_PUSH_ALLOW_LIST` from `.env` at every platform spawn, as the release credentials are (#467), so allow-list edits take effect without a daemon restart (#196)."
-fixed:
-- "Close the two residual IPv6 push-allow-list gaps from !184: reject unbracketed IPv6 entries and accept host-only bracketed URL entries in the generated pre-push hook's `url_entry_authorizes`, reject slashes/brackets inside `_split_bracketed`, and route `GateSystem._normalize_remote_url` through `push_allow._split_bracketed` (#188)."

@@ -1,4 +1,0 @@
-added:
-- "Platform settings → People and access: add people by Slack handle or MXID, and grant each one channels and scopes for reaching the assistant."
-changed:
-- "With projects on, once the first grant is saved, grants decide who may mention the assistant; the DM allow lists then decide direct messages only."
