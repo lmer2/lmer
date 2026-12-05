@@ -14,12 +14,15 @@ assistant holds its own slot (T75).
 """
 
 import dataclasses
+import inspect
 import json
+import re
 import logging
 import os
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -40,6 +43,7 @@ from lmer_platform import (
 )
 from tests._child_dump import json_dump_python
 from tests.conftest import strip_lmer_env
+from tests.spawn_reaping import WATCHER_PREFIX, end_spawned_sessions
 from work_repo import run_state
 from work_repo.utils import repository_of
 
@@ -77,7 +81,15 @@ def _no_user_harnesses(tmp_path, monkeypatch, _clean_lmer_env):
 def platform_root(tmp_path, monkeypatch):
     root = tmp_path / "platform"
     monkeypatch.setattr(store, "PLATFORM_DIR", str(root))
-    return root
+    before = set(threading.enumerate())
+    yield root
+    end_spawned_sessions(before)
+
+
+def test_the_reaper_waits_on_every_watcher_spawn_names():
+    """tests/spawn_reaping matches watchers by name; a rename would disable it silently."""
+    names = re.findall(r'name=f"(lmer-platform-watch[^"{]*)', inspect.getsource(spawn))
+    assert names and set(names) == {WATCHER_PREFIX}, names
 
 
 @pytest.fixture
@@ -2566,7 +2578,7 @@ def test_every_built_in_harness_gets_its_own_transcript_mount(config):
     """
     result = spawn.spawn_session(config, request_for())
     root = spawn.transcript_dir_for(result.session_id)
-    assert set(HARNESS_SESSION_DIRS) == {"claude", "codex", "pi"}
+    assert set(HARNESS_SESSION_DIRS) == {"claude", "codex", "pi", "agy"}
     for name, container_dir in HARNESS_SESSION_DIRS.items():
         assert mount_spec_for(result.command, container_dir) == (
             f"{root / name}:{container_dir}:rw"
@@ -3969,12 +3981,8 @@ def test_a_slot_whose_service_is_down_is_refused(
     platform_root, fake_lmer, slot_host, monkeypatch
 ):
     from lmer_platform import slots as slots_mod
-    from lmer_cli.service import ServiceError
 
-    def _down(runtime, service_name, *, announce=True):
-        raise ServiceError(f"No running container matched '{service_name}'")
-
-    monkeypatch.setattr(slots_mod, "resolve_container", _down)
+    monkeypatch.setattr(slots_mod, "list_running_containers", lambda runtime: [])
     slots_mod.clear_probe_cache()
 
     with pytest.raises(spawn.SpawnError, match="which is not running") as exc:

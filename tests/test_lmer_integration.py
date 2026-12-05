@@ -13,8 +13,8 @@ from tests._lmer_runtime import requires_container, requires_lmer_venv
 
 
 @requires_container
-class TestLmerDockerIntegration:
-    """Integration tests that require Docker"""
+class TestLmerPodmanIntegration:
+    """Integration tests that require Podman"""
 
     def test_env_vars_passed_to_container(self):
         """Test that environment variables from .env are available in container"""
@@ -37,7 +37,7 @@ DB_PASSWORD=secret123
             )
 
             # Check if the container can access the env var
-            # Note: This will only work if Docker is running and container is built
+            # Note: This will only work if Podman and the container image are available
             if result.returncode == 0:
                 combined_output = result.stdout + result.stderr
                 assert "hello_from_env" in result.stdout or \

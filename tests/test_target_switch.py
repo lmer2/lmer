@@ -4,7 +4,7 @@ Two halves, because the feature is two programs: the Python switcher that picks
 a member and records it, and the bash wrappers that read that record on every
 invocation. The wrappers are *executed* here, not re-implemented — the same way
 tests/test_mount_links_script.py runs the real mount-link script — against a
-stub ``docker`` on PATH, since asserting on the argv they hand the runtime is
+stub ``podman`` on PATH, since asserting on the argv they hand the runtime is
 the only way to see which container a command would have run in.
 """
 
@@ -42,27 +42,27 @@ def target_file(tmp_path, monkeypatch):
     return path
 
 
-def _stub_docker(tmp_path: Path) -> Path:
-    """A `docker` that records its argv instead of talking to a runtime."""
+def _stub_podman(tmp_path: Path) -> Path:
+    """A `podman` that records its argv instead of talking to a runtime."""
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
-    stub = bindir / "docker"
+    stub = bindir / "podman"
     stub.write_text(
         "#!/bin/bash\n"
-        f'printf "%s\\n" "$@" > "{tmp_path}/docker-argv"\n'
+        f'printf "%s\\n" "$@" > "{tmp_path}/podman-argv"\n'
     )
     stub.chmod(0o755)
     return bindir
 
 
 def _run_wrapper(script: Path, args, env, tmp_path):
-    bindir = _stub_docker(tmp_path)
+    bindir = _stub_podman(tmp_path)
     full = {"PATH": f"{bindir}:/usr/bin:/bin", **env}
     result = subprocess.run(
         ["bash", str(script), *args],
         env=full, capture_output=True, text=True, timeout=30,
     )
-    argv_file = tmp_path / "docker-argv"
+    argv_file = tmp_path / "podman-argv"
     argv = argv_file.read_text().splitlines() if argv_file.exists() else []
     return result, argv
 
@@ -397,18 +397,21 @@ class TestWrapperScriptsShip:
 
     def test_target_switch_runs_the_module(self):
         source = (REPO_ROOT / "bin" / "target-switch").read_text()
-        assert "lmer_cli.container.target_switch" in source
+        assert "target switch" in source
         assert "LMER_PYTHON" in source
+        main_src = (REPO_ROOT / "src" / "lmer_cli" / "main.py").read_text()
+        assert "lmer_cli.container.target_switch" in main_src
 
     def test_the_wrappers_default_to_the_path_the_switcher_writes(self):
-        """Two languages, one path: the bash fallback and the Python constant
-        have to name the same file or a switch would be written where nothing
-        reads it. Pinned because only a group launch sets the env var that
-        would otherwise paper over the mismatch."""
+        """Two languages, one path: the ported Python wrappers and target_switch
+        name the exact same pointer file constant."""
+        from lmer_cli.commands import target as target_cmd
+
+        assert target_cmd.DEFAULT_TARGET_FILE == DEFAULT_TARGET_FILE
         for script in (TARGET_EXEC, TARGET_LOGS):
-            assert f'LMER_SERVICE_TARGET_FILE:-{DEFAULT_TARGET_FILE}' in (
-                script.read_text()
-            ), f"{script.name} does not default to {DEFAULT_TARGET_FILE}"
+            text = script.read_text()
+            assert "lmer_cli.main" in text
+            assert f"target {script.name.split('-', 1)[1]}" in text
 
 
 class TestTheAgentMayRunIt:

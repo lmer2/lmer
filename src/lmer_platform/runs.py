@@ -101,7 +101,8 @@ logger = logging.getLogger("lmer_platform.runs")
 __all__ = [
     "RUNS_FILE", "SOURCES", "TrackedRun", "RunIndexError", "run_key",
     "load_index", "list_tracked", "get_tracked", "track", "forget",
-    "forgotten_keys", "filter_forgotten",
+    "ForgetResult", "forget_session", "forgotten_keys", "forgotten_session_ids",
+    "filter_forgotten",
     "note_session", "run_for_session", "run_key_of_entry", "keys",
     "key_parts", "key_parts_lenient", "merge_values", "BOOKKEEPING_STAMPS",
     "ORIGIN_STAMPS",
@@ -563,7 +564,8 @@ def _snapshot() -> dict:
     Run entries and forgotten-run tombstones share one file and one writer, so
     a forget cannot half-apply. ``forgotten`` holds ``[host, project, slug]``
     parts — the composed key is derived, never stored, so a spelling change in
-    :func:`run_key` cannot strand a tombstone.
+    :func:`run_key` cannot strand a tombstone. ``forgotten_sessions`` holds the
+    ids of dismissed sessions that name no run, which no run key can reach (#631).
     """
     try:
         stored = read_json(_index_path())
@@ -571,17 +573,20 @@ def _snapshot() -> dict:
         # A corrupt index would otherwise make the whole fleet vanish; the bad
         # bytes have already been moved aside for post-mortem.
         logger.error("platform_run_index_unreadable error=%s — treating as empty", exc)
-        return {"runs": {}, "forgotten": []}
+        return {"runs": {}, "forgotten": [], "forgotten_sessions": []}
     if not isinstance(stored, dict):
-        return {"runs": {}, "forgotten": []}
+        return {"runs": {}, "forgotten": [], "forgotten_sessions": []}
     runs = stored.get("runs")
     forgotten = stored.get("forgotten")
+    sessions = stored.get("forgotten_sessions")
     return {
         "runs": runs if isinstance(runs, dict) else {},
         "forgotten": [list(parts) for parts in forgotten
                       if isinstance(parts, (list, tuple)) and len(parts) == 3
                       and all(isinstance(part, str) and part for part in parts)]
         if isinstance(forgotten, list) else [],
+        "forgotten_sessions": [sid for sid in sessions if isinstance(sid, str) and sid]
+        if isinstance(sessions, list) else [],
     }
 
 
@@ -590,11 +595,21 @@ def load_index() -> dict:
     return _snapshot()["runs"]
 
 
-def _save_index(runs: dict, forgotten: Iterable = ()) -> None:
+def _save_index(
+    runs: dict, forgotten: Iterable = (), sessions: Optional[Iterable] = None
+) -> None:
+    """Rewrite the index. *sessions* ``None`` keeps the stored session
+    tombstones, so a writer that only changes runs cannot drop a dismissal.
+    Every caller holds the index lock, so that re-read is consistent."""
+    if sessions is None:
+        sessions = _snapshot()["forgotten_sessions"]
     payload = {"runs": runs}
     tombstones = [list(parts) for parts in sorted({tuple(part) for part in forgotten})]
     if tombstones:
         payload["forgotten"] = tombstones
+    dismissed = sorted(set(sessions))
+    if dismissed:
+        payload["forgotten_sessions"] = dismissed
     write_json(_index_path(), payload)
 
 
@@ -613,21 +628,39 @@ def filter_forgotten(sessions: Iterable[dict]) -> list:
 
     A live session is kept: forgetting says the operator is done tracking the
     run, not that they want a running container to vanish from the fleet view.
-    Once that session dies its retained entry is dropped by the same rule.
+    Once that session dies its retained entry is dropped by the same rule. A
+    session dismissed by id (:func:`forget_session`) is dropped the same way.
     """
-    forgotten = forgotten_keys()
-    if not forgotten:
+    snapshot = _snapshot()
+    forgotten = {run_key(*parts) for parts in snapshot["forgotten"]}
+    dismissed = set(snapshot["forgotten_sessions"])
+    if not forgotten and not dismissed:
         return list(sessions)
     kept = []
     for entry in sessions:
-        parts = run_key_of_entry(entry)
-        live = entry.get("live")
-        if live is None:
-            live = registry.is_live(entry)
-        if parts and not live and run_key(*parts) in forgotten:
+        if not _is_live(entry) and _is_forgotten(entry, forgotten, dismissed):
             continue
         kept.append(entry)
     return kept
+
+
+def forgotten_session_ids() -> set:
+    """Ids of dismissed sessions that name no run (:func:`forget_session`)."""
+    return set(_snapshot()["forgotten_sessions"])
+
+
+def _is_live(entry: dict) -> bool:
+    live = entry.get("live")
+    return registry.is_live(entry) if live is None else bool(live)
+
+
+def _is_forgotten(entry: dict, forgotten: set, dismissed: set) -> bool:
+    parts = run_key_of_entry(entry)
+    if parts:
+        # A session dismissed by id while it named no run, which has since
+        # committed one, is that run's now: only the run's own tombstone hides it.
+        return run_key(*parts) in forgotten
+    return entry.get("id") in dismissed
 
 
 def list_tracked() -> list:
@@ -855,14 +888,48 @@ def run_key_of_entry(entry: Optional[dict]) -> Optional[tuple]:
     return key_parts_lenient(run)
 
 
+@dataclass(frozen=True)
+class ForgetResult:
+    """What a forget did. Truthy iff the run had been tracked, so a caller that
+    only asks "was it tracked?" keeps reading it as the bool it used to be.
+
+    ``dismissed`` counts the dead registry sessions the forget now hides from
+    the fleet view. It is what an untracked forget reports (#631): the run was
+    never this orchestrator's, but the crashed card its retained session kept
+    rebuilding is gone, and saying ``forgotten: true`` would claim the former.
+    """
+
+    tracked: bool
+    dismissed: int = 0
+
+    def __bool__(self) -> bool:
+        return self.tracked
+
+
+def _sessions_of(key: str) -> list:
+    """Registry sessions naming run *key*, live and dead."""
+    found = []
+    for entry in registry.list_sessions(live_only=False):
+        parts = run_key_of_entry(entry)
+        if parts and run_key(*parts) == key:
+            found.append(entry)
+    return found
+
+
 def forget(
     host: str, project: str, slug: Optional[str] = None, *, uid: Optional[str] = None
-) -> bool:
-    """Stop tracking a run. Returns whether it had been tracked.
+) -> ForgetResult:
+    """Stop tracking a run, and dismiss the cards its retained sessions build.
 
     Addressed by uid or by slug (spec §6.1). The only removal path. Sessions
     ending never remove a run: a run that exited to ask a question is precisely
     the one that must stay visible.
+
+    An untracked run is still tombstoned when the registry holds a session for
+    it — a launch that died before this orchestrator's index ever recorded it
+    leaves a crashed card nothing else can dismiss (#631). An unknown key with
+    no session leaves nothing behind. Registry entries are never removed here:
+    they are the crash evidence (#527).
 
     The run's title and description go with it. They describe a run in *this*
     orchestrator's fleet (:mod:`lmer_platform.meta`), so leaving them behind
@@ -872,15 +939,23 @@ def forget(
     """
     segment = _segment(slug, uid)
     key = run_key(host, project, segment)
+    sessions = _sessions_of(key)
+    dismissed = sum(1 for entry in sessions if not _is_live(entry))
     with mutating(_index_path()):
         snapshot = _snapshot()
         runs = snapshot["runs"]
-        if key not in runs:
-            return False
-        runs.pop(key)
+        tracked = key in runs
+        if not tracked and not sessions:
+            return ForgetResult(False)
+        runs.pop(key, None)
         forgotten = {tuple(parts) for parts in snapshot["forgotten"]}
         forgotten.add((host.strip(), project.strip(), segment.strip()))
         _save_index(runs, forgotten)
+    if not tracked:
+        # Nothing of this orchestrator's to drop: meta, references and mutes
+        # are scoped to a tracked run.
+        logger.info("platform_run_dismissed key=%s sessions=%d", key, dismissed)
+        return ForgetResult(False, dismissed)
     # Best effort, and deliberately after the index write — and outside the lock,
     # because ``meta.drop`` takes its own file's: the run *is* forgotten
     # by the time this runs, so raising here would report a failure of something
@@ -901,7 +976,33 @@ def forget(
     except StoreError as exc:
         logger.warning("platform_run_mute_orphaned key=%s error=%s", key, exc)
     logger.info("platform_run_forgotten key=%s", key)
-    return True
+    return ForgetResult(True, dismissed)
+
+
+def forget_session(session_id: str) -> Optional[ForgetResult]:
+    """Dismiss a session's card by its id. ``None`` when no such session.
+
+    For the session a run key cannot reach: one whose registry entry names no
+    run (the fleet shows its host and project as a dash). A session that does
+    name a run is forgotten as that run, so the two verbs cannot disagree about
+    what one card is. Like :func:`forget`, a live session stays visible and is
+    hidden once it dies, and the registry entry itself is kept.
+    """
+    entry = registry.read_session(session_id)
+    if entry is None:
+        return None
+    parts = run_key_of_entry(entry)
+    if parts:
+        return forget(*parts)
+    with mutating(_index_path()):
+        snapshot = _snapshot()
+        _save_index(
+            snapshot["runs"], snapshot["forgotten"],
+            [*snapshot["forgotten_sessions"], session_id],
+        )
+    live = _is_live(entry)
+    logger.info("platform_session_dismissed session=%s live=%s", session_id, live)
+    return ForgetResult(False, 0 if live else 1)
 
 
 def keys(entries: Iterable[TrackedRun]) -> set:

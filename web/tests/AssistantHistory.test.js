@@ -406,3 +406,16 @@ it('opens a schema-2 digest at its execution, not its slug group', async () => {
   expect(opened).toEqual([`gitlab.example.com/group/app/${uid}`])
   stop()
 })
+
+it('counts only the messages it shows, not the hidden connector blips among them', async () => {
+  pages.set(1, [
+    row(1, 0, 'Decision', { role: 'user' }),
+    row(1, 1, 'slack connector delivery is retrying after an error', { role: 'system', blip: true }),
+    row(1, 2, 'slack connector delivery recovered', { role: 'system', blip: true }),
+    row(1, 3, 'Confirmed'),
+  ])
+  const wrapper = await open(1)
+  expect(wrapper.findAll('.turn')).toHaveLength(2)
+  expect(wrapper.text()).toContain('2 messages loaded')
+  expect(wrapper.vm.total).toBe(2)
+})

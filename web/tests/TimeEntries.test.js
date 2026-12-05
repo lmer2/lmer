@@ -76,7 +76,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   window.history.replaceState({}, '', '/')
   window.localStorage.clear()
-  api.fetchState.mockResolvedValue({ runs: [], attention: [], totals: {}, relations: [] })
+  api.fetchState.mockResolvedValue({ runs: [], attention: [], totals: {}, relations: [], config: { time_tracking_running: true } })
   api.fetchProjects.mockResolvedValue({ projects: [
     { id: 'alpha', name: 'Alpha', color: 'Blue', repositories: [], settings: {}, assistant: { lifecycle: 'running' } },
   ] })
@@ -427,4 +427,21 @@ it('flags an unassigned per-issue field as missing, not as a problem', async () 
   const flagged = entry(wrapper, 'unassigned')
   expect(flagged.get('.time-entry-unassigned').text()).toBe('missing Board task')
   expect(flagged.find('.time-entry-problems').exists()).toBe(false)
+})
+
+
+it('counts an entry\'s spans away on the row and lists them, with their notes, in its details (#753)', async () => {
+  api.fetchTimeEntries.mockResolvedValue(entries([row({ id: 'held', away: [
+    { start: '2026-10-29T09:10:00Z', end: '2026-10-29T09:40:00Z', note: 'reviewing PRs' },
+    { start: '2026-10-29T09:50:00Z', end: null, note: 'call' },
+  ] })]))
+  const wrapper = mountEntries()
+  await flushPromises()
+  const counted = entry(wrapper, 'held').get('.time-entry-away-count')
+  expect(counted.text()).toBe('2')
+  expect(counted.attributes('aria-label')).toBe('2 spans away: reviewing PRs, call')
+  await entry(wrapper, 'held').get('.time-entry-toggle').trigger('click')
+  expect(entry(wrapper, 'held').findAll('.time-entry-away-span').map(item => item.text()))
+    .toEqual(['09:10–09:40 reviewing PRs', '09:50–now call'])
+  expect(wrapper.find('[data-entry] .time-entry-away-count').exists()).toBe(true)
 })

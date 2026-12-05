@@ -126,6 +126,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Optional
 
+from lmer_cli import harness_activity
 from work_repo import run_state
 
 from . import assistant, meta, transcripts
@@ -141,7 +142,8 @@ from .workrepo import RunDirRef
 logger = logging.getLogger("lmer_platform.inventory")
 
 __all__ = [
-    "RUN_STATES", "ATTENTION_REASONS", "ATTENTION_PRIORITY", "SESSION_FIELDS",
+    "RUN_STATES", "ATTENTION_REASONS", "ATTENTION_PRIORITY", "NOT_WAITING_REASONS",
+    "SESSION_FIELDS", "row_waits_on_operator",
     "RunView", "Inventory", "build_inventory",
     "STALL_PATHS", "INPUT_ROLES", "QUIET_BY_DESIGN_TASKDEFS", "StallPolicy",
 ]
@@ -219,6 +221,14 @@ ATTENTION_PRIORITY = {
     "unreadable": 9,
 }
 
+#: Attention reasons that describe the run rather than wait on the operator
+#: (#755). They stay on the attention list, so the assistant keeps its digest
+#: and the row keeps its label, but they leave the tab title, every "need you"
+#: count and the Matrix room. An exception list, so a reason added later starts
+#: out as waiting. A stall at a harness prompt still waits: see
+#: :attr:`Attention.harness_prompt`.
+NOT_WAITING_REASONS = ("stalled", "stuck_teardown")
+
 _TERMINAL_STATUSES = ("complete", "archived")
 
 #: Fields of a session's registry entry that cross into the fleet payload.
@@ -287,6 +297,12 @@ STALL_PATHS = ("unanswered", "api_error", "backstop")
 #: record — so typing ``/usage`` into a healthy run manufactured a halt.
 INPUT_ROLES = ("user", transcripts.MONITOR_ROLE, transcripts.PLATFORM_ROLE)
 
+#: SIGKILL, as a shell-style exit status (passed through from the container) and
+#: as the launcher's own ``process.wait()`` reports it. The OOM killer is its
+#: usual sender.
+_KILLED_EXIT_CODE = 137
+_SIGKILL = 9
+
 
 @dataclass(frozen=True)
 class Attention:
@@ -296,10 +312,18 @@ class Attention:
     note: Optional[str] = None
     url: Optional[str] = None
     since: Optional[str] = None
+    #: ``approval`` or ``input`` when a stall's backstop found the harness
+    #: reporting a prompt: the session is silent because it waits on the
+    #: operator, so it counts as waiting although its reason is ``stalled``.
+    harness_prompt: Optional[str] = None
 
     @property
     def priority(self) -> int:
         return ATTENTION_PRIORITY.get(self.reason, 99)
+
+    @property
+    def waits_on_operator(self) -> bool:
+        return self.reason not in NOT_WAITING_REASONS or self.harness_prompt is not None
 
     def to_dict(self) -> dict:
         return {
@@ -308,7 +332,19 @@ class Attention:
             "url": self.url,
             "since": self.since,
             "priority": self.priority,
+            "waits_on_operator": self.waits_on_operator,
         }
+
+
+def row_waits_on_operator(row: Mapping) -> bool:
+    """:attr:`Attention.waits_on_operator`, read back off a fleet-payload row.
+
+    A row from a daemon older than #755 carries no flag and counts as waiting.
+    """
+    attention = row.get("attention") if isinstance(row, Mapping) else None
+    if not isinstance(attention, Mapping) or not attention.get("reason"):
+        return False
+    return attention.get("waits_on_operator") is not False
 
 
 @dataclass
@@ -638,6 +674,7 @@ class Inventory:
                 "runs": len(self.runs),
                 "live": len(self.live),
                 "attention": len(self.attention),
+                "waiting": sum(r.attention.waits_on_operator for r in self.attention),
             },
         }
 
@@ -976,9 +1013,11 @@ def _stalled(
             return None
         path = "backstop"
 
+    prompt = _harness_prompt(activity) if backstop else None
     return Attention(
         reason="stalled",
-        note=_stall_note(idle, path=path, cause=cause),
+        note=_stall_note(idle, path=path, cause=cause, prompt=prompt),
+        harness_prompt=prompt,
         # No timestamp, on purpose: detection keys on ``(run, reason, since)``
         # and diffs against the previous tick only, while ``last_output_at`` is
         # recomputed per request and can wobble across a boundary — which would
@@ -988,12 +1027,34 @@ def _stalled(
     )
 
 
-def _stall_note(idle: float, *, path: str, cause: Optional[str]) -> str:
+def _harness_prompt(activity: Mapping) -> Optional[str]:
+    """``approval`` or ``input`` when the harness reports waiting on a prompt.
+
+    Read only once the backstop has fired, so the timing stays the backstop's: a
+    harness can keep reporting ``waiting`` after the prompt was dismissed
+    (``docs/SESSION-ACTIVITY.md``), which then costs one flag after the hour
+    rather than one at once. ``idle`` and ``unknown`` never count.
+    """
+    work = activity.get("work")
+    if not isinstance(work, Mapping) or work.get("state") != harness_activity.WAITING:
+        return None
+    waiting_on = work.get("waiting_on")
+    return waiting_on if waiting_on in harness_activity.WAITING_ON else None
+
+
+def _stall_note(
+    idle: float, *, path: str, cause: Optional[str], prompt: Optional[str] = None,
+) -> str:
     """One line: how long it has been quiet, what the halt looks like, and which
     path decided it. Also what the digest says — :meth:`lmer_platform.detect
     .Signal.digest` interpolates this.
     """
     quiet = f"no output for {round(idle / 60)}m"
+    if prompt:
+        quiet = f"{quiet}; the harness reports it waiting on {prompt}"
+        # The prompt is why it counts, so "on silence alone" would be false.
+        if path == "backstop":
+            return quiet
     if path == "api_error":
         named = f": {cause}" if cause else ""
         return f"{quiet}; the harness recorded a provider refusal{named}"
@@ -1044,6 +1105,25 @@ def _was_wound_down(session: Optional[dict]) -> bool:
     if not isinstance(lifecycle, dict):
         return False
     return lifecycle.get("verb") == VERB_WIND_DOWN
+
+
+def _crash_note(session: Optional[dict], otherwise: str) -> str:
+    """The exit code a watcher recorded for a dead session, else *otherwise*.
+
+    The code is the host launcher's, which mostly but not always passes the
+    container's through, so the note names the session, not the container.
+    """
+    exited = (session or {}).get("exited")
+    code = exited.get("code") if isinstance(exited, dict) else None
+    if not isinstance(code, int) or isinstance(code, bool) or code == 0:
+        return otherwise
+    if code == -_SIGKILL:
+        return f"the session was killed by signal {_SIGKILL} (out of memory likely)"
+    if code < 0:
+        return f"the session was killed by signal {-code}"
+    if code == _KILLED_EXIT_CODE:
+        return f"killed (out of memory likely), the session exited with code {code}"
+    return f"the session exited with code {code}"
 
 
 def _observed_bad_exit(session: Optional[dict]) -> bool:
@@ -1213,7 +1293,7 @@ def _derive(
         # leftover entry with a dead PID means something actually died.
         return "crashed", Attention(
             reason="crashed",
-            note="session process is gone with no recorded stop reason",
+            note=_crash_note(session, "session process is gone with no recorded stop reason"),
             since=(session or {}).get("started_at"),
         )
 
@@ -1308,7 +1388,7 @@ def _view_from_session(
     if not live and not wound_down:
         attention = Attention(
             reason="crashed",
-            note="session process is gone and its run state is not in the mirror",
+            note=_crash_note(entry, "session process is gone and its run state is not in the mirror"),
             since=entry.get("started_at"),
         )
     elif live and questions and attention is None:

@@ -45,6 +45,7 @@ is pinned here, in the order the module decides it:
 
 import ast
 import inspect
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -55,6 +56,7 @@ from lmer_cli.container import clone_and_exec
 from lmer_cli.targets import MatrixThreadTargets, SlackThreadTargets
 from lmer_platform import spawn
 from tests import test_platform_spawn as spawn_fixtures
+from tests.timing_budgets import stretch
 from tests.conftest import ast_body_lines
 from work_repo import utils
 
@@ -770,11 +772,11 @@ MIRRORED_CONSTANTS = (
     "_KNOWN_HTTP_FORGES",
     "_FORGE_FIRST_LABELS",
     "_SLACK_MIN_TS_DIGITS",
-    "_MATRIX_ROOM_RE",
     "_MATRIX_EVENT_RE",
 )
 MIRRORED_FUNCTIONS = (
     "_slack_thread_target",
+    "_matrix_room",
     "_matrix_thread_target",
     "_known_http_forge",
     "_github_http_forge",
@@ -846,3 +848,12 @@ class TestTheTwoCopiesAreOne:
             node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
         }
         assert not (names & IMPURE_NAMES), names & IMPURE_NAMES
+
+
+@pytest.mark.parametrize("mod", COPIES)
+def test_an_adversarial_matrix_room_is_classified_in_linear_time(mod):
+    """The regex form took about 30 s on this 80k-character room (#710)."""
+    target = "https://matrix.to/#/!" + "!:" * 40_000 + " x/$evt"
+    started = time.monotonic()
+    assert mod.classify_target(target) != "special"
+    assert time.monotonic() - started < stretch(1.0)

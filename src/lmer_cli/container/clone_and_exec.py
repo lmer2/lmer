@@ -66,6 +66,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -73,7 +74,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 # Git config that disables the LFS smudge/process filters and marks them
 # non-required. Used when git-lfs is not installed so a target repo that
@@ -101,6 +102,7 @@ KNOWN_HARNESS_RUNNERS = {
     "claude-runner",
     "codex-runner",
     "pi-runner",
+    "agy-runner",
 }
 
 #: How long the session-end backstop may take (a work-repo push). The container's
@@ -202,6 +204,20 @@ ORIGIN_UNSET_FALLBACK = "unset-fallback"
 # treats it exactly like the headless mismatch row (refuse start, exit 2),
 # because an unanswered mismatch has no safe default.
 PROMPT_ABORTED = "aborted"
+
+# git's `<transport>::<address>` URL form (see is_remote_helper_url).
+_REMOTE_HELPER_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*::")
+
+#: A local work repo (#726) reaches a session as the platform's git socket,
+#: mounted here, with this bridge as the /work remote. lmer_cli.local_work_repo
+#: reads these from here because this script stays stdlib-only.
+LOCAL_WORK_SOCKET_DIR = "/lmer-work-git"
+LOCAL_WORK_SOCKET_NAME = "git.sock"
+LOCAL_WORK_BRIDGE = "/Agents/global/libexec/lmer-work-git"
+LOCAL_WORK_BRIDGE_URL = f"ext::python3 {LOCAL_WORK_BRIDGE} %S"
+# git refuses ext:: unless allowed; `clone -c` allows it for this clone and
+# leaves it in /work's config for every later fetch and push.
+_EXT_ALLOW = ("-c", "protocol.ext.allow=always")
 
 
 def run(cmd: list[str]) -> int:
@@ -1176,9 +1192,10 @@ def _clone_cmd(
     ``--reference``/``--dissociate`` pair) are placed after ``clone`` and
     before the positional URL/destination.
     """
+    ext_allow = _EXT_ALLOW if repo_url == LOCAL_WORK_BRIDGE_URL else ()
     return _lfs_safe_git(
         *_credential_git_args(credential),
-        "clone", *(extra_flags or []), repo_url, str(workspace),
+        "clone", *ext_allow, *(extra_flags or []), repo_url, str(workspace),
     )
 
 
@@ -1207,6 +1224,14 @@ def _clone_cmd(
 _DEFAULT_PORTS = {"https": 443, "http": 80, "ssh": 22, "git": 9418}
 
 
+def is_remote_helper_url(url) -> bool:
+    """Whether *url* is git's ``<transport>::<address>`` form (a local work
+    repo's ext:: bridge, #726): no host, and no forge behind it. Every
+    host-deriving reader checks this first, since scp parsing would read
+    ``<transport>`` as the host."""
+    return isinstance(url, str) and bool(_REMOTE_HELPER_URL.match(url.strip()))
+
+
 def _mirror_path(cache_root: Path, repo_url: str) -> "Path | None":
     """Map a clone URL to its mirror path ``<cache_root>/<host>/<project>.git``.
 
@@ -1223,6 +1248,8 @@ def _mirror_path(cache_root: Path, repo_url: str) -> "Path | None":
     """
     host = None
     path = ""
+    if is_remote_helper_url(repo_url):
+        return None
     if "://" in repo_url:
         try:
             parsed = urlparse(repo_url)
@@ -1372,7 +1399,32 @@ def _configure_managed_existing_clone(
             file=sys.stderr,
         )
         raise
+    if clean_url == LOCAL_WORK_BRIDGE_URL:
+        # A checkout cloned while the work repo was hosted lacks the allow that
+        # _clone_cmd gives a fresh clone of the bridge.
+        check_call(["git", "-C", str(workspace), "config", "protocol.ext.allow", "always"])
     return credential
+
+
+def local_work_socket_problem(
+    work_repo_url: str, socket_dir: Path = Path(LOCAL_WORK_SOCKET_DIR)
+) -> str | None:
+    """Why this session cannot reach the platform's git socket, or None."""
+    if work_repo_url != LOCAL_WORK_BRIDGE_URL:
+        return None
+    path = socket_dir / LOCAL_WORK_SOCKET_NAME
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(5)
+    try:
+        probe.connect(str(path))
+    except OSError as exc:
+        return (
+            f"the platform is not serving the local work repo ({path}: {exc}); "
+            "start `lmer platform run` on the host and launch again"
+        )
+    finally:
+        probe.close()
+    return None
 
 
 def ensure_clone(
@@ -1639,10 +1691,10 @@ def find_runner(harness: str = "claude") -> str | None:
         f"/Agents/global/libexec/{script}",
     ]
     if harness == "claude":
-        # Legacy image-baked copy (Containerfile copies only claude-runner.sh
-        # to /home/developer). Non-claude runners must not run from here:
-        # they source harness-common.sh relative to their own directory,
-        # which only exists under libexec/.
+        # Legacy image-baked copy (Containerfile copies claude-runner.sh and
+        # the helpers it sources to /home/developer). Non-claude runners
+        # must not run from here: they source harness-common.sh relative to
+        # their own directory, which only exists under libexec/.
         candidates.append(f"/home/developer/{script}")
     for p in candidates:
         if Path(p).exists():
@@ -1816,7 +1868,6 @@ _FORGE_FIRST_LABELS = frozenset({"git", "gitlab", "github", "bitbucket", "codebe
 #: not test that they are digits); a Matrix room is ``!id:server`` or
 #: ``#alias:server`` and an event ``$…``, read from the fragment.
 _SLACK_MIN_TS_DIGITS = 7
-_MATRIX_ROOM_RE = re.compile(r"^[!#][^/\s]+:[^/\s]+$")
 _MATRIX_EVENT_RE = re.compile(r"^\$[^/\s?#]+$")
 
 
@@ -1834,6 +1885,18 @@ def _slack_thread_target(parsed) -> bool:
     return len(segments[2]) - 1 >= _SLACK_MIN_TS_DIGITS
 
 
+def _matrix_room(value) -> bool:
+    """``matrix_chat.permalink._is_room``: a sigil, then ``<a>:<b>`` with neither
+    part empty, ``/`` or whitespace; checked by hand, as the regex form backtracks
+    quadratically (#710)."""
+    if value[:1] not in ("!", "#"):
+        return False
+    rest = value[1:]
+    if "/" in rest or any(ch.isspace() for ch in rest):
+        return False
+    return ":" in rest[1:-1]
+
+
 def _matrix_thread_target(parsed) -> bool:
     """``matrix_chat.permalink.parse_matrix_permalink`` on an already-parsed URL:
     the matrix.to form and the Element ``https://<host>/#/room/…`` form alike."""
@@ -1845,7 +1908,7 @@ def _matrix_thread_target(parsed) -> bool:
         parts = parts[1:]
     return (
         len(parts) == 2
-        and _MATRIX_ROOM_RE.match(parts[0]) is not None
+        and _matrix_room(parts[0])
         and _MATRIX_EVENT_RE.match(parts[1]) is not None
     )
 
@@ -2136,6 +2199,9 @@ def _host_from_git_url(url: str) -> str | None:
     url = (url or "").strip()
     if not url:
         return None
+    # A local work repo (#726): the session's ext:: bridge, or file://.
+    if is_remote_helper_url(url) or url.lower().startswith("file:"):
+        return None
     if "://" in url:
         authority = url.split("://", 1)[1].split("/", 1)[0]
     elif ":" in url:
@@ -2247,6 +2313,124 @@ def _get_gitlab_token(host: str) -> str | None:
         )
         return None
     return token
+
+
+_VALID_CREDENTIAL_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+
+
+def _unsanitize_gitlab_token_host(suffix: str) -> str | None:
+    """Invert :func:`_sanitize_hostname` (``__`` -> ``-``, ``_`` -> ``.``).
+
+    Rejects non-host labels such as ``worklog`` (no dot) or malformed
+    separators so auxiliary token names are never mistaken for forge hosts.
+    """
+    if not suffix or suffix.startswith("_") or suffix.endswith("_"):
+        return None
+    parts = suffix.lower().split("__")
+    if any(not part or part.startswith("_") or part.endswith("_") for part in parts):
+        return None
+    host = "-".join(part.replace("_", ".") for part in parts)
+    if "." not in host or ".." in host or ".-" in host or "-." in host:
+        return None
+    if not _VALID_CREDENTIAL_HOST_RE.fullmatch(host):
+        return None
+    return host
+
+
+def _discover_host_git_credentials() -> list[tuple[str, str, str]]:
+    """Return ``(host, username, token)`` entries for ambient forge tokens."""
+    found: dict[str, tuple[str, str, str]] = {}
+
+    for key in sorted(os.environ):
+        if not key.startswith("GITLAB_TOKEN_"):
+            continue
+        suffix = key[len("GITLAB_TOKEN_"):]
+        host = _unsanitize_gitlab_token_host(suffix)
+        token = os.environ.get(key) or ""
+        if host and token and host not in found:
+            found[host] = (host, "oauth2", token)
+
+    for var in ("GH_TOKEN", "GITHUB_TOKEN"):
+        token = os.environ.get(var) or ""
+        if token and "github.com" not in found:
+            found["github.com"] = ("github.com", "x-access-token", token)
+
+    generic_token = os.environ.get("GITLAB_TOKEN") or ""
+    if generic_token:
+        issuing_host = _gitlab_token_issuing_host()
+        if issuing_host:
+            host = issuing_host.lower()
+            if ("." in host or host == "localhost") and host not in found:
+                found[host] = (host, "oauth2", generic_token)
+
+    return list(found.values())
+
+
+def _write_host_git_credential(host: str, username: str, token: str) -> Path:
+    """Write one host-scoped HTTPS credential into a mode-0600 session file."""
+    safe_host = re.sub(r"[^a-z0-9]+", "_", host.lower()).strip("_") or "git"
+    home = Path(os.environ.get("HOME", "/home/developer"))
+    home.mkdir(parents=True, exist_ok=True)
+    fd, filename = tempfile.mkstemp(
+        prefix=f".git-credentials-host-{safe_host}-", dir=str(home)
+    )
+    path = Path(filename)
+    entry = f"https://{quote(username, safe='')}:{quote(token, safe='')}@{host}\n"
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as credential_file:
+            credential_file.write(entry)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _configure_host_git_credentials() -> list[Path]:
+    """Expose host-level fallback Git helpers via ``GIT_CONFIG_*`` env (#568).
+
+    Repo-local ``.git/config`` entries use ``useHttpPath=true`` plus an empty
+    ``helper =`` reset so dedicated per-repo tokens keep taking precedence;
+    unrelated same-host private dependencies (e.g. ``uv sync`` / ``pip``) fall
+    back to these host-scoped session helpers without editing ``~/.gitconfig``.
+    """
+    creds = _discover_host_git_credentials()
+    if not creds:
+        return []
+
+    raw_count = (os.environ.get("GIT_CONFIG_COUNT") or "").strip()
+    try:
+        count = max(0, int(raw_count)) if raw_count else 0
+    except ValueError:
+        count = 0
+
+    existing_keys = {
+        os.environ.get(f"GIT_CONFIG_KEY_{index}", "")
+        for index in range(count)
+    }
+
+    written: list[Path] = []
+    for host, username, token in creds:
+        helper_key = f"credential.https://{host}.helper"
+        if helper_key in existing_keys:
+            continue
+        path = _write_host_git_credential(host, username, token)
+        os.environ[f"GIT_CONFIG_KEY_{count}"] = helper_key
+        os.environ[f"GIT_CONFIG_VALUE_{count}"] = f"store --file={shlex.quote(str(path))}"
+        existing_keys.add(helper_key)
+        count += 1
+        written.append(path)
+
+    if written:
+        os.environ["GIT_CONFIG_COUNT"] = str(count)
+    return written
 
 
 def _derive_repo_url_from_task_target(target: str) -> str | None:
@@ -2990,10 +3174,19 @@ def provision_documentation(
             with open(exclude_file, "a") as f:
                 f.write("\n" + "\n".join(additions) + "\n")
 
-        # Write marker file listing provisioned files
+        # Write marker file listing provisioned files (#485: union with prior
+        # entries rather than clobbering across runs).
         marker = workspace / ".lmer-provisioned-docs"
-        with open(marker, "w") as f:
-            for doc_file in provisioned:
+        existing_lines: list[str] = []
+        if marker.is_file():
+            existing_lines = [
+                line.strip()
+                for line in marker.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        merged = list(dict.fromkeys([*existing_lines, *provisioned]))
+        with open(marker, "w", encoding="utf-8") as f:
+            for doc_file in merged:
                 f.write(f"{doc_file}\n")
 
         print(f"📄 Provisioned {len(provisioned)} documentation file(s):", file=sys.stderr)
@@ -3177,30 +3370,15 @@ def _detect_and_sync_deps(workspace: Path) -> str:
     return f"FAILED (uv sync exited {result.returncode})"
 
 
-def _trust_mise_config(ws: Path) -> None:
-    """Trust the workspace's ``.mise.toml`` when ``LMER_TRUST_MISE`` opts in.
+def _default_global_path() -> Path:
+    """Resolve lmer static resources dir, falling back to legacy /Agents/global."""
+    try:
+        # deferred: optional dependency — clone_and_exec may run standalone without package install
+        from lmer_cli import resources
 
-    Mirrors what the container entrypoint applies at startup so that a workspace
-    bootstrapped mid-session via :func:`setup_workspace` behaves the same as one
-    a repo-targeted session gets — without this, mise emits a "config not
-    trusted" error on every subsequent shell command and never applies the
-    repo's pinned tool versions / env.
-
-    Gated behind ``LMER_TRUST_MISE`` because auto-trusting a cloned repo's
-    ``.mise.toml`` could let an untrusted repo install arbitrary tools or run
-    hooks. No-op when the workspace has no ``.mise.toml``.
-    """
-    mise_toml = ws / ".mise.toml"
-    if not mise_toml.exists():
-        return
-    if os.environ.get("LMER_TRUST_MISE", "").lower() in ("1", "true", "yes"):
-        try:
-            run(["mise", "trust", str(mise_toml)])
-        except Exception:
-            pass
-    else:
-        print("⚠️  Workspace has .mise.toml but LMER_TRUST_MISE is not set", file=sys.stderr)
-        print("   Set LMER_TRUST_MISE=1 in your .env to auto-trust workspace mise configs", file=sys.stderr)
+        return resources.resources_root()
+    except (ImportError, FileNotFoundError):
+        return Path("/Agents/global")
 
 
 def setup_workspace(
@@ -3228,12 +3406,10 @@ def setup_workspace(
     4. Clone the repository into ``workspace``.
     5. For a GitLab MR target, fetch and check out the MR source branch (same
        behavior the container entrypoint applies via GITLAB_MR_ID).
-    6. Trust the workspace ``.mise.toml`` (same as the container entrypoint),
-       gated behind ``LMER_TRUST_MISE``.
-    7. Ensure the work-repo directory structure exists for this project/task.
-    8. Provision missing documentation (AGENTS.md, rules/) from the work repo
+    6. Ensure the work-repo directory structure exists for this project/task.
+    7. Provision missing documentation (AGENTS.md, rules/) from the work repo
        or lmer defaults.
-    9. Sync dependencies (``uv sync``) when it's a uv project, unless disabled.
+    8. Sync dependencies (``uv sync``) when it's a uv project, unless disabled.
 
     Args:
         target: Task target — a resource URL or plain repository URL.
@@ -3258,7 +3434,7 @@ def setup_workspace(
         work_repo_path = Path(work_repo_path).resolve()
     else:
         work_repo_path = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work")).resolve()
-    global_path = Path(global_path) if global_path else Path("/Agents/global")
+    global_path = Path(global_path) if global_path else _default_global_path()
 
     # 1. Refuse to clobber an existing checkout — "hard error if already set up".
     if ws.exists():
@@ -3323,12 +3499,7 @@ def setup_workspace(
                 file=sys.stderr,
             )
 
-    # 6. Trust workspace mise config (mirrors container startup's main()), so
-    #    mise-managed repos don't warn on every command and the pinned toolset
-    #    is applied. Must precede dependency sync, which may use mise tools.
-    _trust_mise_config(ws)
-
-    # 7. Work-repo directory structure.
+    # 6. Work-repo directory structure.
     try:
         ensure_work_repo_directory(work_repo_path, host, project, task, target)
     except OSError as e:
@@ -3691,10 +3862,6 @@ def main(argv: list[str] | None = None) -> int:
         repo_url = _scrub_credentials(repo_url)
         os.environ["LMER_REPO_URL"] = repo_url
 
-    # Trust workspace mise config (shared with setup_workspace) so mise-managed
-    # repos don't warn on every command; gated behind LMER_TRUST_MISE.
-    _trust_mise_config(ws)
-
     # For GitLab MRs, checkout the MR source branch if no explicit branch/ref was given.
     # Skip in service mode — the user's checkout is already set up and remote auth
     # may not be available inside the container. Claude handles branch setup via
@@ -3720,6 +3887,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Clone work repository
     work_repo_path = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work")).resolve()
+    local_problem = local_work_socket_problem(work_repo_url)
+    if local_problem:
+        print(f"❌ {local_problem}", file=sys.stderr)
+        return 2
     try:
         work_credential = ensure_clone(
             work_repo_path, work_repo_url, None, None, manage_existing=True
@@ -3828,7 +3999,7 @@ def main(argv: list[str] | None = None) -> int:
         # Don't fail the entire operation if directory creation fails
 
     # Provision missing documentation (AGENTS.md, rules/) from work repo or lmer
-    global_path = Path("/Agents/global")
+    global_path = _default_global_path()
     if (ws / ".git").exists() and global_path.exists():
         try:
             provision_documentation(ws, work_repo_path, global_path)
@@ -3856,6 +4027,14 @@ def main(argv: list[str] | None = None) -> int:
     setup_napkin_and_links(
         work_repo_path, napkin_path, napkin_is_separate=bool(napkin_repo_url), home=home
     )
+
+    try:
+        _configure_host_git_credentials()
+    except Exception as e:
+        print(
+            f"⚠️  Failed to configure host Git credentials: {_scrub_credentials(str(e))}",
+            file=sys.stderr,
+        )
 
     # Dispatch. Built-in runner tokens resolve through find_runner. Beyond
     # those, a single <name>-runner token is intercepted as a user-installed
@@ -3891,10 +4070,26 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
             return dispatch_runner(["bash", runner])
 
-    # Otherwise, treat tokens as a command to exec via bash -lc
-    cmd_str = " ".join(shlex.quote(t) for t in cmd_tokens)
-    os.execv("/bin/bash", ["/bin/bash", "-lc", cmd_str])
+    argv = exec_command_argv(cmd_tokens)
+    os.execv(argv[0], argv)
     return 0
+
+
+def exec_command_argv(cmd_tokens: list[str]) -> list[str]:
+    """The argv that runs an ``--exec`` command, on both exec paths (#655).
+
+    The rule depends only on how many tokens there are, never on what they
+    contain. One token is a command line (``bash -lc "$token"``), so
+    ``--exec -- 'make test && echo OK'`` works and ``--exec -- bash`` is still
+    an interactive shell on a TTY. Several tokens are quoted one by one, so
+    their argv boundaries survive the shell.
+
+    The host CLI imports this for the ``--no-task``/``--no-clone`` path, which
+    is why it lives here: this module may only use the stdlib.
+    """
+    if len(cmd_tokens) == 1:
+        return ["/bin/bash", "-lc", cmd_tokens[0]]
+    return ["/bin/bash", "-lc", " ".join(shlex.quote(t) for t in cmd_tokens)]
 
 
 if __name__ == "__main__":

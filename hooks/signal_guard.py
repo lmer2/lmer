@@ -26,17 +26,17 @@ and asks the agent, which knows whether the work is actually reportable. The
 reminder text says so explicitly: if the turn was mid-task, stop again.
 
 Trigger (hybrid, per the issue #289 spec): the turn shows **milestone
-evidence** — a successful milestone-shaped command in the transcript, or the
-run record reporting itself complete — and **no signal-equivalent act**. Three
-things count as signal-equivalent and suppress the nudge: a successful
-``lmer-signal`` after the last milestone in event order (which also holds back
-the facts side, since a completed-run fact persists for the whole session while
-a signal is a single event); a signal file in the channel dir newer than this
-session's recorded baseline, but *only* when the transcript shows no signal at
-all, because otherwise that file is the transcript's own signal counted twice
-and unordered evidence would overrule ordered evidence; and a newly opened
-``lmer-ask`` question, because an asking turn already notifies the orchestrator
-through the ask channel.
+evidence** — a successful milestone-shaped command in the transcript, a
+``gate-push`` result record, or the run record reporting itself complete — and
+**no signal-equivalent act**. Three things count as signal-equivalent and
+suppress the nudge: a successful ``lmer-signal`` after the last milestone in
+event order (which also holds back the facts side, since a completed-run fact
+persists for the whole session while a signal is a single event); a signal file
+in the channel dir newer than this session's recorded baseline, but *only* when
+the transcript shows no signal at all, because otherwise that file is the
+transcript's own signal counted twice and unordered evidence would overrule
+ordered evidence; and a newly opened ``lmer-ask`` question, because an asking
+turn already notifies the orchestrator through the ask channel.
 
 The nudge fires once per distinct milestone and at most three times per
 session (a marker file in ``/tmp`` keyed on ``LMER_SESSION_ID``), honours
@@ -45,22 +45,38 @@ everywhere: unreadable payload, transcript, channel dir, marker, or a failing
 ``work`` call all let the stop proceed. A guard that trapped a session would
 be worse than the late digest it prevents.
 
+``gate-push`` is read from the result records it writes (#706), never from
+command text: a piped or backgrounded push that was BLOCKED exits 0 as far as
+the transcript can tell, and a brief that merely mentions gate-push is not a
+push. A ``pushed`` record is a milestone like any other, accounted for by a
+later ``lmer-signal`` (ordered by when each command finished; a signal with no
+usable timestamp cannot be placed, so it does not count). A ``blocked`` or
+``failed`` record gets its own reminder that nothing, or not everything, was
+pushed, and no signal clears it: the hook cannot read what the signal said,
+and "pushed x" after a blocked push is the #706 failure. Only a later record
+for the same target (ref plus push URLs) does: a ``pushed`` one clears it, a
+refused one replaces it. An open not-pushed record takes the turn's one
+reminder ahead of any other milestone, and a channel-dir signal does not
+silence it. Each record is reminded at most once, inside the per-session cap.
+Records older than the transcript are ignored.
+
 **What this hook cannot see, so silence from it means "nothing to report" and
 never "nothing happened".** Milestone evidence comes from Bash ``tool_use``
-blocks and from ``work resume --json``. A milestone reached any other way is
-invisible: a slash command, a subagent's own tool calls, an MCP tool, or a push
-made outside the gate wrappers. Review-post wrappers deliberately belong to
-that list now: each wrapper reports its own successful post with
-``lmer-signal``, so predicting from shell text whether it ran successfully is a
-second, weaker owner of the same milestone (and one that misread brace-heavy
-commands). The pattern list below is a list of *direct CLI* spellings, not a
-classifier. Every gap ends in silence rather than a false nudge, which is the
-direction chosen throughout, but it means this hook is a backstop for the
-common shapes and not a proof that a turn reported everything it should.
+blocks, gate-push result records and ``work resume --json``. A milestone
+reached any other way is invisible: a slash command, a subagent's own tool
+calls, an MCP tool, or a push made outside the gate wrappers. Review-post
+wrappers deliberately belong to that list now: each wrapper reports its own
+successful post with ``lmer-signal``, so predicting from shell text whether it
+ran successfully is a second, weaker owner of the same milestone (and one that
+misread brace-heavy commands). The pattern list below is a list of *direct CLI*
+spellings, not a classifier. Every gap ends in silence rather than a false
+nudge, which is the direction chosen throughout, but it means this hook is a
+backstop for the common shapes and not a proof that a turn reported everything
+it should.
 
 Claude-only, because only the claude harness fires lifecycle hooks; codex and
 pi runs keep the prose instruction until the daemon-side watch (issue #294)
-lands. Fan-out children (``LMER_NONINTERACTIVE``) are skipped outright — see
+lands. Fan-out children (``LMER_FANOUT_CHILD``) are skipped outright — see
 the gate in :func:`main`.
 """
 from __future__ import annotations
@@ -69,8 +85,10 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+from datetime import datetime
 
 # Ask-channel on-disk shape, inlined from src/ask_channel/protocol.py — the
 # source of truth for these names. Hooks are standalone-stdlib and import no
@@ -80,6 +98,14 @@ SIGNAL_SUFFIX = ".signal.json"
 QUESTION_SUFFIX = ".question.json"
 ANSWER_SUFFIX = ".answer.json"
 CLOSED_SUFFIX = ".closed.json"
+
+# gate-push result records (#706), mirrored from src/lmer_cli/push_result.py.
+PUSH_RESULTS_DIR_ENV = "LMER_GATE_PUSH_RESULTS_DIR"
+PUSH_RESULTS_DEFAULT_DIR = "/tmp/lmer-gate-push"
+PUSH_RESULT_FILE_TEMPLATE = "{session}.jsonl"
+PUSH_PUSHED = "pushed"
+PUSH_BLOCKED = "blocked"
+PUSH_RESULTS = (PUSH_PUSHED, PUSH_BLOCKED, "failed")
 
 # Session-scoped marker: which milestones this session was already nudged
 # about, how many nudges it has spent, and the signal id that was newest the
@@ -102,11 +128,11 @@ _TRUTHY = {"1", "yes", "true"}
 _FALSY = {"0", "no", "false"}
 
 # Leading boundary class (start-of-string, shell separator, or path slash) —
-# the _SLACK_POST_RE trick from hooks/slack_reply_guard.py. The trailing
-# boundary keeps `gate-push-docs` from matching `gate-push`.
+# the _SLACK_POST_RE trick from hooks/slack_reply_guard.py.
 #
 # What the boundary alone does NOT do, measured: whitespace inside quotes is a
-# boundary like any other, so `git commit -m "wire gate-push into CI"` matched.
+# boundary like any other, so `git commit -m "document gitlab-review
+# --review-file"` matched.
 # _strip_quoted below removes quoted spans for exactly that reason. What
 # remains after it is an *unquoted* mention — a heredoc body, or prose in an
 # unquoted argument — which still reads as an invocation. Three such stops
@@ -115,15 +141,15 @@ _FALSY = {"0", "no", "false"}
 _BOUNDARY = r"(?:^|[\s;&|()/])"
 
 # Trailing boundary. Whitespace and end-of-string are the common cases, but a
-# command list ends a word too: `gate-push; work log "pushed"` and
-# `gate-push && lmer-signal "…"` are real invocations, and requiring whitespace
-# there missed them. `-` stays out of the class so `gate-push-docs` is still not
-# `gate-push`; `=` is in the flag variant so `--review-file=x` matches.
+# command list ends a word too: `work state set --status=complete; work
+# commit` and `… --create-mr && lmer-signal "…"` are real invocations, and
+# requiring whitespace there missed them. `=` is in the flag variant so
+# `--review-file=x` matches.
 _TRAIL = r"(?:[\s;&|)]|$)"
 _FLAG_TRAIL = r"(?:[\s;&|)=]|$)"
 
 # Quoted spans, blanked out before any pattern search: a command that merely
-# *talks about* a milestone (`git commit -m "… gate-push …"`,
+# *talks about* a milestone (`git commit -m "… --create-mr …"`,
 # `echo "then run lmer-signal"`) must not read as one. Blanked rather than
 # deleted so the surrounding boundary characters survive.
 #
@@ -155,24 +181,25 @@ _CONTINUATION_RE = re.compile(r"\\\n\s*")
 #
 # Each row is (evidence label, pattern). The label goes into the block reason
 # so the agent is told which act it is being asked about.
+#
+# gate-push is deliberately absent: its result records are the evidence (#706).
 _MILESTONE_PATTERNS = (
-    ("gate-push", re.compile(_BOUNDARY + r"gate-push" + _TRAIL)),
     ("gitlab-review --create-mr",
-     re.compile(_BOUNDARY + r"gitlab-review\s[^\n]*--create-mr" + _FLAG_TRAIL)),
+     re.compile(_BOUNDARY + r"(?:gitlab-review|lmer\s+gitlab\s+review)\s[^\n]*--create-mr" + _FLAG_TRAIL)),
     # Posting a review is `--review-file` on both reviewer CLIs; there is no
     # --post-review flag. Wrapper scripts are absent on purpose: they signal
     # their own successful post and command-text inference cannot improve on it.
     ("gitlab-review --review-file",
-     re.compile(_BOUNDARY + r"gitlab-review\s[^\n]*--review-file" + _FLAG_TRAIL)),
+     re.compile(_BOUNDARY + r"(?:gitlab-review|lmer\s+gitlab\s+review)\s[^\n]*--review-file" + _FLAG_TRAIL)),
     ("gitlab-review --reply-thread",
-     re.compile(_BOUNDARY + r"gitlab-review\s[^\n]*--reply-thread" + _FLAG_TRAIL)),
+     re.compile(_BOUNDARY + r"(?:gitlab-review|lmer\s+gitlab\s+review)\s[^\n]*--reply-thread" + _FLAG_TRAIL)),
     ("github-review --review-file",
-     re.compile(_BOUNDARY + r"github-review\s[^\n]*--review-file" + _FLAG_TRAIL)),
+     re.compile(_BOUNDARY + r"(?:github-review|lmer\s+github\s+review)\s[^\n]*--review-file" + _FLAG_TRAIL)),
     ("work state set --status=complete",
-     re.compile(_BOUNDARY + r"work\s+state\s+set\s[^\n]*--status(?:=|\s+)complete" + _TRAIL)),
+     re.compile(_BOUNDARY + r"(?:lmer\s+)?work\s+state\s+set\s[^\n]*--status(?:=|\s+)complete" + _TRAIL)),
 )
 
-# A signal invocation: `lmer-signal` in its milestone forms — bare text, or the
+# A signal invocation: `lmer-signal` or `lmer signal` in its milestone forms — bare text, or the
 # explicit `milestone` verb. Since #407 the same command also carries notes,
 # posts and questions, and those are NOT signals: a progress note must not
 # clear a pending milestone. Quote-stripped like the milestone patterns — a
@@ -185,9 +212,9 @@ _MILESTONE_PATTERNS = (
 # in #429) with nothing holding this string against the CLI. Now
 # tests/test_signal_guard.py does. Spelled out rather than imported from
 # `ask_channel.signal_cli`: a hook needing the package on its path fails closed.
-_NON_MILESTONE_VERBS = r"(?:note|post|read|dm|thread|ask|wait|close|list|end-session)"
+_NON_MILESTONE_VERBS = r"(?:note|post|read|dm|thread|ask|wait|close|list|end-session|offer|withdraw)"
 _SIGNAL_RE = re.compile(
-    _BOUNDARY + r"lmer-signal" + r"(?!\s+" + _NON_MILESTONE_VERBS + _TRAIL + r")" + _TRAIL
+    _BOUNDARY + r"(?:lmer-signal|lmer\s+signal)" + r"(?!\s+" + _NON_MILESTONE_VERBS + _TRAIL + r")" + _TRAIL
 )
 
 # The bus log (issue #407): the supervisor's per-session record, exported to
@@ -342,15 +369,48 @@ def _tool_result_errors(events: list[dict]) -> dict:
     return errors
 
 
+def _tool_result_times(events: list[dict]) -> dict:
+    """Map ``tool_use_id`` -> the parsed timestamp of the record carrying its
+    result, i.e. when the command finished (``None`` when unusable)."""
+    times: dict = {}
+    for event in events:
+        if not isinstance(event, dict) or event.get("type") != "user":
+            continue
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        finished_at = parse_timestamp(event.get("timestamp"))
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                tool_use_id = block.get("tool_use_id")
+                if tool_use_id is not None:
+                    times[tool_use_id] = finished_at
+    return times
+
+
+def first_timestamp(events: list[dict]) -> datetime | None:
+    """The earliest usable timestamp in the transcript, if any."""
+    times = [parse_timestamp(e.get("timestamp")) for e in events if isinstance(e, dict)]
+    times = [t for t in times if t is not None]
+    return min(times) if times else None
+
+
 def walk_transcript(events: list[dict]) -> dict:
     """
     Walk the transcript once and report the three things the caller needs:
 
     ``{"pending": (label, marker key) | None, "ends_signalled": bool,
-    "has_signal": bool}`` — the newest successful milestone command with no
+    "has_signal": bool, "pending_at": datetime | None, "signal_times":
+    list}`` — the newest successful milestone command with no
     successful ``lmer-signal`` after it, whether the transcript ends in a
     signalled state (at least one successful signal, with nothing pending after
-    it), and whether it holds any successful signal at all.
+    it), and whether it holds any successful signal at all. ``pending_at`` and
+    ``signal_times`` say when the pending milestone and every successful
+    signal finished: the timestamp of the record carrying the command's
+    result, else of the ``tool_use`` itself, else ``None``. A ``tool_use`` is
+    written before its command runs, so ``gate-push … && lmer-signal "…"``
+    would otherwise place the signal before the push it reports.
 
     This is the slack_reply_guard "since the last X" walk, which gets "this
     turn" without parsing turn boundaries: events are walked in order, a
@@ -381,11 +441,15 @@ def walk_transcript(events: list[dict]) -> dict:
     the right thing.
     """
     errors = _tool_result_errors(events)
+    finished = _tool_result_times(events)
     pending: tuple[str, str] | None = None
+    pending_at: datetime | None = None
+    signal_times: list = []
     signalled = False
     for event in events:
         if not isinstance(event, dict) or event.get("type") != "assistant":
             continue
+        written_at = parse_timestamp(event.get("timestamp"))
         message = event.get("message")
         if not isinstance(message, dict):
             continue
@@ -398,10 +462,13 @@ def walk_transcript(events: list[dict]) -> dict:
             command = _command_of(block)
             if not command:
                 continue
+            at = finished.get(block.get("id")) or written_at
             if _is_signal(command):
                 if errors.get(block.get("id")) is not True:
                     pending = None
+                    pending_at = None
                     signalled = True
+                    signal_times.append(at)
                 continue
             label = _milestone_label(command)
             if label and errors.get(block.get("id")) is not True:
@@ -412,10 +479,13 @@ def walk_transcript(events: list[dict]) -> dict:
                 key = tool_use_id if isinstance(tool_use_id, str) and tool_use_id \
                     else f"pattern:{label}"
                 pending = (label, key)
+                pending_at = at
     return {
         "pending": pending,
         "ends_signalled": signalled and pending is None,
         "has_signal": signalled,
+        "pending_at": pending_at,
+        "signal_times": signal_times,
     }
 
 
@@ -433,6 +503,186 @@ def transcript_has_signal(events: list[dict]) -> bool:
     """Whether the transcript holds any successful signal
     (:func:`walk_transcript`)."""
     return walk_transcript(events)["has_signal"]
+
+
+def parse_timestamp(value) -> datetime | None:
+    """An ISO-8601 timestamp with a UTC offset; ``None`` for anything else.
+
+    A naive time is refused rather than assumed UTC: it cannot be compared
+    with an aware one, and guessing its zone would order events by luck.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def push_results_path(session: str) -> str:
+    """This session's result file, as gate-push names it."""
+    directory = (os.environ.get(PUSH_RESULTS_DIR_ENV, "").strip()
+                 or f"{PUSH_RESULTS_DEFAULT_DIR}-{os.geteuid()}")
+    return os.path.join(directory, PUSH_RESULT_FILE_TEMPLATE.format(session=session))
+
+
+def _read_owned_text(path: str) -> str | None:
+    """*path*'s text if it and its directory belong to this uid, else None.
+
+    The name is predictable, so what is found there is believed only when
+    it is ours: the directory a real directory nobody else can add to, the
+    file a regular file (a FIFO cannot hang the hook) that is not a symlink.
+    Inline equivalents of lmer_cli.private_tmp, which a hook cannot import.
+    """
+    try:
+        info = os.lstat(os.path.dirname(path) or ".")
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) & 0o022):
+            return None
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                             | os.O_CLOEXEC)
+        with os.fdopen(descriptor, "r", encoding="utf-8") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                return None
+            return fh.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def read_push_records(path: str) -> list[dict]:
+    """gate-push result records from *path*, oldest first.
+
+    Malformed lines, unknown results and records without a parseable ``ts``
+    are skipped. A missing, unreadable or untrusted file is no records.
+    """
+    records: list[dict] = []
+    text = _read_owned_text(path)
+    if text is None:
+        return records
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if (
+            isinstance(record, dict)
+            and record.get("result") in PUSH_RESULTS
+            and parse_timestamp(record.get("ts")) is not None
+        ):
+            records.append(record)
+    return records
+
+
+def records_since(records: list[dict], start: datetime | None) -> list[dict]:
+    """Records written after the transcript began.
+
+    The result file is keyed on the session id, which outlives a ``/clear``;
+    a push from before the transcript cannot be matched against signals the
+    transcript no longer holds. With no usable start, every record stays.
+    """
+    if start is None:
+        return records
+    return [r for r in records if parse_timestamp(r["ts"]) >= start]
+
+
+def _same_target(later: dict, record: dict) -> bool:
+    """Whether *later* is a push to the destination *record* tried.
+
+    The destination is the ref plus the push URLs (``dest``): the remote
+    name alone means something else in another checkout. Without *record*'s
+    URLs the remote name is all there is; without its ref, any ref matches.
+    A later record without ``dest`` (refused before the URLs resolved)
+    cannot show it reached *record*'s URLs, so it never matches one that has
+    them.
+    """
+    if record.get("ref") and later.get("ref") != record.get("ref"):
+        return False
+    if record.get("dest"):
+        return later.get("dest") == record["dest"]
+    return later.get("remote") == record.get("remote")
+
+
+def open_push_records(records: list[dict], signal_times: list) -> list[dict]:
+    """Records that still owe a reminder, oldest first.
+
+    A ``pushed`` record is accounted for by any later signal. A ``blocked``
+    or ``failed`` one only by a later record for the same target: a signal
+    cannot clear it, because its text may well say "pushed". A later
+    ``pushed`` record clears it and a later ``failed`` one replaces it, so
+    retries owe one reminder, not one each. A later ``blocked`` one replaces
+    only a ``blocked`` one: a refusal pushed nothing, so it leaves open
+    whether an earlier ``failed`` push landed. A signal time of ``None``
+    cannot be placed, so it accounts for nothing.
+    """
+    def at(record):
+        return parse_timestamp(record["ts"])
+
+    def supersedes(later, record):
+        if later["result"] == PUSH_BLOCKED and record["result"] != PUSH_BLOCKED:
+            return False
+        return at(later) > at(record) and _same_target(later, record)
+
+    open_records = []
+    for record in records:
+        if record["result"] == PUSH_PUSHED:
+            if any(t is not None and t > at(record) for t in signal_times):
+                continue
+        elif any(supersedes(other, record) for other in records):
+            continue
+        open_records.append(record)
+    return sorted(open_records, key=at)
+
+
+def push_milestone(record: dict) -> tuple[str, str]:
+    """``(label, marker key)`` for a push record; one key per record."""
+    result = str(record.get("result", "")).upper()
+    label = f"gate-push {result}"
+    if record.get("ref"):
+        label += f" {record['ref']} -> {record.get('remote')}"
+    if record.get("detail"):
+        label += f" ({record['detail']})"
+    return label, (f"push:{record.get('ts')}:{record.get('result')}:"
+                   f"{record.get('ref')}:{record.get('remote')}")
+
+
+def choose_milestone(
+    text_pending: tuple[str, str] | None,
+    text_pending_at: datetime | None,
+    push_records: list[dict],
+    spent: tuple | list = (),
+) -> tuple[tuple[str, str] | None, str | None]:
+    """The transcript-side milestone to evaluate, and the push result when
+    it is a gate-push that did not push (``"blocked"``/``"failed"``).
+
+    Chosen among the candidates not yet reminded (*spent* keys). A
+    not-pushed record comes first: a turn gets one reminder, and only that
+    one stops a false "pushed" report, while "signal the milestone" can wait
+    a turn. Otherwise the newest wins, so a spent one never masks an open
+    one, and a text milestone beats a pushed record only when its time is
+    known to be later. With nothing unspent, the text milestone is returned
+    as it is and evaluate() drops it.
+    """
+    unspent = [r for r in push_records if push_milestone(r)[1] not in spent]
+    not_pushed = [r for r in unspent if r.get("result") != PUSH_PUSHED]
+    if not_pushed:
+        newest = max(not_pushed, key=lambda record: parse_timestamp(record["ts"]))
+        return push_milestone(newest), newest.get("result")
+    if not unspent:
+        return text_pending, None
+    newest = max(unspent, key=lambda record: parse_timestamp(record["ts"]))
+    if (
+        text_pending is not None
+        and text_pending[1] not in spent
+        and text_pending_at is not None
+        and text_pending_at > parse_timestamp(newest["ts"])
+    ):
+        return text_pending, None
+    return push_milestone(newest), None
 
 
 def fact_milestone(decision: dict | None) -> tuple[str, str] | None:
@@ -614,6 +864,24 @@ def advanced_baseline(baseline: int | None, newest_id: int | None) -> int | None
     return baseline
 
 
+def build_not_pushed_reason(label: str, result: str) -> str:
+    """The reminder for a gate-push that was blocked or failed (#706)."""
+    if result == "failed":
+        what = ("the push did not complete. Do not report it as pushed, and "
+                "check `git ls-remote <remote> <ref>` before saying nothing "
+                "reached the remote.")
+    else:
+        what = ("gate-push refused before running git push, so nothing was "
+                "pushed. Do not report it as pushed.")
+    return (
+        f"Signal check: {label} — {what} If clearing it is the operator's "
+        "call (the push allow list, force-push approval), do not change it "
+        "yourself: report it as blocked and stop. Otherwise fix the cause and "
+        "re-run gate-push. If you already reported this push as not pushed, "
+        "or you are mid-task and stopping for another reason, just stop again."
+    )
+
+
 def build_reason(label: str, from_transcript: bool = True) -> str:
     """The message fed back to the agent when the guard blocks a stop.
 
@@ -653,6 +921,7 @@ def evaluate(
     nudged_keys: tuple | list = (),
     nudges: int = 0,
     cap: int = NUDGE_CAP,
+    push_outcome: str | None = None,
 ) -> dict:
     """
     Combine evidence, suppressors, and bookkeeping into one decision from
@@ -673,12 +942,16 @@ def evaluate(
       to the milestone; the file is the same event without a position, and
       letting it override would silence a milestone that came after the signal.
     * The transcript milestone is preferred over the facts one because it names
-      the command the agent just ran.
+      the command the agent just ran. ``push_outcome`` (``"blocked"`` or
+      ``"failed"``) marks a gate-push that did not push, which gets
+      :func:`build_not_pushed_reason`.
 
     Both the per-milestone key and the session cap are checked here so the nudge
     budget is visible in one place.
     """
-    channel_signal = signal_seen and not transcript_has_signal
+    # Like a transcript signal, a channel-dir one cannot clear a push that
+    # did not push: what it said is unknown.
+    channel_signal = signal_seen and not transcript_has_signal and not push_outcome
     if question_seen or channel_signal:
         accounted = None
         if channel_signal and transcript_milestone:
@@ -694,11 +967,11 @@ def evaluate(
         return {"reason": None, "key": None, "accounted_key": None}
     if nudges >= cap:
         return {"reason": None, "key": None, "accounted_key": None}
-    return {
-        "reason": build_reason(label, from_transcript=transcript_milestone is not None),
-        "key": key,
-        "accounted_key": None,
-    }
+    if push_outcome and transcript_milestone is not None:
+        reason = build_not_pushed_reason(label, push_outcome)
+    else:
+        reason = build_reason(label, from_transcript=transcript_milestone is not None)
+    return {"reason": reason, "key": key, "accounted_key": None}
 
 
 # ---------------------------------------------------------------------------
@@ -779,6 +1052,17 @@ def write_marker(
         return False
 
 
+def _open_push_records(session: str, events: list[dict], signal_times: list,
+                       spent: list) -> list[dict]:
+    """This session's push records that still owe a reminder (#706)."""
+    if session == "unknown":
+        return []
+    records = records_since(read_push_records(push_results_path(session)),
+                            first_timestamp(events))
+    return [r for r in open_push_records(records, signal_times)
+            if push_milestone(r)[1] not in spent]
+
+
 def _run_work_resume() -> dict | None:
     """``work resume --json`` (read-only), parsed; None on any failure."""
     try:
@@ -821,13 +1105,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # Fan-out children are skipped entirely. `spawn-harness` sets
-    # LMER_NONINTERACTIVE=1 on every child it launches, and a `claude -p`
+    # LMER_FANOUT_CHILD=1 on every child it launches, and a `claude -p`
     # child's ONLY output is its last turn: a Stop block replaces that output
     # with the block reason, silently destroying the result its parent is
     # waiting for (measured twice in this project). A child also has no
     # orchestrator relationship of its own — it reports to the parent session,
     # which owns the signalling — so there is nothing here to remind it of.
-    if env_flag(os.environ.get("LMER_NONINTERACTIVE"), default=False):
+    # Not LMER_NONINTERACTIVE: a headless top-level session carries that too,
+    # and it does report to an orchestrator.
+    if env_flag(os.environ.get("LMER_FANOUT_CHILD"), default=False):
         return 0
 
     # Gate: an unorchestrated session has no orchestrator to signal, and no
@@ -898,19 +1184,32 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     transcript_milestone = None
+    push_outcome = None
     ends_signalled = False
     has_signal = False
+    signal_coverable = []
     transcript_path = payload.get("transcript_path")
     if isinstance(transcript_path, str) and transcript_path.strip():
         try:
-            walk = walk_transcript(iter_messages(transcript_path))
-            transcript_milestone = walk["pending"]
-            ends_signalled = walk["ends_signalled"]
+            events = iter_messages(transcript_path)
+            walk = walk_transcript(events)
+            pushes = _open_push_records(session, events, walk["signal_times"], keys)
+            transcript_milestone, push_outcome = choose_milestone(
+                walk["pending"], walk["pending_at"], pushes, keys)
+            ends_signalled = walk["ends_signalled"] and not pushes
             has_signal = walk["has_signal"]
+            # What a channel-dir signal accounts for: everything a signal can
+            # clear, i.e. not a blocked or failed push.
+            signal_coverable = [push_milestone(r)[1] for r in pushes
+                                if r["result"] == PUSH_PUSHED]
+            if walk["pending"]:
+                signal_coverable.append(walk["pending"][1])
         except Exception:
             transcript_milestone = None
+            push_outcome = None
             ends_signalled = False
             has_signal = False
+            signal_coverable = []
 
     # Facts side: corroboration for milestones the patterns cannot see (a run
     # completed through a wrapper, a resumed session). Only worth a subprocess
@@ -931,6 +1230,7 @@ def main(argv: list[str] | None = None) -> int:
         transcript_has_signal=has_signal,
         nudged_keys=keys,
         nudges=nudges,
+        push_outcome=push_outcome,
     )
 
     if not verdict["reason"]:
@@ -956,7 +1256,15 @@ def main(argv: list[str] | None = None) -> int:
 
     # Bookkeeping BEFORE blocking: a nudge whose marker cannot be recorded
     # would repeat on every stop, so it is dropped instead (fail open).
-    if not record(keys + [verdict["key"]], nudges + 1):
+    #
+    # A new channel-dir signal that could not silence this nudge (a push that
+    # did not push) still covered what a signal can clear. record() moves the
+    # baseline past it, so unless those keys are accounted now, the next stop
+    # reminds about work the signal already reported.
+    accounted = keys + [verdict["key"]]
+    if signal_seen and not has_signal:
+        accounted += [k for k in signal_coverable if k not in accounted]
+    if not record(accounted, nudges + 1):
         return 0
 
     json.dump({"decision": "block", "reason": verdict["reason"]}, sys.stdout)

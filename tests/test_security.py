@@ -23,7 +23,7 @@ class TestSecurity:
 
         # Files to check
         extensions = ['.py', '.md', '.yaml', '.yml', '.toml', '.json', '.sh']
-        exclude_dirs = {'.git', '.venv', '__pycache__', 'node_modules', 'container-home'}
+        exclude_dirs = {'.git', '.venv', '__pycache__', 'node_modules', 'container-home', '.worktrees'}
 
         found_issues = []
 
@@ -53,8 +53,8 @@ class TestSecurity:
 
         assert not found_issues, f"Potential secrets found:\n" + "\n".join(found_issues)
 
-    def test_docker_security_settings(self, project_root):
-        """Test Docker security configurations."""
+    def test_container_security_settings(self, project_root):
+        """Test container security configurations."""
         containerfile = project_root / "Containerfile"
         content = containerfile.read_text()
 
@@ -103,7 +103,7 @@ class TestSecurity:
 
     def test_permission_checks(self, project_root):
         """Test file permissions are appropriate."""
-        exclude_dirs = {'.git', '.venv', '__pycache__', 'node_modules'}
+        exclude_dirs = {'.git', '.venv', '__pycache__', 'node_modules', 'container-home', '.worktrees'}
 
         # Executable files should have shebang
         for file_path in project_root.rglob("*.sh"):

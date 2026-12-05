@@ -34,6 +34,8 @@ tests:
     # hazard and ladder assertions live there, so a prose-only edit to it
     # must run them.
     - tests/test_browser_automation_wiring.py
+    # Copies libexec/claude-runner.sh and its sourced helpers to run a patched runner.
+    - tests/test_claude_trust.py
     - tests/test_codex_usage.py
     - tests/test_commit_guidance.py
     # Reads docs/GATE-FASTPATH.md and docs/LMER-CLI.md.
@@ -47,6 +49,7 @@ tests:
     - tests/test_gate_concurrency.py
     - tests/test_gate_inflight_hold.py
     - tests/test_gate_inflight_lock.py
+    - tests/test_gate_shebangs.py
     - tests/test_gate_text_diff_subset.py
     - tests/test_gates.py
     - tests/test_harness.py
@@ -62,9 +65,12 @@ tests:
     # ruamel (the manifest writer is the only ruamel importer, #365).
     - tests/test_lmer_schema_manifest_roundtrip.py
     - tests/test_masterplan_provisioning.py
+    - tests/test_no_env_dump_advice.py
     # Render taskdef/orchestrate/instructions.txt, which the gate does not
     # call text (an edit to it runs the full suite anyway). Listed by hand so
-    # the time prose pins (#604, #668) also run on a text-only diff.
+    # the time prose pins (#604, #668) and the scope rules (#603) also run on
+    # a text-only diff.
+    - tests/test_orchestrate_authority_scopes.py
     - tests/test_orchestrate_time_setup.py
     - tests/test_orchestrate_time_tracking.py
     - tests/test_performance.py
@@ -86,6 +92,10 @@ tests:
     # Reads docs/COMMS.md's §1 `meta` row: the reserved-key set is asserted
     # against the keys that row names, so a text-only edit to it must run this.
     - tests/test_supervisor_comms.py
+    # Reads docs/LMER-CLI.md (both supervisor authority env vars) through
+    # `Path(__file__).resolve().parents[1]`, an idiom the scanner does not
+    # model (#603).
+    - tests/test_supervisor_authority_fragment.py
     - tests/test_platform_web_app.py
     - tests/test_platform_web_assistant.py
     - tests/test_platform_web_bundle.py
@@ -109,8 +119,11 @@ tests:
     # model, and scans src/ and web/src/ for a tracker's name (#604).
     - tests/test_time_tracking_agnostic.py
     - tests/test_user_harnesses.py
+    - tests/test_wave4_migration_and_guards.py
     # Reads the golden INDEX.md files under tests/fixtures/knowledge-index/.
     - tests/test_work_repo_knowledge_index.py
+    # Reads src/work_repo/loggers.py and run_state.py to pin the writers' temp-file naming.
+    - tests/test_workrepo_leak_guard.py
     - tests/test_work_repo_release_run.py
     - tests/test_work_repo_run_state.py
     - tests/test_workrepo_isolation_guard.py

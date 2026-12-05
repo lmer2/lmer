@@ -8,6 +8,7 @@ These tests pin the replacement: setup decided by the file's own
 ``enabled()`` that does not open a connection per call.
 """
 
+from contextlib import closing
 import hashlib
 import inspect
 import shutil
@@ -118,7 +119,13 @@ def test_a_database_overwritten_in_place_heals(platform, tmp_path, monkeypatch):
     assert builds == [1]
 
 
-def test_reads_recover_a_hot_journal_left_by_a_writer_that_died(platform):
+def test_reads_ignore_a_writer_that_died_mid_transaction(platform):
+    """A writer killed mid-transaction leaves nothing a later read can see.
+
+    The file runs in WAL mode (:mod:`lmer_platform.sqlite_wal`), where a dead
+    writer's uncommitted frames are simply ignored; no hot journal is left for
+    a read to roll back, and reads never wait on it.
+    """
     script = (
         "import os, sqlite3, sys\n"
         "db = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
@@ -131,18 +138,15 @@ def test_reads_recover_a_hot_journal_left_by_a_writer_that_died(platform):
         "os._exit(9)\n"
     )
     subprocess.run([sys.executable, "-c", script, str(projects.path())], check=False)
+    with closing(sqlite3.connect(projects.path())) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     journal = projects.path().with_name(projects.path().name + "-journal")
-    assert journal.exists() and journal.stat().st_size > 0
-
-    # The guard this design keeps: a mode=ro open cannot roll the journal back.
-    uri = projects.path().absolute().as_uri() + "?mode=ro"
-    with pytest.raises(sqlite3.OperationalError):
-        with sqlite3.connect(uri, uri=True) as db:
-            db.execute("SELECT name FROM projects").fetchall()
+    assert not journal.exists() or journal.stat().st_size == 0
 
     assert projects.enabled() is True
     assert projects.get(projects.GENERAL)["name"] == "General"
-    assert not journal.exists() or journal.stat().st_size == 0
+    with projects.database() as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='padding'").fetchone()
 
 
 def test_enabled_opens_no_connection_until_the_file_changes(platform, monkeypatch):
@@ -172,7 +176,7 @@ def test_enabled_never_remembers_a_negative_answer(tmp_path, monkeypatch):
 # The schema numbers have to move with the schema. These fingerprints fail the
 # moment the DDL changes; the fix is to bump the number AND update the hash, in
 # that order, so no existing file keeps an old schema behind a current number.
-PROJECTS_FINGERPRINT = "91c9d7da9d254021815a6fc10f837bcd053853ad741a5e06dc4443dff3c6320a"
+PROJECTS_FINGERPRINT = "8c674ae27550062d37a5f7c818003b645d03b19037b71ec5024bd2da9ac1a267"
 HISTORY_FINGERPRINT = "9614f084f2e3c5ac2641488f23ef98be1d82e18d304c32746c558daae4b6a7ab"
 
 
@@ -181,7 +185,7 @@ def test_the_projects_schema_number_moves_with_its_ddl():
     assert hashlib.sha256(source.encode()).hexdigest() == PROJECTS_FINGERPRINT, (
         "projects._SCHEMA or _build_schema changed: bump PROJECTS_SCHEMA, then update this fingerprint"
     )
-    assert projects.PROJECTS_SCHEMA == 1
+    assert projects.PROJECTS_SCHEMA == 4
 
 
 def test_the_history_schema_number_moves_with_its_ddl():

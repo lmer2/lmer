@@ -1,7 +1,8 @@
 # The lmer Matrix bridge as a container image (#327).
 #
-# A third artifact of this repository, beside Containerfile (the *session* image
-# agents work in) and Dockerfile.platform (the control plane). This one runs one
+# A third artifact of this repository, beside Containerfile (which provides both
+# the `base` agent session image and the `core` platform runtime image) and the
+# `platform` addon in Containerfile.addons (the control UI + entrypoint). This one runs one
 # process — `lmer-matrix-bridge run` — which is a plain network service: it
 # accepts appservice transactions from a homeserver over HTTP and calls the lmer
 # platform daemon's API over HTTP. It needs no container runtime, no git, no
@@ -114,7 +115,14 @@ RUN groupadd -g "$BUILD_GID" bridge && \
 WORKDIR /opt/lmer
 COPY pyproject.toml README.md LICENSE ./
 COPY src/ ./src/
-RUN pip install --no-cache-dir '.[matrix]'
+# Next-release builds report <release>+<short sha> (#758); empty otherwise,
+# which leaves the install as it was. The check after the install is the
+# evidence the label reached the package metadata.
+COPY scripts/stamp-version.sh /usr/local/bin/stamp-version.sh
+ARG LMER_LOCAL_VERSION=
+RUN stamp-version.sh pyproject.toml "${LMER_LOCAL_VERSION}"
+RUN pip install --no-cache-dir '.[matrix]' && \
+    python -c 'import importlib.metadata as m, sys; v = m.version("lmer"); l = sys.argv[1]; print("lmer", v); sys.exit(0 if not l or v.endswith("+" + l) else "installed version " + v + " lacks +" + l)' "${LMER_LOCAL_VERSION}"
 
 # Provenance, after the heavy layers so a changing commit does not bust them.
 ARG LMER_BUILD_COMMIT=unknown

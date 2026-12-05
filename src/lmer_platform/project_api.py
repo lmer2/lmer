@@ -1,5 +1,5 @@
 """Request binding shared by HTTP actions and their threadpool execution."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import wraps
 import inspect
@@ -7,9 +7,14 @@ import inspect
 from fastapi.routing import APIRoute
 
 from . import project_context as scope, projects
-from . import peers, project_requests, assistant, config
+from . import peers, project_requests, assistant, config, registry, runs
+from .inventory import row_waits_on_operator
 
 _REQUEST = ContextVar("project_request", default=None)
+
+
+def _is_harness_auth_path(path: str) -> bool:
+    return path == "/api/harness-auth" or path.startswith("/api/harness-auth/")
 
 
 class WorkspaceRoute(APIRoute):
@@ -23,10 +28,18 @@ class WorkspaceRoute(APIRoute):
                 if not projects.enabled():
                     return original(*args, **named)
                 binding = _REQUEST.get()
-                if binding and binding["method"] in ("GET", "HEAD"):
+                if binding and (
+                    binding["method"] in ("GET", "HEAD")
+                    or _is_harness_auth_path(binding["path"])
+                ):
                     recheck()
                     return original(*args, **named)
-                with projects.operation():
+                with ExitStack() as held:
+                    try:
+                        held.enter_context(projects.operation(wait=projects.ROUTE_OPERATION_WAIT_SECONDS))
+                    except projects.OperationBusy:
+                        # Refused before recheck() or the handler: nothing ran, so a resend is safe.
+                        raise projects.OperationBusy(retryable=True) from None
                     recheck()
                     if binding and binding["request_id"] and receipted(binding["path"]):
                         return project_requests.action({**binding, "success_status": success_status}, lambda: original(*args, **named))
@@ -121,6 +134,8 @@ def resolve_binding(inputs, caller, body):
     # against it, so it is the operator's all-projects view, like the above.
     if caller.kind != "operator" and path == "/api/usage/rollup":
         raise projects.ProjectError("Only an operator may read usage rolled up across projects.", status=403)
+    if caller.kind != "operator" and _is_harness_auth_path(path):
+        raise projects.ProjectError("Only an operator may manage harness accounts.", status=403)
     candidates = [value for value in (
         body.get("workspace_id"), query.get("workspace_id"),
         headers.get("x-lmer-workspace-id"), path_params.get("workspace_id"),
@@ -169,18 +184,30 @@ def resolve_binding(inputs, caller, body):
         raise projects.ProjectError("This assistant generation is no longer authorized.", status=401)
     if not home and path == "/api/runs/forget" and caller.kind != "operator":
         raise projects.ProjectError("Only an operator may forget an unassigned run.", status=403)
+    # The session form of forget, for a card no run key reaches (#631). With no
+    # home on either side it is the same unassigned case as the line above.
+    session_forget = bool(session) and path == f"/api/sessions/{session}/forget"
+    if session_forget and caller.kind != "operator":
+        # A session naming a run is forgotten as that run, so it is held to the
+        # run form's rule above against the run's own home, not the session's.
+        named = runs.run_key_of_entry(registry.read_session(session))
+        homeless = not projects.run_home(runs.run_key(*named)) if named else not home and not owner
+        if homeless:
+            raise projects.ProjectError("Only an operator may forget an unassigned session.", status=403)
     unbound = path in {
         "/api/assistant/requests", "/api/projects", "/api/settings", "/api/health",
         "/api/state", "/api/rescan", "/api", "/", "/api/assistant/config",
         "/api/comms/feed", "/api/comms/questions", "/api/comms/connectors", "/api/spawn-options",
         "/api/prune", "/api/runs/forget",
         "/api/assistant/peers", "/api/workrepo/schema", "/api/channel-routes",
-        "/api/assistant/rotate-all", "/api/usage", "/api/usage/rollup",
-    } or path.startswith(("/assets/", "/api/slots", "/api/time/"))
+        "/api/assistant/rotate-all", "/api/usage", "/api/usage/rollup", "/api/access", "/api/access/poster", "/api/access/audit", "/api/people", "/api/grants",
+    } or path.startswith(("/assets/", "/api/slots", "/api/time/", "/api/people/", "/api/grants/")) \
+        or _is_harness_auth_path(path)
     operator_history_read = caller.kind == "operator" and method == "GET" and session and path in {
         f"/api/sessions/{session}/messages", f"/api/sessions/{session}/log", f"/api/sessions/{session}/ask",
     }
-    if path.startswith("/api/") and not chosen and not unbound and not operator_history_read:
+    if path.startswith("/api/") and not chosen and not unbound and not operator_history_read \
+            and not session_forget:
         raise projects.ProjectError("Choose a project for this request.", code="project_required")
     if chosen:
         # A move may name the run's own home as its source even when that project
@@ -332,9 +359,11 @@ def annotate(payload, *, workspace_id=None, _lookup=None):
                 for end in ("a", "b")
             )]
         if "totals" in result:
+            attention = result.get("attention", [])
             result["totals"] = {"runs": len(result.get("runs", [])),
                                 "live": sum(bool(row.get("live")) for row in result.get("runs", [])),
-                                "attention": len(result.get("attention", []))}
+                                "attention": len(attention),
+                                "waiting": sum(row_waits_on_operator(row) for row in attention)}
         if "counts" in result:
             counts = {}
             for row in result.get("runs", []):

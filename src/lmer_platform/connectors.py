@@ -40,13 +40,14 @@ from lmer_cli.connector_process import OwnedProcess, reclaim_orphan, spawn_child
 from lmer_cli.connector_recovery import Recovery
 from lmer_cli.threads import ThreadError, ThreadRef, parse_thread
 
+from slack_chat import budget as replies_budget
 from slack_chat import registry as thread_registry
 from slack_chat.client import CALL_WINDOW_SECONDS, SlackClient, SlackError, recent_calls
 from slack_chat.connector import ATTACH_FROM_NOW_ENV, ATTACH_SINCE_ENV, poll_intervals
 from matrix_chat.client import MatrixClient, MatrixError
 
 from . import comms as platform_comms
-from . import config, meta, registry, runs, session_io, uploads
+from . import config, meta, open_threads, registry, runs, session_io, uploads
 from .comms import comms_dir
 from .store import (
     StoreError, ensure_state_dir, logs_dir, mutating, read_json, utc_now_iso,
@@ -204,6 +205,7 @@ class ThreadConnectors:
             records = self._sessions.pop(session_id, [])
             if records:
                 self._save()
+        open_threads.forget_session(session_id)
         for record in records:
             self._stop_process((session_id, record["id"]))
             self._notify_disconnected(session_id, record)
@@ -212,8 +214,9 @@ class ThreadConnectors:
 
     # -- connect / disconnect --------------------------------------------------
 
-    def connect(self, session_id: str, permalink: object, *, by: str) -> dict:
-        """Attach *session_id* to the thread *permalink* names.
+    def connect(self, session_id: str, permalink: object, *, by: str, open_: bool = False) -> dict:
+        """Attach *session_id* to the thread *permalink* names; *open_* relays
+        people without a grant too, once grants decide (#754).
 
         Every refusal happens before anything is written or started, so a
         refused connect leaves the fleet exactly as it was.
@@ -231,6 +234,8 @@ class ThreadConnectors:
             self._refuse_if_full(records)
             self._refuse_if_held_elsewhere(session_id, ref)
             record = _record(ref, by=by, origin="live")
+            # Written once, before the connector can poll: open or not from its first post.
+            (open_threads.mark if open_ else open_threads.clear)(session_id, record)
             self._sessions.setdefault(session_id, []).append(record)
             self._save()
         self._clear_backoff((session_id, ref.id))
@@ -256,6 +261,7 @@ class ThreadConnectors:
                     f"this run has no connection {thread_id!r}", status=404,
                 )
         self._stop_process((session_id, record["id"]))
+        open_threads.clear(session_id, record)
         self._notify_disconnected(session_id, record)
         self._forget((session_id, record["id"]))
         logger.info(
@@ -415,8 +421,9 @@ class ThreadConnectors:
         """What this daemon spends of the token's ``conversations.replies`` budget.
 
         The first figure is measured, in this process. Connectors poll from
-        processes of their own, so theirs is the configured rate, and a host
-        ``lmer`` on the same token is in neither.
+        processes of their own, so theirs is the configured rate. The host
+        figure that follows is measured across every process on this host,
+        a host ``lmer`` on the same token included.
         """
         poll, idle = poll_intervals(self._environ)
         with self._lock:
@@ -429,6 +436,22 @@ class ThreadConnectors:
             f"recent conversations.replies calls: {recent_calls('conversations.replies')} from "
             f"this daemon in the last {CALL_WINDOW_SECONDS:g}s, plus {live} live Slack "
             f"connector(s) polling {every} (configured, at most {live * 60 / poll:g}/min)"
+        ) + self._host_replies_volume()
+
+    def _host_replies_volume(self) -> str:
+        """What every process on this host drew from the token's budget: measured (#687)."""
+        token = (self._environ.get("SLACK_BOT_TOKEN") or "").strip()
+        if not token:
+            return ""
+        budget = replies_budget.Budget(token, environ=self._environ)
+        try:
+            drawn = budget.recent()
+        except OSError:
+            return ""
+        return (
+            f"; this host drew {sum(drawn.values())} in the last {replies_budget.WINDOW_SECONDS:g}s "
+            f"({drawn[replies_budget.FOREGROUND]} foreground, {drawn[replies_budget.BACKGROUND]} "
+            f"background) of its {budget.budget}/min budget ({replies_budget.BUDGET_ENV})"
         )
 
     def prepare(self, permalink: object, *, checks: bool = True) -> ThreadRef:
@@ -478,14 +501,14 @@ class ThreadConnectors:
         if miss is None or now >= miss[0]:
             if not ask:
                 raise ThreadError(f"the matrix room {room} is not resolved yet", status=503, transient=True)
-            miss = self._resolve_room(room, now)
+            miss = self._resolve_room(room)
             if isinstance(miss, str):
                 return miss
         if miss[1]:
             raise ThreadError(f"cannot resolve the matrix room {room} now", status=503, transient=True)
         return None
 
-    def _resolve_room(self, room: str, now: float):
+    def _resolve_room(self, room: str):
         """The room id, or the ``(until, transient)`` miss now kept for *room*."""
         retry = None
         try:
@@ -504,7 +527,9 @@ class ThreadConnectors:
                 return room_id
             transient, error = False, "no room id"
         logger.warning("platform_thread_alias_unresolved room=%s transient=%s error=%s", room, transient, error)
-        miss = (now + min(BACKOFF_MAX, BACKOFF_MAX if retry is None else retry), transient)
+        # From when the request ended, not *now*: a lookup that hangs for its
+        # timeout would otherwise spend half the window before it is stored.
+        miss = (self._clock() + min(BACKOFF_MAX, BACKOFF_MAX if retry is None else retry), transient)
         with self._lock:
             self._room_misses[room] = miss
         return miss
@@ -928,6 +953,7 @@ class ThreadConnectors:
                 self._sessions.pop(session, None)
             self._save()
         for session in gone:
+            open_threads.forget_session(session)
             for key in [k for k in list(self._exits) + list(self._detail) if k[0] == session]:
                 self._forget(key)
             logger.info("platform_thread_records_pruned session=%s", session)
@@ -1069,7 +1095,7 @@ class ThreadConnectors:
         if isinstance(cursor, int) and not isinstance(cursor, bool):
             env[ATTACH_SINCE_ENV] = str(cursor)
         env["LMER_SUPERVISOR_URL"] = f"http://{endpoint.host}:{endpoint.port}"
-        # The speaker tag is looked up by this id; the supervisor knows only the
+        # The "Sent by" line is looked up by this id; the supervisor knows only the
         # container's own (#574).
         env[PLATFORM_SESSION_ENV] = session_id
         # In the environment and not in argv: argv is readable from /proc by

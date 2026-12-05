@@ -16,10 +16,10 @@ import time
 import unicodedata
 import uuid
 
-from lmer_cli.comms import SUPERVISOR_AUTHORITY_LEVELS
+from lmer_cli import supervisor_scopes
 from lmer_timesheet import is_project_key, is_slug
 
-from . import project_context as scope, registry, store
+from . import project_context as scope, registry, sqlite_wal, store
 from . import assistant_history, load, runs
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,15 @@ COLORS = (
 #: launching an assistant, before the daemon exits without it.
 SUPERVISOR_STOP_SECONDS = 120.0
 _HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+#: How long an HTTP request waits for :func:`operation` before it is refused
+#: with :class:`OperationBusy` (#744). Background callers wait without a bound.
+ROUTE_OPERATION_WAIT_SECONDS = 30.0
+#: The ``Retry-After`` an :class:`OperationBusy` reply carries.
+BUSY_RETRY_AFTER_SECONDS = 2
+#: The metadata row saving the first grant writes (lmer_platform.grants).
+GRANTS_ACTIVE = "grants_active"
+#: How often a bounded wait tries the cross-process lock again.
+_FLOCK_POLL_SECONDS = 0.05
 #: Lock order (issue #566): this lock, through :func:`operation`, is always
 #: taken before ``assistant._LOCK``, never while holding it. Every assistant
 #: entry point that can reach :func:`operation` is ``@serialized`` so it takes
@@ -59,6 +68,22 @@ class ProjectError(ValueError):
         super().__init__(message)
 
 
+class OperationBusy(ProjectError):
+    """:func:`operation` was not free within its bound.
+
+    *retryable* only where the caller knows nothing ran before the refusal:
+    :class:`lmer_platform.project_api.WorkspaceRoute` sets it at its own acquire.
+    """
+
+    def __init__(self, *, retryable=False):
+        self.retryable = retryable
+        super().__init__("The platform is busy with another change, such as an assistant starting or "
+                         "stopping. Nothing was applied; try again in a moment." if retryable else
+                         "The platform is busy with another change, such as an assistant starting or "
+                         "stopping. Try again in a moment.",
+                         code="project_operation_busy", status=503)
+
+
 def path():
     return store.platform_dir() / "projects.sqlite3"
 
@@ -68,11 +93,22 @@ _MIGRATED: dict = {}
 
 
 def _signature(file):
+    """The stat fingerprint :func:`enabled` remembers its answer against.
+
+    Includes the ``-wal`` file: in WAL mode (:mod:`lmer_platform.sqlite_wal`) a
+    commit lands there and leaves the main file untouched until a checkpoint, so
+    the main file alone would hide a change made by another connection.
+    """
     try:
         status = os.stat(file)
     except FileNotFoundError:
         return None
-    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns)
+    try:
+        wal = os.stat(f"{file}-wal")
+        wal_part = (wal.st_ino, wal.st_size, wal.st_mtime_ns)
+    except FileNotFoundError:
+        wal_part = None
+    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, wal_part)
 
 
 def enabled():
@@ -109,6 +145,18 @@ def enabled():
     else:
         _MIGRATED.pop(key, None)
     return migrated
+
+
+def grants_active_on_disk() -> bool:
+    """Whether grants decide, read the way :func:`enabled` reads: a plain
+    ``query_only`` connection and no schema step. For a process that may run
+    another build than the daemon (the thread connectors, #754), whose
+    :func:`reader` would rewrite the file's schema version."""
+    if not enabled():
+        return False
+    with closing(sqlite3.connect(path(), timeout=30)) as db:
+        db.execute("PRAGMA query_only = ON")
+        return db.execute("SELECT 1 FROM metadata WHERE key=?", (GRANTS_ACTIVE,)).fetchone() is not None
 
 
 def serialized(function):
@@ -182,20 +230,47 @@ def session_operation(function):
     return wrapped
 
 
+def _flock(fd, deadline):
+    if deadline is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OperationBusy() from None
+            time.sleep(min(_FLOCK_POLL_SECONDS, remaining))
+
+
 @contextmanager
-def operation(*, force=False):
-    """Serialize admission, moves and control across daemon and host CLI writers."""
+def operation(*, force=False, wait=None):
+    """Serialize admission, moves and control across the daemon's writers.
+
+    *wait* bounds how long the outermost hold waits, raising
+    :class:`OperationBusy` before anything ran; a hold this thread already has
+    is re-entered at once, whatever *wait* says.
+    """
     if not force and not enabled():
         yield
         return
-    with _LOCK:
+    deadline = None if wait is None else time.monotonic() + wait
+    if not _LOCK.acquire(timeout=-1 if wait is None else wait):
+        raise OperationBusy()
+    try:
         depth = getattr(_LOCAL, "depth", 0)
         fd = None
         if not depth:
             directory = store.platform_dir()
             store.ensure_state_dir(directory)
             fd = os.open(directory / "project-operations.lock", os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                _flock(fd, deadline)
+            except BaseException:
+                os.close(fd)
+                raise
         _LOCAL.depth = depth + 1
         try:
             yield
@@ -204,6 +279,8 @@ def operation(*, force=False):
             if fd is not None:
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
+    finally:
+        _LOCK.release()
 
 
 def operation_held() -> bool:
@@ -216,7 +293,7 @@ def operation_held() -> bool:
 #: change**: a connection runs the setup only when the file's number differs
 #: (#561), so a new table behind an unbumped number never reaches an existing
 #: file. Older code ignores the field and runs its own setup every time.
-PROJECTS_SCHEMA = 1
+PROJECTS_SCHEMA = 4
 
 _SCHEMA = """
             CREATE TABLE IF NOT EXISTS projects (
@@ -275,6 +352,26 @@ _SCHEMA = """
                 project_id TEXT NOT NULL REFERENCES projects(id), label TEXT NOT NULL,
                 PRIMARY KEY(transport, conversation)
             );
+            CREATE TABLE IF NOT EXISTS grants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, person TEXT NOT NULL,
+                place TEXT NOT NULL CHECK (place IN ('any', 'channel')),
+                transport TEXT NOT NULL DEFAULT '', conversation TEXT NOT NULL DEFAULT '',
+                label TEXT NOT NULL, scopes TEXT NOT NULL, created_at TEXT NOT NULL,
+                UNIQUE(person, place, transport, conversation)
+            );
+            CREATE TABLE IF NOT EXISTS host_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, person TEXT NOT NULL,
+                event TEXT NOT NULL, via TEXT NOT NULL DEFAULT '', request_id TEXT,
+                method TEXT, path TEXT, status INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS person_limits (
+                person TEXT PRIMARY KEY, per_channel INTEGER, total INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS session_owners (
+                session TEXT PRIMARY KEY, person TEXT NOT NULL, transport TEXT NOT NULL,
+                conversation TEXT NOT NULL, project_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                started_at TEXT NOT NULL
+            );
 """
 
 #: Directories this process has already tightened (see :func:`_prepare`).
@@ -293,17 +390,17 @@ def _prepare(file):
     if directory not in _PREPARED:
         store.ensure_state_dir(file.parent)
         _PREPARED.add(directory)
-    if not file.exists():
-        store.ensure_state_dir(file.parent)
-        os.close(os.open(file, os.O_CREAT | os.O_WRONLY, 0o600))
+    sqlite_wal.create_private(file)
 
 
 def _ensure_schema(db):
     """Build the schema unless the file already records this one.
 
     Decided by the database's own ``user_version``, never by the file's inode:
-    a file restored or truncated in place keeps its inode and loses its tables,
-    and it heals on its next connection here. The check and the build share one
+    a file restored or truncated in place keeps its inode, and with it emptied
+    its ``user_version`` reads 0, so it is rebuilt on its next connection here. A
+    file that lost its tables but kept its header keeps its number and is not
+    rebuilt (docs/PLATFORM-QUICKSTART.md, "Schema versions"). The check and the build share one
     ``BEGIN IMMEDIATE`` so two first connections cannot both add a column.
     """
     if db.execute("PRAGMA user_version").fetchone()[0] == PROJECTS_SCHEMA:
@@ -328,6 +425,10 @@ def _build_schema(db):
         db.execute("ALTER TABLE sessions ADD COLUMN run_key TEXT")
     if "launch" not in {row[1] for row in db.execute("PRAGMA table_info(homes)")}:
         db.execute("ALTER TABLE homes ADD COLUMN launch TEXT")
+    request_columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
+    for column in ("person", "scopes"):
+        if column not in request_columns:
+            db.execute(f"ALTER TABLE requests ADD COLUMN {column} TEXT")
 
 
 def _connect():
@@ -335,6 +436,7 @@ def _connect():
     _prepare(file)
     db = sqlite3.connect(file, timeout=30)
     try:
+        sqlite_wal.prepare(db)
         db.row_factory = sqlite3.Row
         _ensure_schema(db)
         db.execute("PRAGMA foreign_keys = ON")
@@ -521,10 +623,13 @@ def update(workspace_id, values):
         if key in PROJECT_TIME_SETTING_KEYS:
             settings[key] = _time_setting(key, value)
         elif key == "supervisor_authority":
-            if value not in SUPERVISOR_AUTHORITY_LEVELS:
-                raise ProjectError(
-                    f"supervisor_authority must be one of {', '.join(SUPERVISOR_AUTHORITY_LEVELS)}."
-                )
+            # A list of scopes (#603); a #594 level name reads through the
+            # frozen map. Stored canonical, and an empty set as unset.
+            try:
+                grant = supervisor_scopes.parse(value, legacy=True)
+            except supervisor_scopes.ScopeError as exc:
+                raise ProjectError(f"supervisor_authority: {exc}.") from exc
+            settings[key] = list(grant) or None
         else:
             validate_assistant_override(key, value)
     repositories = values.get("repositories", current["repositories"])
@@ -616,7 +721,7 @@ def time_keys():
     """``{workspace id: key}`` for every project, archived ones included, as
     :func:`update` weighs a new key against them. Reads only: a key not yet
     stored is the one its name would derive, and stays unstored."""
-    with database() as db:
+    with reader() as db:
         return _time_keys(db)
 
 
@@ -717,6 +822,18 @@ def session_run(session_id):
     with reader() as db:
         row = db.execute("SELECT run_key FROM sessions WHERE session=?", (session_id,)).fetchone()
     return row[0] if row else None
+
+
+def sessions_of_run(run_key):
+    """Every session ever bound to *run_key*, including ones that exited cleanly.
+
+    The registry forgets a clean exit; this table does not, which is why the
+    document strip (issue 702) asks it for a run's earlier sessions.
+    """
+    if not enabled() or not run_key:
+        return []
+    with reader() as db:
+        return [row[0] for row in db.execute("SELECT session FROM sessions WHERE run_key=?", (run_key,))]
 
 
 def bind_session(session_id, workspace_id, run_key=None):

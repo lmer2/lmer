@@ -1,12 +1,12 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { mdiAccountPlusOutline, mdiDeleteOutline, mdiPencilOutline } from '@mdi/js'
-import { addTimePerson, fetchTimeSettings, removeTimePerson, updateTimeDefaults, updateTimePerson } from '../api.js'
+import { fetchTimeSettings, updateTimeDefaults, updateTimePerson } from '../api.js'
 import SettingsSection from './SettingsSection.vue'
 
-// Platform settings → Time tracking: the person registry, the switch and
-// the platform-wide time defaults, written to config.json by the daemon and applied
-// without a restart. Every write answers the settings as they now are.
+// Platform settings → Time tracking: the switch, who the web UI acts for, ids
+// that tracked no time, and the platform-wide time defaults, written to config.json
+// by the daemon and applied without a restart. The people registry itself is
+// edited under People and access (#754).
 const emit = defineEmits(['state'])
 
 const settings = ref(null)
@@ -50,54 +50,27 @@ const trackingLine = computed(() => {
   if (!tracking.value) return ''
   if (tracking.value.problems.length) return 'Off: config.json has a problem.'
   if (!tracking.value.switch) return 'Off: switched off. The people and settings below are kept.'
-  if (!people.value.length) return 'Off: nobody is listed yet. Add a person to start tracking.'
+  if (!people.value.length) return 'Off: nobody is listed yet. Add a person under People and access to start tracking.'
   return tracking.value.live ? 'Running.' : 'On in config.json; this daemon is not running it yet.'
 })
 
 // --- people -----------------------------------------------------------------
-const draft = ref(null)
-const editing = ref(null)
 const peopleBusy = ref(false)
 const peopleError = ref(null)
-const removing = ref(null)
-
-const emptyDraft = () => ({ key: '', name: '', slack: [], matrix: [] })
-function startAdd(identity = null) {
-  editing.value = null
-  const row = emptyDraft()
-  if (identity) {
-    const [transport, raw] = [identity.slice(0, identity.indexOf(':')), identity.slice(identity.indexOf(':') + 1)]
-    if (transport === 'slack' || transport === 'matrix') row[transport] = [raw]
-  }
-  draft.value = row
-}
-function startEdit(person) {
-  draft.value = null
-  editing.value = { key: person.key, name: person.name || '', slack: [...(person.slack || [])],
-    matrix: [...(person.matrix || [])] }
-}
-function cancel() { draft.value = null; editing.value = null; peopleError.value = null }
-
-const clean = (ids) => ids.map(item => String(item).trim()).filter(Boolean)
 async function writePeople(call) {
   peopleBusy.value = true
   peopleError.value = null
-  try {
-    take(await call())
-    draft.value = null
-    editing.value = null
-    removing.value = null
-  } catch (exc) { peopleError.value = exc.message } finally { peopleBusy.value = false }
+  try { take(await call()) } catch (exc) { peopleError.value = exc.message } finally { peopleBusy.value = false }
 }
-const saveAdd = () => writePeople(() => addTimePerson({ key: draft.value.key.trim(), name: draft.value.name.trim() || undefined,
-  slack: clean(draft.value.slack), matrix: clean(draft.value.matrix) }))
-const saveEdit = () => writePeople(() => updateTimePerson(editing.value.key, { name: editing.value.name.trim(),
-  slack: clean(editing.value.slack), matrix: clean(editing.value.matrix) }))
-const remove = (key) => writePeople(() => removeTimePerson(key))
 const addIdentity = (key, identity) => writePeople(() => updateTimePerson(key, { add: [identity] }))
 const setDefaultPerson = (key) => writePeople(() => updateTimeDefaults({ default_person: key || null }))
+// Only a tracked person can be the one the operator credential acts for (#777).
+const trackedPeople = computed(() => people.value.filter(person => person.track_time !== false))
+// A hand edit can leave the stored default not tracked; it stays shown so the field is not blank.
 const defaultOptions = computed(() => [{ value: '', title: 'nobody' },
-  ...people.value.map(person => ({ value: person.key, title: person.name || person.key }))])
+  ...people.value.filter(person => person.track_time !== false || person.key === settings.value?.default_person?.stored)
+    .map(person => ({ value: person.key,
+      title: (person.name || person.key) + (person.track_time === false ? ' (not tracked)' : '') }))])
 
 // --- defaults -------------------------------------------------------------------
 const NUMBERS = [
@@ -111,6 +84,16 @@ const TEXTS = [
   { key: 'writer_name', label: 'Timesheet commit author' },
   { key: 'writer_email', label: 'Timesheet commit email' },
 ]
+// '' leaves the default; 'true' and 'false' are stored (issue #753, D32).
+const SWITCHES = [
+  { key: 'count_actions', label: 'Count actions in lmer',
+    hint: 'Task done, terminal typing, run controls and the like count as activity, besides messages.' },
+]
+const SWITCH_KEYS = new Set(SWITCHES.map(row => row.key))
+function switchItems(key) {
+  const fallback = settings.value?.defaults?.[key]?.default ? 'on' : 'off'
+  return [{ title: `Default (${fallback})`, value: '' }, { title: 'On', value: 'true' }, { title: 'Off', value: 'false' }]
+}
 const form = ref({})
 const baseline = ref('{}')
 const defaultsBusy = ref(false)
@@ -118,7 +101,7 @@ const defaultsError = ref(null)
 const stored = (key) => settings.value?.defaults?.[key]?.stored
 function readDefaults() {
   const values = {}
-  for (const row of [...NUMBERS, ...TEXTS]) values[row.key] = stored(row.key) == null ? '' : String(stored(row.key))
+  for (const row of [...NUMBERS, ...TEXTS, ...SWITCHES]) values[row.key] = stored(row.key) == null ? '' : String(stored(row.key))
   form.value = values
   baseline.value = JSON.stringify(values)
 }
@@ -126,15 +109,18 @@ const defaultsDirty = computed(() => !!settings.value && JSON.stringify(form.val
 function source(key) {
   const row = settings.value?.defaults?.[key]
   if (!row) return ''
-  if (row.source === 'env') return `${row.env} is exported and wins: ${row.value}`
-  if (row.source === 'default') return `default ${row.default}`
+  const shown = (value) => (row.kind === 'bool' ? (value ? 'on' : 'off') : value)
+  if (row.source === 'env') return `${row.env} is exported and wins: ${shown(row.value)}`
+  if (row.source === 'default') return `default ${shown(row.default)}`
   return ''
 }
 async function saveDefaults() {
   const before = JSON.parse(baseline.value)
   const changes = {}
   for (const [key, value] of Object.entries(form.value)) {
-    if (value !== before[key]) changes[key] = String(value).trim() === '' ? null : String(value).trim()
+    if (value === before[key]) continue
+    if (SWITCH_KEYS.has(key)) changes[key] = value === '' ? null : value === 'true'
+    else changes[key] = String(value).trim() === '' ? null : String(value).trim()
   }
   const submitted = { ...form.value }
   defaultsBusy.value = true
@@ -150,14 +136,14 @@ async function saveDefaults() {
   }
 }
 
-const dirty = computed(() => defaultsDirty.value || !!draft.value || !!editing.value)
+const dirty = computed(() => defaultsDirty.value)
 const saving = computed(() => defaultsBusy.value || peopleBusy.value || switchBusy.value)
 watch([dirty, saving], () => emit('state', { dirty: dirty.value, saving: saving.value }), { immediate: true })
 
 function reset() {
   readDefaults()
-  cancel()
   defaultsError.value = null
+  peopleError.value = null
 }
 defineExpose({ reset, load })
 </script>
@@ -179,67 +165,18 @@ defineExpose({ reset, load })
       </SettingsSection>
 
       <SettingsSection title="People" heading-id="time-settings-people"
-        description="Whose time is tracked, and the Slack and Matrix ids that are them. Only listed ids start a timer.">
+        description="Whose time is tracked. Only listed ids start a timer.">
         <v-select :model-value="settings.default_person.stored || ''" :items="defaultOptions" label="Default person"
           class="time-settings-default mb-3" density="compact" :disabled="peopleBusy"
           :hint="`The control UI, the web chat and lmer-ctl with the shared secret act for them.${
             !settings.default_person.stored && settings.default_person.effective
               ? ` With one person listed it is ${settings.default_person.effective}.` : ''}`"
           persistent-hint @update:model-value="setDefaultPerson" />
-        <v-table density="compact" class="time-settings-people">
-          <thead><tr><th>Key</th><th>Name</th><th>Slack</th><th>Matrix</th><th /></tr></thead>
-          <tbody>
-            <template v-for="person in people" :key="person.key">
-              <tr v-if="editing?.key !== person.key" class="time-person" :data-person="person.key">
-                <td><code>{{ person.key }}</code></td>
-                <td>{{ person.name || person.key }}</td>
-                <td>{{ (person.slack || []).join(', ') }}</td>
-                <td>{{ (person.matrix || []).join(', ') }}</td>
-                <td class="text-end text-no-wrap">
-                  <v-btn :icon="mdiPencilOutline" variant="text" size="small" :aria-label="`edit ${person.key}`"
-                    class="time-person-edit" @click="startEdit(person)" />
-                  <v-btn :icon="mdiDeleteOutline" variant="text" size="small" :aria-label="`remove ${person.key}`"
-                    class="time-person-remove" @click="removing = person.key" />
-                </td>
-              </tr>
-              <tr v-else class="time-person-editing">
-                <td><code>{{ person.key }}</code></td>
-                <td><v-text-field v-model="editing.name" label="Name" density="compact" hide-details /></td>
-                <td><v-combobox v-model="editing.slack" label="Slack user ids" multiple chips closable-chips
-                  density="compact" hide-details class="time-person-slack" /></td>
-                <td><v-combobox v-model="editing.matrix" label="Matrix ids" multiple chips closable-chips
-                  density="compact" hide-details class="time-person-matrix" /></td>
-                <td class="text-end text-no-wrap">
-                  <v-btn variant="text" size="small" @click="cancel">Cancel</v-btn>
-                  <v-btn color="primary" variant="flat" size="small" class="time-person-save" :loading="peopleBusy"
-                    @click="saveEdit">Save</v-btn>
-                </td>
-              </tr>
-            </template>
-            <tr v-if="!people.length"><td colspan="5" class="text-medium-emphasis">Nobody is listed.</td></tr>
-          </tbody>
-        </v-table>
-        <v-alert v-if="removing" type="warning" density="compact" class="time-person-confirm mt-3">
-          Remove {{ removing }}? Their entries stay in the work repo; their ids stop starting time.
-          <template #append>
-            <v-btn variant="text" size="small" @click="removing = null">Keep</v-btn>
-            <v-btn color="error" variant="flat" size="small" class="time-person-remove-confirm" :loading="peopleBusy"
-              @click="remove(removing)">Remove</v-btn>
-          </template>
-        </v-alert>
-        <div v-if="draft" class="time-person-add mt-3">
-          <v-text-field v-model="draft.key" label="Key" hint="Lowercase letters, digits, '.', '_' or '-'; the directory under timesheet.d/."
-            persistent-hint density="compact" class="time-person-key" />
-          <v-text-field v-model="draft.name" label="Name" density="compact" hide-details />
-          <v-combobox v-model="draft.slack" label="Slack user ids" multiple chips closable-chips density="compact" hide-details />
-          <v-combobox v-model="draft.matrix" label="Matrix ids (@user:server)" multiple chips closable-chips
-            density="compact" hide-details />
-          <div class="d-flex ga-2">
-            <v-btn variant="text" @click="cancel">Cancel</v-btn>
-            <v-btn color="primary" variant="flat" class="time-person-add-save" :loading="peopleBusy"
-              :disabled="!draft.key.trim()" @click="saveAdd">Add</v-btn>
-          </div>
-        </div>
+        <p class="time-settings-people-moved text-body-medium mb-0">
+          {{ people.length ? `${people.length} listed${trackedPeople.length < people.length
+            ? `, ${people.length - trackedPeople.length} not tracked` : ''}.` : 'Nobody is listed.' }}
+          Add and edit people, and their Slack and Matrix ids, under People and access.
+        </p>
         <v-alert v-if="peopleError" type="error" density="compact" class="time-people-error mt-3">{{ peopleError }}</v-alert>
         <div v-if="settings.unmapped.length" class="time-unmapped mt-4">
           <h3 class="text-title-small">Not listed yet</h3>
@@ -253,15 +190,10 @@ defineExpose({ reset, load })
               <v-list density="compact">
                 <v-list-item v-for="person in people" :key="person.key" :title="person.name || person.key"
                   :data-person="person.key" @click="addIdentity(person.key, identity)" />
-                <v-list-item title="A new person…" class="time-unmapped-new" @click="startAdd(identity)" />
               </v-list>
             </v-menu>
           </div>
         </div>
-        <template #actions>
-          <v-btn v-if="!draft" variant="tonal" :prepend-icon="mdiAccountPlusOutline" class="time-person-new"
-            @click="startAdd()">Add a person</v-btn>
-        </template>
       </SettingsSection>
 
       <SettingsSection title="Defaults" heading-id="time-settings-defaults"
@@ -275,6 +207,9 @@ defineExpose({ reset, load })
           <v-text-field v-for="row in TEXTS" :key="row.key" v-model="form[row.key]" :label="row.label"
             :data-setting="row.key" :placeholder="settings.defaults[row.key].default" density="compact"
             persistent-hint :hint="source(row.key)" />
+          <v-select v-for="row in SWITCHES" :key="row.key" v-model="form[row.key]" :label="row.label"
+            :data-setting="row.key" :items="switchItems(row.key)" density="compact" persistent-hint
+            :hint="[row.hint, source(row.key)].filter(Boolean).join(' · ')" />
         </div>
         <v-alert v-if="defaultsError" type="error" density="compact" class="time-defaults-error mt-3">{{ defaultsError }}</v-alert>
         <h3 class="text-title-small mt-4">Idle grace by project</h3>
@@ -297,7 +232,6 @@ defineExpose({ reset, load })
 
 <style scoped>
 .time-defaults { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
-.time-person-add { display: grid; gap: 8px; max-width: 560px; }
 .time-unmapped-row { display: flex; align-items: center; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
 .time-settings-problems { margin: 8px 0 0 20px; }
 </style>

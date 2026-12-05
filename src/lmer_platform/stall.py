@@ -17,6 +17,7 @@ import re
 from typing import Optional
 
 from lmer_cli import thread_access
+from lmer_cli.comms import host_label
 
 from . import session_io
 from .store import clamp_text
@@ -84,7 +85,7 @@ def deliver(text: str, threads: list) -> tuple:
     posted, failed = [], []
     for permalink in threads:
         try:
-            thread_access.post_thread(permalink, text, label=LABEL)
+            thread_access.post_thread(permalink, text, label=f"{LABEL} · {host_label()}")
         except Exception as exc:  # noqa: BLE001 - one thread must not cost the others
             failed.append({"thread": permalink, "error": clamp_text(scrub_credentials(str(exc)), 300)})
         else:

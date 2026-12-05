@@ -76,7 +76,8 @@ def test_every_assistant_with_the_api_reads_the_section(monkeypatch, environment
         "the section a session acts on tells it to skip the time instructions"
     )
     for verb in ("lmer-ctl time start", "lmer-ctl time stop", "lmer-ctl time status",
-                 "lmer-ctl time set", "lmer-ctl time auto off", "lmer-ctl time auto on"):
+                 "lmer-ctl time set", "lmer-ctl time auto off", "lmer-ctl time auto on",
+                 "lmer-ctl time away", "lmer-ctl time back"):
         assert verb in section, f"{verb!r} does not reach a session that can run it"
 
 
@@ -126,6 +127,8 @@ def test_the_route_list_names_each_time_verb():
         ("PATCH /api/time/current", "lmer-ctl time set"),
         ("PUT /api/time/auto", "lmer-ctl time auto"),
         ("GET /api/time/entries", "lmer-ctl time entries"),
+        ("POST /api/time/away", "lmer-ctl time away"),
+        ("DELETE /api/time/away", "lmer-ctl time back"),
     ):
         assert f"`{route}` " in prose and verb in prose, f"{route} is not paired with {verb}"
 
@@ -138,6 +141,8 @@ def test_the_route_list_names_each_time_verb():
     "time auto off",
     "time auto on",
     "time start --prompt 7 --field task_id=abc123",
+    "time away --project \"$LMER_WORKSPACE_ID\" --note 'reviewing PRs' --for 1h",
+    "time back",
 ])
 def test_the_command_lines_it_teaches_are_ones_the_cli_accepts(argv):
     """The prose's flags against the real parser, so the two cannot drift."""
@@ -169,3 +174,19 @@ def test_prompts_per_issue_fields_and_a_persons_messages_are_taught():
     assert "A field marked `per_issue` belongs to one issue: never retry it with a recent value, only ask" in prose
     assert "A person's messages to you extend the running entry and never retitle it" in prose
     assert "once time has accrued, a retitle starts a new entry" in prose
+
+
+def test_a_hold_is_one_call_in_the_persons_words_and_names_nobody():
+    """Issue #753, D31: "I am away reviewing PRs for an hour" is one `time away`."""
+    prose = time_prose()
+    assert "\"I am away reviewing PRs for an hour\" is one call" in prose
+    assert "--note 'reviewing PRs' --for 1h" in prose
+    assert "anything over two hours is 2h" in prose
+
+
+def test_a_person_the_operator_keeps_out_of_tracking_is_told_and_nothing_else_is_tried():
+    """#777: the refusal is the answer, and it names the operator as the decider."""
+    prose = time_prose()
+    assert "`time_not_tracked` means the operator keeps this person out of time tracking" in prose
+    assert "the operator turned it off" in prose
+    assert "try nothing else for them: no other time verb, no project time settings, no handler definition" in prose

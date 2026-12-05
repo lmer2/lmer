@@ -8,7 +8,9 @@ refusal of an encrypted room.
 """
 from __future__ import annotations
 
+import itertools
 import json
+import re
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -22,11 +24,11 @@ from lmer_cli import comms, supervisor, targets, thread_access, thread_posts
 from matrix_chat import connector, listener, permalink
 from lmer_cli.connector_delivery import verified_rejection
 from lmer_cli.connector_process import child_environment
-from matrix_chat.client import MatrixClient, MatrixError
+from matrix_chat.client import FOOTER_COLOR, MatrixAccount, MatrixClient, MatrixError
 from matrix_chat.crypto import CryptoError
 from slack_chat import registry
 from tests.conftest import drain_connectors, strip_lmer_env
-from tests.timing_budgets import DRAIN, JOIN
+from tests.timing_budgets import DRAIN, JOIN, stretch
 from tests.test_lmer_signal_cli import _Session
 
 
@@ -82,6 +84,7 @@ class TestPermalink:
         "https://matrix.to/#/!abc:example.org",               # a room, no event
         "https://example.slack.com/archives/C1/p1699999999000000",
         "https://gitlab.example.com/agents/global/-/issues/407",
+        "https://matrix.to/#/!abc:example.org%0A/$evt",     # room ends in a newline
         "not a url", "", None,
     ])
     def test_everything_else_is_not_a_matrix_thread(self, url):
@@ -101,6 +104,39 @@ class TestPermalink:
         """What `lmer-signal thread open` may be given (#429), by the reading a
         permalink already uses — a server name with a port included."""
         assert permalink.is_matrix_room(value) is is_room
+
+    def test_a_room_is_what_the_old_regex_fully_matched(self):
+        """Every string of up to six characters from the alphabet that matters
+        (#710). The old regex's ``$`` also took one trailing newline; the room
+        check refuses it, so the reference is its full match."""
+        old = re.compile(r"[!#][^/\s]+:[^/\s]+")
+        alphabet = "!#:a/ \n"
+        mismatches = [
+            value
+            for size in range(7)
+            for value in map("".join, itertools.product(alphabet, repeat=size))
+            if permalink._is_room(value) is not bool(old.fullmatch(value))
+        ]
+        assert mismatches == []
+        # Whitespace beyond the space: a tab, an em space and a separator
+        # that str.isspace and the regex's \s both count.
+        wide = "!:a\t\u2003\x1c"
+        assert [
+            value
+            for size in range(6)
+            for value in map("".join, itertools.product(wide, repeat=size))
+            if permalink._is_room(value) is not bool(old.fullmatch(value))
+        ] == []
+        assert permalink.is_matrix_room("!a:b:8448") and permalink.is_matrix_room("!:a:b")
+        assert not permalink._is_room("!a:b\n")
+
+    def test_an_adversarial_room_is_refused_in_linear_time(self):
+        """The old regex took about 30 s on this 80k-character value (#710)."""
+        room = "!" + "!:" * 40_000 + " x"
+        started = time.monotonic()
+        assert not permalink.is_matrix_room(room)
+        assert permalink.parse_matrix_permalink(f"https://matrix.to/#/{room}/$evt") is None
+        assert time.monotonic() - started < stretch(1.0)
 
     def test_the_canonical_link_round_trips(self):
         link = permalink.matrix_to_link(ROOM, ROOT)
@@ -222,9 +258,9 @@ class FakeMatrix:
                 "rooms": {"join": {ROOM: {"state": {"events": state}, "timeline": {"events": events}}}}}
 
     def send_thread_text(self, room_id, root, text, *, last_event_id=None, msgtype="m.text",
-                         extra=None):
+                         extra=None, footer=None):
         event_id = f"$bot{len(self.sent)}"
-        self.sent.append((room_id, root, text, msgtype))
+        self.sent.append((room_id, root, thread_posts.signed(text, footer), msgtype))
         self.stamps.append(extra or {})
         return event_id
 
@@ -1142,9 +1178,53 @@ def test_matrix_bot_only_thread_gets_a_notice(rig):
     assert "@lmer help me" not in record.text
 
 
-def test_matrix_uncapped_history_follows_all_pages(monkeypatch):
-    from matrix_chat.client import MatrixAccount, MatrixClient
+def test_a_footer_is_the_last_body_line_and_muted_html(monkeypatch):
+    """#626: plain clients see the "Sent by" line last; HTML clients see it
+    small and grey. The text is escaped, never interpreted as HTML."""
+    client = MatrixClient(MatrixAccount("https://hs.example.org", BOT, "test-token"))
+    sent = []
+    monkeypatch.setattr(client, "send_message", lambda room, content: sent.append(content) or "$e")
+    client.send_thread_text(ROOM, ROOT, "a <b>\nnext", footer="Sent by run · box/1a2b")
+    client.send_thread_text(ROOM, ROOT, "plain")
+    signed, plain = sent
+    assert signed["body"] == "a <b>\nnext\nSent by run · box/1a2b"
+    assert signed["format"] == "org.matrix.custom.html"
+    assert signed["formatted_body"] == (
+        f'a &lt;b&gt;<br>next<br><sub><font data-mx-color="{FOOTER_COLOR}" color="{FOOTER_COLOR}">'
+        "Sent by run · box/1a2b</font></sub>"
+    )
+    assert plain["body"] == "plain" and "formatted_body" not in plain
 
+
+def test_the_html_body_keeps_indentation_and_aligned_columns(monkeypatch):
+    client = MatrixClient(MatrixAccount("https://hs.example.org", BOT, "test-token"))
+    sent = []
+    monkeypatch.setattr(client, "send_message", lambda room, content: sent.append(content) or "$e")
+    client.send_thread_text(ROOM, ROOT, "  indented\na  b\tc", footer="Sent by run")
+    (content,) = sent
+    html_body = content["formatted_body"].split("<br><sub>")[0]
+    assert html_body == "&nbsp;&nbsp;indented<br>a&nbsp;&nbsp;b" + "&nbsp;" * 4 + "c"
+
+
+def test_a_reply_at_the_project_cap_drops_its_html_and_keeps_the_line(monkeypatch):
+    """Review of !490: a 20000-character project reply of indented code, as
+    escaped HTML too, came to about 80 KB encrypted, past the homeserver's
+    64 KiB. Only the HTML is given up; the plain body still ends with the line."""
+    client = MatrixClient(MatrixAccount("https://hs.example.org", BOT, "test-token"))
+    sent = []
+    monkeypatch.setattr(client, "send_message", lambda room, content: sent.append(content) or "$e")
+    line = "        return value  # indented\n"
+    text = (line * (20000 // len(line) + 1))[:20000]
+    client.send_thread_text(ROOM, ROOT, text, footer="Sent by Ratchet · Alpha · box1")
+    client.send_thread_text(ROOM, ROOT, text[:3500], footer="Sent by Ratchet · Alpha · box1")
+    capped, post = sent
+    assert "formatted_body" not in capped and "format" not in capped
+    assert capped["body"] == f"{text}\nSent by Ratchet · Alpha · box1"
+    assert len(json.dumps(capped).encode("utf-8")) < 65536 * 3 // 4
+    assert post["formatted_body"].endswith("Sent by Ratchet · Alpha · box1</font></sub>")
+
+
+def test_matrix_uncapped_history_follows_all_pages(monkeypatch):
     client = MatrixClient(MatrixAccount("https://hs.example.org", BOT, "test-token"))
     calls = []
 
@@ -1197,8 +1277,6 @@ class _Homeserver:
 ], ids=["unreachable", "429-timed", "429-untimed", "429-nonsense", "503", "404", "no-room", "unreadable"])
 def test_only_a_transport_failure_is_worth_retrying(monkeypatch, reply, transient, retry_after):
     """A definite answer without a status (no room, unreadable) is not transient."""
-    from matrix_chat.client import MatrixAccount, MatrixClient
-
     monkeypatch.setattr("matrix_chat.client.time.sleep", lambda seconds: None)
     client = MatrixClient(MatrixAccount("https://hs.example.org", BOT, "test-token"), session=_Homeserver(reply))
     with pytest.raises(MatrixError) as caught:
@@ -1208,8 +1286,6 @@ def test_only_a_transport_failure_is_worth_retrying(monkeypatch, reply, transien
 
 @pytest.mark.parametrize("pause, slept", [(True, [2.5]), (False, [])])
 def test_a_429_pauses_before_raising_unless_the_caller_waits_elsewhere(monkeypatch, pause, slept):
-    from matrix_chat.client import MatrixAccount, MatrixClient
-
     sleeps = []
     monkeypatch.setattr("matrix_chat.client.time.sleep", sleeps.append)
     client = MatrixClient(

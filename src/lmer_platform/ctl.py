@@ -59,7 +59,7 @@ The fleet this orchestrator tracks::
 
     runs candidates                 GET  /api/runs/candidates
     runs adopt KEY                  POST /api/runs/adopt
-    runs forget KEY                 POST /api/runs/forget
+    runs forget KEY|--session ID    POST /api/runs/forget, or /api/sessions/ID/forget
     runs meta get KEY               GET  /api/runs/meta
     runs meta set KEY               POST /api/runs/meta
     runs mute KEY|--session ID      POST /api/runs/mute, or /api/sessions/ID/mute
@@ -76,6 +76,10 @@ The assistant's own state::
     handoff get                     GET  /api/assistant/handoff
     handoff set TEXT                POST /api/assistant/handoff
     pending take                    POST /api/assistant/pending
+    task list                       GET  /api/assistant/tasks
+    task add TITLE                  POST /api/assistant/tasks
+    task update ID                  PATCH /api/assistant/tasks/{id}
+    task done ID                    DELETE /api/assistant/tasks/{id}
     rotate                          POST /api/assistant/handoff, then
                                     POST /api/assistant/rotate
 
@@ -147,8 +151,8 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 from urllib.parse import quote
 
-from lmer_cli import routing_receipts, runref
-from lmer_cli.comms import SUPERVISOR_AUTHORITY_LEVELS, assistant_display_name
+from lmer_cli import routing_receipts, runref, supervisor_scopes
+from lmer_cli.comms import assistant_display_name
 from lmer_cli.harness import EFFORT_LEVELS
 
 from lmer_platform.client import (
@@ -203,9 +207,21 @@ UID_RE = re.compile(r"^[0-9a-f]{32}\Z")
 SPAWN_WAIT_SECONDS = 30.0
 SPAWN_ATTEMPTS = 4
 SPAWN_MIN_PAUSE_SECONDS = 1.0
-#: The ``detail.code`` of the only 503 ``spawn`` resends, spelled here for the
+#: The ``detail.code`` of the 503 ``spawn`` resends, spelled here for the
 #: same reason and pinned against :data:`lmer_platform.api.THREAD_CHECK_RATE_LIMITED`.
 THREAD_CHECK_RATE_LIMITED = "thread_check_rate_limited"
+#: The ``detail.code`` of the 503 any change is resent on: the project
+#: operation was busy, so nothing was applied (#744). Pinned against
+#: :class:`lmer_platform.projects.OperationBusy`.
+PROJECT_OPERATION_BUSY = "project_operation_busy"
+#: Calls made for one change while the daemon answers it busy. Counted in
+#: calls, not seconds: each busy answer comes only after the daemon's own
+#: bounded wait (``projects.ROUTE_OPERATION_WAIT_SECONDS``), so a budget in
+#: seconds the size of :data:`SPAWN_WAIT_SECONDS` would never fit a resend.
+BUSY_ATTEMPTS = 4
+#: The kinds ``task add|update --kind`` accepts, spelled here for the same
+#: reason and pinned against :data:`lmer_platform.operator_tasks.KINDS`.
+TASK_KINDS = ("merge", "retest", "credential", "switch", "decision", "other")
 
 #: Every failure this CLI reports, whether the daemon refused the request or was
 #: never reached. Argparse's own usage errors still exit 2, as they do everywhere.
@@ -324,11 +340,11 @@ _clock = time.monotonic
 _sleep = time.sleep
 
 
-def _retry_after(response: Any) -> Optional[float]:
-    """The seconds a rate-limited launch asks to wait, or ``None`` to report it as is.
+def _retry_after(response: Any, codes: tuple) -> Optional[tuple]:
+    """``(code, seconds)`` a refused call asks to wait before it is resent, or ``None`` to report it as is.
 
-    Only a 503 whose ``detail`` is :data:`THREAD_CHECK_RATE_LIMITED` and
-    ``retryable``: the same route also answers the daemon's ``state_busy`` 503,
+    Only a 503 whose ``detail`` code is one of *codes*, and ``retryable``: a
+    route also answers the daemon's ``state_busy`` 503,
     with ``Retry-After`` too, after a launch may already have happened, and
     sending that again could start a second session. Only the delta-seconds
     form: the daemon sends nothing else, and a reply without a number in it is a
@@ -338,28 +354,30 @@ def _retry_after(response: Any) -> Optional[float]:
         return None
     detail = _payload(response.text)
     detail = detail.get("detail") if isinstance(detail, dict) else None
-    if not isinstance(detail, dict) or detail.get("code") != THREAD_CHECK_RATE_LIMITED \
+    if not isinstance(detail, dict) \
+            or detail.get("code") not in codes \
             or detail.get("retryable") is not True:
         return None
     try:
         seconds = float(response.headers.get("retry-after", ""))
     except ValueError:
         return None
-    return seconds if seconds >= 0 else None
+    return (detail["code"], seconds) if seconds >= 0 else None
 
 
-def _resending_rate_limited(send) -> tuple:
-    """``send()``, made again while the daemon answers a rate-limited launch.
+def _resending_rate_limited(send, codes: tuple) -> tuple:
+    """``send()``, made again while the daemon answers a 503 whose code is in *codes* (:func:`_retry_after`).
 
     The daemon answers a launch that way when the chat transport rate limited
-    the check on who holds a thread target, and it waits nowhere itself: the
-    route runs inside the project operation, which every other change waits on.
-    So the wait is here, in the caller, and each resend is a fresh request whose
-    checks all run again.
+    the check on who holds a thread target, and any change when the project
+    operation stayed busy past its bound. It waits nowhere itself: the wait is
+    here, in the caller, and each resend is a fresh request whose checks all
+    run again.
 
-    Waits at least :data:`SPAWN_MIN_PAUSE_SECONDS`, makes at most
-    :data:`SPAWN_ATTEMPTS` calls, and starts none once
-    :data:`SPAWN_WAIT_SECONDS` have passed or would pass during the wait.
+    Waits at least :data:`SPAWN_MIN_PAUSE_SECONDS`. A rate-limited launch
+    makes at most :data:`SPAWN_ATTEMPTS` calls and starts none once
+    :data:`SPAWN_WAIT_SECONDS` have passed or would pass during the wait; a
+    busy change makes at most :data:`BUSY_ATTEMPTS` calls.
     Returns the last reply, the number of calls and the seconds they took.
     """
     started = _clock()
@@ -367,11 +385,15 @@ def _resending_rate_limited(send) -> tuple:
     while True:
         response = send()
         attempts += 1
-        pause = _retry_after(response)
-        if pause is None or attempts >= SPAWN_ATTEMPTS:
+        refusal = _retry_after(response, codes)
+        if refusal is None:
             break
+        code, pause = refusal
         pause = max(SPAWN_MIN_PAUSE_SECONDS, pause)
-        if _clock() - started + pause >= SPAWN_WAIT_SECONDS:
+        if code == PROJECT_OPERATION_BUSY:
+            if attempts >= BUSY_ATTEMPTS:
+                break
+        elif attempts >= SPAWN_ATTEMPTS or _clock() - started + pause >= SPAWN_WAIT_SECONDS:
             break
         _sleep(pause)
     return response, attempts, _clock() - started
@@ -470,7 +492,7 @@ def _call_spawn(args) -> Call:
     body = {"taskdef": args.taskdef, "target": args.target}
     body.update(_given(args, (
         "repo_url", "preset", "agents", "harness", "model", "effort", "ports", "slot",
-        "title", "description", "targets", "supervisor_authority",
+        "title", "description", "targets", "supervisor_authority", "supervisor_scopes",
     )))
     if args.references:
         body["references"] = [_reference_of(spec) for spec in args.references]
@@ -494,6 +516,8 @@ def _call_send(args) -> Call:
     """Send on the bus; the server assigns worker or peer UL provenance."""
     text = _text(args.text)
     if args.no_newline:
+        if getattr(args, "scope", None) is not None:
+            raise CtlError("--scope stamps a message; raw keystrokes (--no-newline) carry none")
         return Call(
             "POST",
             f"/api/sessions/{args.session}/input",
@@ -508,7 +532,7 @@ def _call_send(args) -> Call:
     return Call(
         "POST",
         f"/api/sessions/{args.session}/comms",
-        body={"kind": "message", "text": text, **_given(args, ("ref", "generation"))},
+        body={"kind": "message", "text": text, **_given(args, ("ref", "generation", "scope"))},
     )
 
 
@@ -618,7 +642,7 @@ def _call_threads_connect(args) -> Call:
     return Call(
         "POST",
         f"/api/sessions/{args.session}/threads",
-        body={"permalink": _text(args.permalink)},
+        body={"permalink": _text(args.permalink), **({"open": True} if getattr(args, "open", False) else {})},
     )
 
 
@@ -687,7 +711,7 @@ def _call_runs_adopt(args) -> Call:
 
 
 def _call_runs_forget(args) -> Call:
-    return Call("POST", "/api/runs/forget", body=_run_fields(args.key))
+    return _run_or_session_call(args, "forget")
 
 
 def _call_runs_answer(args) -> Call:
@@ -723,9 +747,9 @@ def _call_runs_meta_set(args) -> Call:
     return Call("POST", "/api/runs/meta", body=body)
 
 
-def _mute_call(args, verb: str) -> Call:
-    """A run key mutes by run; ``--session`` by the session's own path, which
-    the daemon scopes to that session's project."""
+def _run_or_session_call(args, verb: str) -> Call:
+    """A run key acts on the run; ``--session`` on the session's own path, which
+    the daemon scopes to that session's project (mute, unmute, forget)."""
     if (args.key is None) == (args.session is None) or args.session == "":
         raise CtlError("name exactly one of: a run KEY, or --session ID")
     if args.session is not None:
@@ -734,11 +758,11 @@ def _mute_call(args, verb: str) -> Call:
 
 
 def _call_runs_mute(args) -> Call:
-    return _mute_call(args, "mute")
+    return _run_or_session_call(args, "mute")
 
 
 def _call_runs_unmute(args) -> Call:
-    return _mute_call(args, "unmute")
+    return _run_or_session_call(args, "unmute")
 
 
 def _call_runs_relations(args) -> Call:
@@ -786,6 +810,31 @@ def _call_pending_take(args) -> Call:
     return Call("POST", "/api/assistant/pending", body={})
 
 
+def _task_fields(args) -> dict:
+    body = _given(args, ("kind", "state", "run"))
+    if args.description_file is not None:
+        try:
+            body["description"] = Path(args.description_file).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise CtlError(f"cannot read the description ({exc})")
+    elif args.description is not None:
+        body["description"] = _text(args.description)
+    return body
+
+
+def _call_task(args) -> Call:
+    if args.task_action == "add":
+        return Call("POST", "/api/assistant/tasks", body={"title": args.title, **_task_fields(args)})
+    if args.task_action == "update":
+        body = _task_fields(args)
+        if args.title is not None:
+            body["title"] = args.title
+        return Call("PATCH", f"/api/assistant/tasks/{quote(args.id, safe='')}", body=body)
+    if args.task_action == "done":
+        return Call("DELETE", f"/api/assistant/tasks/{quote(args.id, safe='')}")
+    return Call("GET", "/api/assistant/tasks")
+
+
 def _field_values(pairs: Optional[Sequence[str]]) -> Optional[dict]:
     """``--field key=value`` flags as the ``fields`` object; split at the first ``=``."""
     if not pairs:
@@ -815,6 +864,23 @@ def _call_time_start(args) -> Call:
 
 def _call_time_stop(args) -> Call:
     return Call("POST", "/api/time/stop", body=_given(args, ("project", "record")))
+
+
+#: ``--for`` spellings -> minutes, the lengths a hold may have (issue #753, D31).
+_HOLD_LENGTHS = {"15m": 15, "30m": 30, "1h": 60, "2h": 120}
+
+
+def _call_time_away(args) -> Call:
+    body = {"note": args.note, "minutes": _HOLD_LENGTHS[args.length],
+            **_given(args, ("project", "client", "title", "record"))}
+    fields = _field_values(args.fields)
+    if fields is not None:
+        body["fields"] = fields
+    return Call("POST", "/api/time/away", body=body)
+
+
+def _call_time_back(args) -> Call:
+    return Call("DELETE", "/api/time/away", body=_given(args, ("project", "record")))
 
 
 def _call_time_set(args) -> Call:
@@ -851,6 +917,8 @@ def _person_body(args) -> dict:
             body[transport] = []
         elif ids is not None:
             body[transport] = ids
+    if args.track_time is not None:
+        body["track_time"] = args.track_time
     return body
 
 
@@ -863,7 +931,8 @@ def _call_time_person_set(args) -> Call:
     if args.add:
         body["add"] = args.add
     if not body:
-        raise CtlError("time person set needs --name, --slack, --matrix, --add or a --clear-* flag")
+        raise CtlError("time person set needs --name, --slack, --matrix, --add, --track, --no-track "
+                       "or a --clear-* flag")
     return Call("PATCH", f"/api/time/people/{quote(args.key, safe='')}", body=body)
 
 
@@ -875,6 +944,8 @@ def _call_time_defaults_set(args) -> Call:
     body = {key: getattr(args, key) for key in _TIME_DEFAULT_KEYS if getattr(args, key) is not None}
     if args.tracking is not None:
         body["tracking"] = args.tracking == "on"
+    if args.count_actions is not None:
+        body["count_actions"] = args.count_actions == "on"
     if not body:
         raise CtlError("time defaults set needs at least one setting to change")
     return Call("PATCH", "/api/time/defaults", body=body)
@@ -1121,12 +1192,18 @@ def create_parser() -> argparse.ArgumentParser:
         help="The run's label in the fleet view, in the operator's words.",
     )
     spawn.add_argument("--description", help="A longer note about the run.")
-    spawn.add_argument(
-        "--supervisor-authority", dest="supervisor_authority", choices=SUPERVISOR_AUTHORITY_LEVELS,
+    delegation = spawn.add_mutually_exclusive_group()
+    delegation.add_argument(
+        "--supervisor-scopes", dest="supervisor_scopes", metavar="SCOPES",
         help=(
-            "This run's delegation to the assistant, instead of the project's setting. "
+            "This run's delegation to the assistant, instead of the project's setting: "
+            "a comma list of answer, confirm, steer, scope, lifecycle ('' for none). "
             "The assistant's own credential may only narrow it."
         ),
+    )
+    delegation.add_argument(
+        "--supervisor-authority", dest="supervisor_authority", choices=supervisor_scopes.LEGACY_LEVELS,
+        help="Deprecated alias of --supervisor-scopes: a #594 level, read as its scopes.",
     )
     spawn.set_defaults(call=_call_spawn)
 
@@ -1142,6 +1219,14 @@ def create_parser() -> argparse.ArgumentParser:
     send.add_argument("session", help="Session id.")
     send.add_argument("--ref", help="Stable peer-send reference; reuse only for an identical retry. Required across projects.")
     send.add_argument("--generation", type=int, help="Expected peer UL generation; stale addresses are refused, never retargeted.")
+    send.add_argument(
+        "--scope", metavar="SCOPES",
+        help=(
+            "What this message asks the worker to accept on the operator's behalf: a comma list of "
+            "answer, confirm, steer, scope, lifecycle. Each must be granted, or the send is refused. "
+            "Without it the message is informational and approves nothing."
+        ),
+    )
     _add_text(send, "What to say.")
     send.add_argument(
         "--no-newline",
@@ -1331,6 +1416,10 @@ def create_parser() -> argparse.ArgumentParser:
     )
     threads_connect.add_argument("session", help="Session id.")
     threads_connect.add_argument("permalink", help="Thread permalink.")
+    threads_connect.add_argument(
+        "--open", action="store_true",
+        help="Once grants decide, also relay posts from people without a grant, stamped authority=none.",
+    )
     threads_connect.set_defaults(call=_call_threads_connect)
     threads_open = threads_sub.add_parser(
         "open",
@@ -1466,6 +1555,37 @@ def create_parser() -> argparse.ArgumentParser:
     )
     take.set_defaults(call=_call_pending_take)
 
+    task = sub.add_parser(
+        "task",
+        help=(
+            "The operator task list: things the operator needs to do that block "
+            "nothing (/api/assistant/tasks). Clearing one tells you via a digest."
+        ),
+    )
+    task_verbs = task.add_subparsers(dest="task_action", metavar="SUBCOMMAND")
+    task_list = task_verbs.add_parser("list", help="The open tasks, merge-ready first (GET /api/assistant/tasks).")
+    task_list.set_defaults(call=_call_task)
+    task_add = task_verbs.add_parser("add", help="File a task (POST /api/assistant/tasks).")
+    task_add.add_argument("title", help="One line, at most 120 characters.")
+    task_update = task_verbs.add_parser("update", help="Change a task (PATCH /api/assistant/tasks/{id}).")
+    task_update.add_argument("id", help="Task id from task list (t-…).")
+    task_update.add_argument("--title", help="A new title.")
+    for verb in (task_add, task_update):
+        verb.add_argument("--kind", choices=TASK_KINDS)
+        verb.add_argument("--state", help="One line of current status, e.g. 'reviewed · green · no threads open'.")
+        verb.add_argument("--run", help="The run key the task is for; the operator's time on it is credited "
+                                        "there. It is stored and shown as the run's canonical key; a run the "
+                                        "project does not track is refused (400). Empty clears it on update.")
+        source = verb.add_mutually_exclusive_group()
+        source.add_argument("--description", help="Markdown body; '-' reads stdin.")
+        source.add_argument("--description-file", help="Read the markdown body from this file.")
+        verb.set_defaults(call=_call_task)
+    task_done = task_verbs.add_parser(
+        "done", help="Withdraw a task you filed once it no longer applies (DELETE /api/assistant/tasks/{id}).",
+    )
+    task_done.add_argument("id", help="Task id from task list (t-…).")
+    task_done.set_defaults(call=_call_task)
+
     # The only verb carrying a `description` as well as a `help`: argparse shows
     # `help` in the parent's listing and `description` in `rotate --help`, and the
     # fact that the call does not return has to reach whichever one an agent read.
@@ -1544,11 +1664,20 @@ def _add_runs(sub) -> None:
     forget = runs_sub.add_parser(
         "forget",
         help=(
-            "Stop tracking a run. Its work-repo state is untouched "
-            "(POST /api/runs/forget)."
+            "Stop tracking a run and hide its dead sessions' cards; the registry "
+            "entries and work-repo state are untouched (POST /api/runs/forget, "
+            "or /api/sessions/ID/forget)."
         ),
     )
-    _add_run_key(forget)
+    forget.add_argument(
+        "key", nargs="?",
+        help="A run, as host/project/<slug|uid>. Omit it with --session.",
+    )
+    forget.add_argument(
+        "--session",
+        help="A session id, for a card whose host and project show as a dash "
+             "(a session that never named a run).",
+    )
     forget.set_defaults(call=_call_runs_forget)
 
     answer = runs_sub.add_parser(
@@ -1731,6 +1860,30 @@ def _add_time(sub) -> None:
     stop.add_argument("--record", help=record_help)
     stop.set_defaults(call=_call_time_stop)
 
+    away = time_sub.add_parser(
+        "away",
+        help=("Hold their running entry while they work away from lmer, so it does not go idle "
+              "and no new one starts; with nothing running it starts one held "
+              "(POST /api/time/away)."),
+    )
+    away.add_argument("--note", required=True, help="What they are doing, e.g. 'reviewing PRs'.")
+    away.add_argument("--for", dest="length", required=True, choices=tuple(_HOLD_LENGTHS),
+                      help="How long at most; the time counts up to it, and the idle grace runs from there.")
+    away.add_argument("--project", help="The project, needed when nothing is running.")
+    away.add_argument("--client", help="When nothing is running: the new entry's client label.")
+    away.add_argument("--title", help="When nothing is running: the new entry's title.")
+    away.add_argument("--field", dest="fields", action="append", metavar="KEY=VALUE",
+                      help="When nothing is running: a handler field; repeatable.")
+    away.add_argument("--record", help=record_help)
+    away.set_defaults(call=_call_time_away)
+
+    back = time_sub.add_parser(
+        "back", help="End their hold now; the entry carries on (DELETE /api/time/away).",
+    )
+    back.add_argument("--project", help="Only if the running timer is on this project.")
+    back.add_argument("--record", help=record_help)
+    back.set_defaults(call=_call_time_back)
+
     set_p = time_sub.add_parser(
         "set",
         help=(
@@ -1798,6 +1951,13 @@ def _add_time(sub) -> None:
                             help="A Slack user id (repeatable; replaces the list).")
         parser.add_argument("--matrix", action="append", metavar="MXID",
                             help="A Matrix id, @user:server (repeatable; replaces the list).")
+        tracking = parser.add_mutually_exclusive_group()
+        tracking.add_argument("--track", dest="track_time", action="store_const", const=True, default=None,
+                              help="Track this person's time." + (
+                                  " A new person is not tracked unless this is given (the first one is)."
+                                  if action == "add" else ""))
+        tracking.add_argument("--no-track", dest="track_time", action="store_const", const=False,
+                              help="Keep this person out of time tracking on this platform.")
         if action == "set":
             parser.add_argument("--add", action="append", metavar="IDENTITY",
                                 help="Add slack:<id> or matrix:<mxid>, moving it from whoever had it.")
@@ -1817,6 +1977,8 @@ def _add_time(sub) -> None:
     defaults_sub = defaults.add_subparsers(dest="defaults_action", metavar="ACTION")
     defaults_set = defaults_sub.add_parser("set", help="Change them; an empty value clears one.")
     defaults_set.add_argument("--tracking", choices=("on", "off"), help="The time_tracking switch.")
+    defaults_set.add_argument("--count-actions", choices=("on", "off"),
+                              help="Whether actions in the control UI count as activity, besides messages.")
     defaults_set.add_argument("--default-person", metavar="KEY",
                               help="The person the operator credential acts for.")
     for flag, unit in (("idle-grace-minutes", "minutes"), ("min-entry-seconds", "seconds"),
@@ -1903,8 +2065,11 @@ def main(argv: Optional[Sequence[str]] = None, *, transport=None) -> int:
                     **({"headers": headers} if headers else {}),
                 )
             extra = None
-            if call.method == "POST" and call.path == "/api/sessions":
-                response, attempts, elapsed = _resending_rate_limited(send)
+            if call.method != "GET":
+                codes = (PROJECT_OPERATION_BUSY,)
+                if call.method == "POST" and call.path == "/api/sessions":
+                    codes += (THREAD_CHECK_RATE_LIMITED,)
+                response, attempts, elapsed = _resending_rate_limited(send, codes)
                 if attempts > 1:
                     extra = {"attempts": attempts, "elapsed_seconds": round(elapsed, 1)}
             else:

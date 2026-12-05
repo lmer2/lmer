@@ -1008,7 +1008,7 @@ def test_the_session_card_says_how_long_the_harness_has_been_quiet():
     assert "{{ idle }}" in overview, (
         "the session card does not say how long the harness has been quiet"
     )
-    element = re.search(r'<div\b[^>]*v-if="idle"[^>]*>\{\{ idle \}\}</div>', overview, re.S)
+    element = re.search(r'<div\b[^>]*v-if="showIdle"[^>]*>\{\{ idle \}\}</div>', overview, re.S)
     assert element, (
         "the idle reading is not one element rendering the whole label, so a word "
         "spelled in the template can outlive the value beside it"
@@ -1018,6 +1018,10 @@ def test_the_session_card_says_how_long_the_harness_has_been_quiet():
             f"the idle reading lost {quiet}, so it reads as loudly as the state"
         )
     assert "<v-chip" not in element.group(0), "the idle reading became a chip"
+    assert "chipBlind.value" in _read(RUN_DETAIL), (
+        "the idle reading is shown beside a chip that names a state, so the card "
+        "has two idle measurements"
+    )
     assert "last_output_at" in element.group(0), (
         "there is no way to see what the reading was measured against"
     )

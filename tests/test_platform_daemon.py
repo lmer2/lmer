@@ -138,7 +138,7 @@ def test_status_shows_attention_rows(platform_root, capsys, monkeypatch):
             "config": {"base_url": "http://127.0.0.1:8600", "work_repo_url": None},
             "mirror": {"present": True, "healthy": True,
                        "last_pull_at": "2026-07-26T12:00:00Z", "last_error": None},
-            "totals": {"runs": 1, "live": 0, "attention": 1},
+            "totals": {"runs": 1, "live": 0, "attention": 1, "waiting": 1},
             "counts": {"waiting_on_you": 1},
             "attention": [{
                 "label": "lmer-orchestrator",
@@ -155,13 +155,40 @@ def test_status_shows_attention_rows(platform_root, capsys, monkeypatch):
     assert "⚠️  lmer-orchestrator [question] which approach?" in out
 
 
+def test_status_counts_only_what_waits_on_the_operator_as_need_you(
+    platform_root, capsys, monkeypatch,
+):
+    """#755: a stalled run is listed with its reason but is not "need you"."""
+    def fake_state(config, *, force_pull=False):
+        return {
+            "config": {"base_url": "http://127.0.0.1:8600", "work_repo_url": None},
+            "mirror": {"present": True, "healthy": True,
+                       "last_pull_at": "2026-07-26T12:00:00Z", "last_error": None},
+            "totals": {"runs": 2, "live": 2, "attention": 2, "waiting": 1},
+            "counts": {"running": 2},
+            "attention": [
+                {"label": "asks", "attention": {"reason": "live_question", "note": "A or B?",
+                                                "waits_on_operator": True}},
+                {"label": "quiet", "attention": {"reason": "stalled", "note": "no output for 61m",
+                                                 "waits_on_operator": False}},
+            ],
+        }
+
+    monkeypatch.setattr(daemon, "build_state", fake_state)
+    daemon.main(["status"])
+    out = capsys.readouterr().out
+
+    assert "runs           : 2 (2 live, 1 need you)" in out
+    assert "⚠️  quiet [stalled] no output for 61m" in out
+
+
 def test_status_flags_a_stale_mirror(platform_root, capsys, monkeypatch):
     def fake_state(config, *, force_pull=False):
         return {
             "config": {"base_url": "http://127.0.0.1:8600", "work_repo_url": "u"},
             "mirror": {"present": True, "healthy": False, "last_pull_at": None,
                        "last_error": "fetch failed: unreachable"},
-            "totals": {"runs": 0, "live": 0, "attention": 0},
+            "totals": {"runs": 0, "live": 0, "attention": 0, "waiting": 0},
             "counts": {},
             "attention": [],
         }
@@ -194,7 +221,7 @@ def test_rescan_succeeds_against_a_healthy_mirror(platform_root, capsys, monkeyp
         lambda config, force_pull=False: {
             "config": {"base_url": "http://127.0.0.1:8600", "work_repo_url": "u"},
             "mirror": healthy.to_dict(),
-            "totals": {"runs": 2, "live": 1, "attention": 0},
+            "totals": {"runs": 2, "live": 1, "attention": 0, "waiting": 0},
             "counts": {"running": 1, "complete": 1},
             "attention": [],
         },
@@ -1005,3 +1032,16 @@ def test_main_loads_env_files_before_dispatch(tmp_path, monkeypatch, platform_ro
     )
     daemon.main(["status"])
     assert seen["port"] == 9123
+
+
+def test_arg_parser_exposes_container_flag():
+    parser = daemon.build_arg_parser()
+    top = parser.parse_args(["--container"])
+    assert top.container is True
+    sub = parser.parse_args(["run", "--container"])
+    assert sub.container is True
+
+
+def test_double_dash_stops_container_mode_detection():
+    assert daemon._container_mode_requested(["--container", "--", "status"]) is True
+    assert daemon._container_mode_requested(["--", "--container"]) is False

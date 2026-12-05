@@ -8,6 +8,7 @@ record.
 """
 
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,38 @@ def test_a_fresh_launch_uid_is_the_record_it_opens(session_tree, tmp_path):
     assert captured["writer_uid"] == uid
     assert captured["record"].name == uid
     assert Path(captured["record"]).is_dir()
+
+
+def _checkout_state(path):
+    """HEAD and worktree status of *path* if it is a git checkout, else None."""
+    if not (path / ".git").exists():
+        return None
+    git = ["git", "-C", str(path)]
+    return (
+        subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout,
+        subprocess.run([*git, "status", "--porcelain"], capture_output=True, text=True).stdout,
+    )
+
+
+def test_a_session_mr_target_never_reaches_the_real_workspace(
+    session_tree, tmp_path, monkeypatch
+):
+    """#643: run inside an MR session (GITLAB_MR_ID set), the launch path used to
+    check out mr-<id> in the real /workspace — the developer's own checkout —
+    and then fail on the old tree's sources.py. The helper must not carry the
+    session's MR target into main(), and main() must not touch the checkout."""
+    monkeypatch.setenv("GITLAB_MR_ID", "424242")
+    workspace = Path("/workspace")
+    before = _checkout_state(workspace)
+
+    captured = _run_container_session_start(
+        _container_env(session_tree, LMER_LAUNCH_UID="d" * 32),
+        tmp_path / "markers",
+    )
+
+    assert captured["main_rc"] == 0
+    assert captured["mr_checkouts"] == [], "main() reached for an MR checkout"
+    assert _checkout_state(workspace) == before
 
 
 def test_start_launch_consumes_the_launch_uid_once(session_tree, monkeypatch):

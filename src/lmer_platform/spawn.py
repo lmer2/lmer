@@ -164,7 +164,7 @@ from work_repo.utils import (
     classify_target, is_work_item, repository_of, sanitize_task_target,
 )
 from lmer_schema.manifest import ManifestError, load_manifest
-from lmer_cli.env_sources import env_with_overrides
+from lmer_cli.env_sources import current_env_value, env_with_overrides
 from lmer_cli.harness import (
     CODEX_SEED_ERROR_ENV, EFFORT_LEVELS, HARNESSES, REASONING_EFFORT_ENV, known_harnesses,
 )
@@ -176,6 +176,8 @@ from lmer_cli.mounts import (
     MOUNT_LINKS_ENV,
     format_mount_links,
 )
+from lmer_cli.push_allow import PUSH_ALLOW_WARNING_ENV, check_spawn_push_allow
+from lmer_cli.runtime import default_env_file_candidates
 from lmer_cli.resolve import is_likely_url
 from lmer_cli.supervisor import (
     CONTAINER_SESSION_LOG_DIR,
@@ -183,6 +185,7 @@ from lmer_cli.supervisor import (
     SESSION_LOG_NAME,
     _pick_port,
 )
+from lmer_cli import supervisor_scopes
 from lmer_cli.service import ServiceError
 from lmer_cli.targets import partition_targets
 from lmer_cli.user_harnesses import CONTAINER_HARNESSES_DIR
@@ -210,7 +213,7 @@ from . import mute
 logger = logging.getLogger("lmer_platform.spawn")
 
 __all__ = [
-    "SpawnError", "CapacityError", "RunAlreadyLive", "SlotOccupied", "ThreadHeld",
+    "SpawnError", "CapacityError", "RunLimitReached", "RunAlreadyLive", "SlotOccupied", "ThreadHeld",
     "live_session_for_run", "concurrent_sessions_note", "schema_two",
     "LAUNCH_UID_FLAG",
     "SpawnRequest", "SpawnResult", "ANSWER_FLAG", "SESSION_FLAG",
@@ -363,6 +366,11 @@ REPO_URL_FLAG = "--repo-url"
 #: removed: see :func:`spawn_session`.
 NO_REPO_ENV = "LMER_NO_REPO"
 
+#: The CLI flag that lets a push-delivering task launch against a repository
+#: the push allow list does not cover (#196); emitted from
+#: :attr:`SpawnRequest.allow_unlisted_push`.
+ALLOW_UNLISTED_PUSH_FLAG = "--allow-unlisted-push"
+
 #: ``lmer`` flags the platform reserves for itself, refused in ``extra_args``,
 #: which arrives verbatim from the ``POST /api/sessions`` body — reachable input
 #: rather than a caller mistake, hence a refusal rather than a note in the docs.
@@ -464,6 +472,12 @@ _RESERVED_ARGS = (
     # Emitted from ``repo_url`` and recorded as the run's repo; a second spelling
     # would clone something the entry does not name.
     REPO_URL_FLAG,
+    # Emitted from ``SpawnRequest.allow_unlisted_push`` (#196). The platform
+    # runs the spawn-time push allow-list check itself, before the child
+    # exists, from that typed field: a spelling in extra_args would reach the
+    # child's check while the platform's own refused or warned on a different
+    # premise, and the override would be one nobody's request body shows.
+    ALLOW_UNLISTED_PUSH_FLAG,
 )
 
 
@@ -473,6 +487,18 @@ class SpawnError(RuntimeError):
 
 class CapacityError(SpawnError):
     """Raised when the concurrency cap would be exceeded."""
+
+
+class RunLimitReached(CapacityError):
+    """The person whose request this start serves is at a run limit (#764).
+
+    A :class:`CapacityError`, so every start route answers it 429; *refusal* is
+    the structured body :func:`lmer_platform.run_limits.refusal` built.
+    """
+
+    def __init__(self, refusal: dict) -> None:
+        super().__init__(refusal["message"])
+        self.refusal = refusal
 
 
 class RunAlreadyLive(SpawnError):
@@ -808,10 +834,14 @@ class SpawnRequest:
     #: reach no launch argument — the run is told about them once its bus is up.
     references: Optional[list] = None
     workspace_id: Optional[str] = None
-    #: A per-spawn ``supervisor_authority`` override (issue #594). *capped* is
-    #: set when the caller is not the operator: then it may only narrow.
-    supervisor_authority: Optional[str] = None
+    #: A per-spawn ``supervisor_authority`` override (issue #594): a scope set
+    #: or a #594 level name (#603). *capped* is set when the caller is not the
+    #: operator: then it may only narrow.
+    supervisor_authority: object = None
     supervisor_authority_capped: bool = True
+    #: Explicit opt-in allowing a push-delivering task to launch even when
+    #: ``LMER_PUSH_ALLOW_LIST`` / taskdef ``push_allow`` do not authorize it (#196).
+    allow_unlisted_push: bool = False
     #: The muted run this launch continues (#458), as ``(host, project, key
     #: segment)``: a schema-2 resume or answer founds a new uid-keyed run, and the
     #: operator's mute must hold on it from its first record. Like ``answer``, no
@@ -907,6 +937,11 @@ class SpawnRequest:
                     f"{request.source_session_id!r}"
                 )
             _reject_unsafe_session_id(request.source_session_id)
+        if not isinstance(request.allow_unlisted_push, bool):
+            raise SpawnError(
+                "allow_unlisted_push must be true or false, got "
+                f"{request.allow_unlisted_push!r}"
+            )
         if request.allow_unsigned_source is not None:
             if request.allow_unsigned_source != request.source_session_id:
                 raise SpawnError(
@@ -2840,6 +2875,22 @@ def _clone_url_without_secrets(url: str) -> Optional[str]:
     return None if url_has_embedded_credential(url) else url
 
 
+def _push_allow_notice(push_check) -> str:
+    """The spawn-time push allow-list notice the child should carry, or ``""``.
+
+    Mirrors ``lmer_cli.cli._apply_spawn_push_check``: an uncovered target warns
+    for a push-delivering task or a configured list; a covered one warns only
+    when its grants limit the refs and the task delivers a push.
+    """
+    if push_check is None or not push_check.warning:
+        return ""
+    if not push_check.allowed:
+        if push_check.push_delivering or push_check.configured:
+            return push_check.warning
+        return ""
+    return push_check.warning if push_check.push_delivering else ""
+
+
 def _build_command(
     config: PlatformConfig, request: SpawnRequest, *, launch_uid: Optional[str] = None
 ) -> list:
@@ -2932,6 +2983,8 @@ def _build_command(
         cmd += [f"{ANSWER_FLAG}={request.answer}"]
     if launch_uid:
         cmd += [f"{LAUNCH_UID_FLAG}={launch_uid}"]
+    if request.allow_unlisted_push:
+        cmd += [ALLOW_UNLISTED_PUSH_FLAG]
     cmd += [str(arg) for arg in request.extra_args]
     return cmd
 
@@ -3902,8 +3955,9 @@ def _spawn_session(
     publish_registration: Optional[Callable[[Callable[[], None], str, int], None]],
     refuse_held_targets: bool,
 ) -> SpawnResult:
-    # deferred: cycle — project_requests (via assistant) and project_threads (via connectors) import this module at top
-    from . import project_requests, project_threads
+    # run_limits closes its loop through grants → matrix_chat.connector → transcripts.
+    # deferred: cycle — project_requests (via assistant), project_threads (via connectors) and run_limits import this module at top
+    from . import project_requests, project_threads, run_limits
 
     request = request.validate()
     if kind not in registry.SESSION_KINDS:
@@ -3919,10 +3973,10 @@ def _spawn_session(
                 projects.require_admission(workspace_id)
         except projects.ProjectError as exc:
             raise SpawnError(str(exc)) from exc
-    supervisor_level, supervisor_override = authority.AUTHORITY_NONE, None
+    supervisor_grant, supervisor_override = (), None
     if kind == registry.WORKER_KIND:
         try:
-            supervisor_level, supervisor_override = authority.spawn_level(
+            supervisor_grant, supervisor_override = authority.spawn_grant(
                 workspace_id, request.supervisor_authority, capped=request.supervisor_authority_capped,
             )
         except authority.AuthorityError as exc:
@@ -3936,6 +3990,17 @@ def _spawn_session(
                 f"concurrency cap reached: {live}/{worker_cap} "
                 "worker sessions already running"
             )
+    owner = run_limits.owner_for(project_requests.acting_request()) if kind == registry.WORKER_KIND else None
+    try:
+        refused = run_limits.refusal(owner)
+    except StoreError as exc:
+        # Refused before any effect, like a limit, so the same request may try again.
+        project_requests.refused_before_effect()
+        raise CapacityError(f"run limits could not be checked: the session registry could not be read ({exc})") from exc
+    if refused:
+        # Before any effect, so the request may start again once a run is shut down.
+        project_requests.refused_before_effect()
+        raise RunLimitReached(refused)
 
     # After the cap, so a host that is simply full says so rather than blaming
     # the slot.
@@ -3979,6 +4044,32 @@ def _spawn_session(
         concurrent_sessions_note(host, project, request.target)
         if launch_uid is not None else None
     )
+    push_check = None
+    if (
+        kind == registry.WORKER_KIND
+        and not request.no_repo
+        and (repo_url or identity_url)
+    ):
+        push_check = check_spawn_push_allow(
+            repo_url or identity_url,
+            taskdef=request.taskdef,
+            # The value the child will load, not the daemon's startup copy: a
+            # .env edit must reach the next launch without a restart (#196).
+            allow_list=current_env_value(
+                "LMER_PUSH_ALLOW_LIST", default_env_file_candidates()
+            ) or "",
+        )
+        if (
+            not push_check.allowed
+            and push_check.push_delivering
+            and push_check.configured
+            and not request.allow_unlisted_push
+        ):
+            raise SpawnError(
+                f"{push_check.warning} To start anyway, send "
+                '"allow_unlisted_push": true in the spawn request '
+                f"(lmer platform spawn {ALLOW_UNLISTED_PUSH_FLAG})."
+            )
     command = _build_command(config, request, launch_uid=launch_uid)
 
     # Before anything is created on disk, so a range with no free port leaves no
@@ -4038,7 +4129,9 @@ def _spawn_session(
                 terminal_settings()["confirm_seconds"].value
             ),
             "LMER_PLATFORM_ASSISTANT_NAME": config.assistant_name,
-            authority.ENV: supervisor_level,
+            authority.ENV: supervisor_scopes.legacy_level(supervisor_grant),
+            authority.SCOPES_ENV: supervisor_scopes.env_value(supervisor_grant),
+            PUSH_ALLOW_WARNING_ENV: _push_allow_notice(push_check),
             # Blank when the seed was read, never absent, so the child's .env
             # seeding cannot supply one of its own.
             CODEX_SEED_ERROR_ENV: seed_error,
@@ -4178,6 +4271,7 @@ def _spawn_session(
         )
         if projects.enabled():
             projects.bind_session(session_id, workspace_id, run_ref)
+            run_limits.record(session_id, owner)
             if run_ref:
                 projects.bind_run(run_ref, workspace_id)
                 projects.remember_launch(run_ref, request.slot, request.preset)

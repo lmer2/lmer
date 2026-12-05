@@ -25,8 +25,8 @@ from tests.timing_budgets import DRAIN
 
 
 def _reply(workspace_id, text):
-    """A project assistant's source-thread reply, speaker-tagged (#574)."""
-    return f"[{session_threads.assistant_label(workspace_id)}] {text}"
+    """A project assistant's source-thread reply, signed under the text (#574, #626)."""
+    return f"{text}\nSent by {session_threads.assistant_label(workspace_id)} · box"
 
 
 @pytest.fixture
@@ -39,6 +39,7 @@ def transport_host(fleet, tmp_path, monkeypatch):
         "LMER_MATRIX_ACCESS_TOKEN": "fixture-token", "LMER_MATRIX_ALLOWED_USERS": MATRIX_USER,
     }.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setenv("LMER_HOST", "box")
     monkeypatch.setattr(dm_parents, "REGISTRY_DIR", str(tmp_path / "dms"))
     monkeypatch.setattr(thread_posts, "REGISTRY_DIR", str(tmp_path / "posts"))
     monkeypatch.setattr(thread_registry, "REGISTRY_DIR", str(tmp_path / "threads"))

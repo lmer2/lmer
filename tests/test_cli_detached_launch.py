@@ -143,8 +143,13 @@ def test_a_launch_outside_the_platform_forwards_no_session_id():
 
 
 def test_a_nested_launch_does_not_inherit_the_parents_platform_identity():
-    """What an agent's `lmer` sees inside a platform session's container."""
-    rc, seen = launch(extra_env={"LMER_USAGE_PLATFORM_SESSION": "s-20261009T152516-ff2b"})
+    """A second launch run in the environment the first one handed its
+    container: what an agent's `lmer` sees inside a platform session."""
+    _, outer = launch(extra_env={"LMER_PLATFORM_SESSION_ID": "s-20261009T152516-ff2b"})
+    # None marks a variable the container does not get.
+    inherited = {key: value for key, value in outer["env"].items() if isinstance(value, str)}
+    assert inherited["LMER_USAGE_PLATFORM_SESSION"] == "s-20261009T152516-ff2b"
+    _, seen = launch(extra_env=inherited)
     run = seen["create"]
     assert "io.lmer.launcher=cli" in run
     assert not [arg for arg in run if arg.startswith("io.lmer.platform.session=")]

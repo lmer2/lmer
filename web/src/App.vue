@@ -1,5 +1,5 @@
 <script setup>
-import { computed, mergeProps, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, mergeProps, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useDisplay, useTheme } from 'vuetify'
 import {
   mdiAlertOutline,
@@ -36,6 +36,8 @@ import ProjectSettings from './components/ProjectSettings.vue'
 import WorkRepoSchema from './components/WorkRepoSchema.vue'
 import ProjectSwitcher from './components/ProjectSwitcher.vue'
 import StaleDaemon from './components/StaleDaemon.vue'
+import HostStops from './components/HostStops.vue'
+import TaskChip from './components/TaskChip.vue'
 import TimeIndicator from './components/TimeIndicator.vue'
 import TimeEntries from './components/TimeEntries.vue'
 import TimeTrackingBar from './components/TimeTrackingBar.vue'
@@ -47,13 +49,17 @@ import {
 } from './api.js'
 import { projectColor, projectTextColor } from './projects.js'
 import {
-  ago, attentionLabel, driverLabel, slotIsFree, stateMeta, targetRef,
+  ago, attentionLabel, driverLabel, slotIsFree, stateMeta, targetRef, waitsOnOperator,
 } from './format.js'
 import {
   rememberChoice, rememberFlag, rememberId, rememberIds, storedChoice, storedFlag, storedId, storedIds,
 } from './preferences.js'
 import { onRunRef, runKey } from './runref.js'
+import { closeDocument, closeDocumentsFrom, runDocumentLayout, viewer } from './documentViewer.js'
 import { burnLabel, usageComparator, usageRanking } from './usage.js'
+
+// Its own chunk with highlight.js: only someone opening a document pays for it.
+const DocumentViewer = defineAsyncComponent(() => import('./components/DocumentViewer.vue'))
 
 const POLL_MS = 10000
 
@@ -232,6 +238,36 @@ const restoredProject = linkedProject ? '' : activeProject.value
 const unconfirmedProject = ref(restoredProject)
 const workspace = computed(() => projects.value.find(project => project.id === activeProject.value))
 const projectGroups = computed(() => projects.value.filter(project => !project.archived))
+
+// --- the operator task list -------------------------------------------------
+// The count rides on each project's assistant status, which the projects poll
+// already carries; the list itself is read by the chat pane that shows it.
+function taskCount(id) { return projects.value.find(project => project.id === id)?.assistant?.operator_tasks || 0 }
+// null, not 0: the daemon could not read that project's list.
+function tasksUnreadable(id) { return projects.value.find(project => project.id === id)?.assistant?.operator_tasks === null }
+const barTaskCount = computed(() => activeProject.value
+  ? taskCount(activeProject.value)
+  : projectGroups.value.reduce((total, project) => total + taskCount(project.id), 0))
+const barTasksUnreadable = computed(() => activeProject.value
+  ? tasksUnreadable(activeProject.value)
+  : projectGroups.value.some(project => tasksUnreadable(project.id)))
+const tasksExpandByProject = ref({})
+function openTasks() {
+  const target = activeProject.value
+    || projectGroups.value.find(project => taskCount(project.id) || tasksUnreadable(project.id))?.id
+  if (!target) return
+  tasksExpandByProject.value = { ...tasksExpandByProject.value, [target]: Date.now() }
+  openProjectChat(target)
+}
+// The task strip's header: the project's fleet in one line. Ratchet's own row is
+// left out; its asks are on the chat's bell.
+function sitrepFor(id) {
+  const rows = (state.value?.runs || []).filter(run => run.workspace_id === id && !run.orchestrator)
+  const live = rows.filter(run => run.live).length
+  const need = rows.filter(waitsOnOperator).length
+  const idle = rows.filter(run => !run.live && !run.attention && run.state !== 'complete').length
+  return `${live} live · ${need} need you · ${idle} idle`
+}
 const projectDialog = ref(false)
 const projectName = ref('')
 const projectError = ref(null)
@@ -293,7 +329,7 @@ function toggleProjectChat() {
 }
 function rememberChat(id) { if (id && !seenChats.value.includes(id)) seenChats.value.push(id) }
 function projectRuns(id) { return (state.value?.runs || []).filter(run => run.workspace_id === id && !hiddenKeys.value.includes(keyOf(run))) }
-function projectAttention(id) { return (state.value?.attention || []).filter(run => run.workspace_id === id) }
+function projectAttention(id) { return (state.value?.attention || []).filter(run => run.workspace_id === id && waitsOnOperator(run)) }
 const unassignedRuns = computed(() => projectRuns(null))
 const unassignedAttention = computed(() => projectAttention(null))
 
@@ -314,6 +350,29 @@ async function newProject() {
 // reads the same `mobile` the framework uses to decide overlay-versus-inline, so
 // the two cannot end up disagreeing about which device this is.
 const { mobile } = useDisplay()
+
+// A document, from a run or from Ratchet's drawer (issue 769): beside the
+// content, in its place or over the window, by runDocumentLayout, over whichever
+// view is open. The width is the content column's own, measured.
+const contentBox = ref(null)
+const contentWidth = ref(Infinity)
+const documentLayoutNow = computed(() => runDocumentLayout({
+  open: Boolean(viewer.doc), mobile: mobile.value, width: contentWidth.value,
+}))
+const documentSide = computed(() => ['side', 'in-place'].includes(documentLayoutNow.value))
+const documentInPlace = computed(() => documentLayoutNow.value === 'in-place')
+const documentScreen = computed(() => documentLayoutNow.value === 'screen')
+let contentObserver = null
+onMounted(() => {
+  if (typeof ResizeObserver !== 'function' || !contentBox.value) return
+  contentObserver = new ResizeObserver(([entry]) => { contentWidth.value = entry.contentRect.width })
+  contentObserver.observe(contentBox.value)
+})
+onUnmounted(() => contentObserver?.disconnect())
+// Moving elsewhere closes it, whoever opened it; a Ratchet document also goes
+// with the project whose drawer it came from.
+watch(() => [view.value, selectedKey.value], () => closeDocument())
+watch(chatProject, () => closeDocumentsFrom('assistant'))
 
 // The override on top of main.js's `defaultTheme: 'system'`, which stays the
 // default for anyone who has never picked.
@@ -457,7 +516,9 @@ const fleetOnline = ref(false)
 const browserTitle = computed(() => fleetTitle(state.value, fleetOnline.value))
 watch(browserTitle, (value) => { document.title = value }, { immediate: true })
 
-const attention = computed(() => (state.value?.attention || []).filter(run => !activeProject.value || run.workspace_id === activeProject.value))
+// Only what waits on the operator (#755): a stalled run stays in the ordinary list,
+// labelled, and out of the "need you" count.
+const attention = computed(() => (state.value?.attention || []).filter(run => waitsOnOperator(run) && (!activeProject.value || run.workspace_id === activeProject.value)))
 const runs = computed(() => (state.value?.runs || []).filter(run => !activeProject.value || run.workspace_id === activeProject.value))
 // Every relation in the fleet, carried on the payload so the map draws its edges
 // without a request per run. Empty from a daemon older than this bundle, which
@@ -540,7 +601,7 @@ const orchestratorHint = computed(() => {
 })
 const fleetView = ref(storedFleetView())
 watch(fleetView, rememberFleetView)
-const calm = computed(() => runs.value.filter((run) => !run.attention))
+const calm = computed(() => runs.value.filter((run) => !waitsOnOperator(run)))
 const totals = computed(() => ({ runs: runs.value.length, live: runs.value.filter(run => run.live).length, attention: attention.value.length }))
 const mirror = computed(() => state.value?.mirror || null)
 const slots = computed(() => state.value?.slots || [])
@@ -845,11 +906,12 @@ let inFlight = null
 
 function load() {
   if (inFlight) return inFlight
-  loadTime()
   inFlight = (async () => {
+    const timeReadsBefore = timeReadsDone
     try {
       state.value = await fetchState()
       applyAssistantName(state.value?.config)
+      followTimeTracking(state.value?.config, timeReadsBefore)
       // One poll of memory for the `yes` flash: a run that reached `complete`
       // since the previous poll shows it for this poll only. Keyed by full run
       // identity — a slug alone collides across repositories (review of !403) —
@@ -880,6 +942,9 @@ function load() {
         (key) => (state.value?.runs || []).some((run) => keyOf(run) === key),
       )
     } catch (exc) {
+      // The time read is independent of the fleet read; a timer stopped elsewhere
+      // must not keep counting here because the fleet is unreachable.
+      if (timeTrackingRunning) readTimeSince(timeReadsBefore)
       fleetOnline.value = false
       error.value = exc.status === 401
         ? 'Not authenticated — reload and enter the shared secret.'
@@ -895,11 +960,13 @@ function load() {
 // --- time tracking (#604, spec D3) -------------------------------------------
 //
 // Read on the fleet's own cadence, from load(), so the header and the bar cost no
-// timer of their own. Its failures are its own too: time tracking that is off
-// (503) or a daemon without the routes (404) is not a fleet problem, so the
-// indicator and the bar simply are not there; an operator credential that acts
-// for nobody (409) leaves a short hint in the header instead. Anything else holds
-// the last reading, as the mood does across a failed poll.
+// timer of their own — but only while the fleet payload says tracking runs, so a
+// daemon with it off (or one too old to say) is never asked and answers no 503.
+// Its failures are its own too: a refusal that still gets through (503, or 404 for
+// a daemon without the routes) is not a fleet problem, so the indicator and the
+// bar simply are not there; an operator credential that acts for nobody (409)
+// leaves a short hint in the header instead. Anything else holds the last
+// reading, as the mood does across a failed poll.
 const timeStatus = ref(null)
 const timeHint = ref(null)
 const timeReadAt = ref(0)
@@ -921,6 +988,13 @@ let timeInFlight = null
 // flight, which may have left before the change.
 let timeAgain = false
 let timeNonce = 0
+// The last flag the fleet payload carried, and a count of finished reads. Reads
+// that finish while a fleet read is under way make that read's own redundant.
+let timeTrackingRunning = false
+let timeReadsDone = 0
+// Bumped when the fleet says tracking is off, so a read already in flight cannot
+// put the timer back or queue another one.
+let timeOffGeneration = 0
 
 function loadTime({ fresh = false } = {}) {
   if (timeInFlight) {
@@ -928,12 +1002,17 @@ function loadTime({ fresh = false } = {}) {
     return timeInFlight
   }
   timeInFlight = (async () => {
+    const generation = timeOffGeneration
     try {
       const reply = await fetchTimeStatus()
+      timeReadsDone += 1
+      if (generation !== timeOffGeneration) return
       timeStatus.value = reply?.person ? reply : null
       timeReadAt.value = Date.now()
       timeHint.value = null
     } catch (exc) {
+      timeReadsDone += 1
+      if (generation !== timeOffGeneration) return
       if (exc.status === 503 || exc.status === 404) {
         timeStatus.value = null
         timeHint.value = null
@@ -945,11 +1024,26 @@ function loadTime({ fresh = false } = {}) {
       timeInFlight = null
       if (timeAgain) {
         timeAgain = false
-        loadTime()
+        if (timeTrackingRunning) loadTime()
       }
     }
   })()
   return timeInFlight
+}
+
+function readTimeSince(readsBefore) {
+  if (timeReadsDone === readsBefore) loadTime()
+}
+
+function followTimeTracking(config, readsBefore) {
+  timeTrackingRunning = config?.time_tracking_running === true
+  if (timeTrackingRunning) {
+    readTimeSince(readsBefore)
+    return
+  }
+  timeOffGeneration += 1
+  timeStatus.value = null
+  timeHint.value = null
 }
 
 function timeChanged() {
@@ -1162,6 +1256,7 @@ onUnmounted(() => {
               </v-btn>
             </template>
           </v-tooltip>
+          <TaskChip v-if="!mobile" :count="barTaskCount" :unreadable="barTasksUnreadable" @open="openTasks" />
         </div>
         <div class="bar-actions">
           <TimeIndicator :status="timeStatus" :hint="timeHint" :open="timeBarShown" :editing="timeBarEditing"
@@ -1229,6 +1324,7 @@ onUnmounted(() => {
             <ProjectSwitcher v-bind="switcherProps" v-on="switcherEvents" />
           </div>
           <span v-if="fleetReason" class="ratchet-bar-label text-body-medium">{{ fleetReason }}</span>
+          <TaskChip :count="barTaskCount" :unreadable="barTasksUnreadable" @open="openTasks" />
         </div>
       </template>
     </v-app-bar>
@@ -1294,6 +1390,7 @@ onUnmounted(() => {
       <div v-for="project in openedChats" :key="project.id" v-show="project.id === chatProject" class="uber-pane-slot">
         <AssistantChat v-if="uberSeen" :workspace="project" :now="now"
           :mood="paneMood" :mood-reason="paneMoodReason"
+          :sitrep="sitrepFor(project.id)" :tasks-expand="tasksExpandByProject[project.id] || 0"
           @settings="openProjectSettings(project.id, $event)" @close="uberOpen = false"
           @questions="openAssistantQuestions"
           @replying="replyingByProject[project.id] = $event"
@@ -1303,8 +1400,12 @@ onUnmounted(() => {
     </v-navigation-drawer>
 
     <v-main>
-      <v-container max-width="900" class="pa-3">
+      <!-- The document viewer (issues 702, 769) sits beside the content on a wide
+           screen, so the column drops its 900px cap while one is open. -->
+      <div ref="contentBox" :class="{ 'with-document': documentSide, 'document-in-place': documentInPlace }">
+      <v-container v-show="!documentInPlace" :max-width="documentSide ? 'none' : 900" class="pa-3 main-column">
         <StaleDaemon />
+        <HostStops />
         <UsageStrip v-if="view === 'fleet'" :now="now" />
         <v-alert v-if="!loading && activeProject && activeProject !== unconfirmedProject && (!workspace || workspace.archived)"
           type="warning" class="mb-3">
@@ -1526,6 +1627,9 @@ onUnmounted(() => {
 
         </template>
       </v-container>
+      <DocumentViewer v-if="documentSide" layout="side" :now="now" class="document-side" />
+      </div>
+      <DocumentViewer v-if="documentScreen" layout="screen" :now="now" />
     </v-main>
 
     <v-dialog v-model="timeEntriesOpen" class="time-entries-dialog" max-width="1100" scrollable :fullscreen="mobile"
@@ -1589,6 +1693,30 @@ onUnmounted(() => {
 <style scoped>
 .uber-pane-slot {
   height: 100%;
+}
+
+/* A document open beside the run (issue 702): the run keeps at least 420px
+   and the document takes the rest, scrolling on its own under the app bar. */
+.with-document {
+  display: flex;
+  align-items: flex-start;
+}
+.with-document .main-column {
+  flex: 1 1 420px;
+  min-width: 420px;
+}
+.document-side {
+  flex: 1 1 55%;
+  min-width: 480px;
+  position: sticky;
+  top: var(--v-layout-top, 64px);
+  height: calc(100vh - var(--v-layout-top, 64px));
+}
+/* Too narrow for both (issue 724): the document has the column to itself, and
+   closing it gives the run view back. */
+.document-in-place .document-side {
+  flex: 1 1 100%;
+  min-width: 0;
 }
 
 /* Vuetify paints a button group in the theme's on-surface color, which on a
@@ -1718,17 +1846,20 @@ onUnmounted(() => {
   padding-inline: 4px 16px;
 }
 
+/* The switcher keeps its name, up to its cap, and Ratchet's status gives way: on
+   a phone this row is the only place outside the chat that says which project is
+   open. Its end margin holds the status and the chip at the row's end. */
 .bar-extension-switcher {
-  flex: 0 1 auto;
+  flex: none;
   min-width: 0;
   max-width: 55%;
+  margin-inline-end: auto;
 }
 
 .bar-extension .ratchet-bar-label {
   flex: 0 1 auto;
   min-width: 0;
   max-width: none;
-  margin-inline-start: auto;
 }
 
 /* The band. What the mode does, and all it does: hold the whole app in a strip in
@@ -1777,6 +1908,13 @@ onUnmounted(() => {
   left: var(--app-inset) !important;
   right: var(--app-inset) !important;
   width: auto !important;
+}
+
+/* The app bar's notch padding (style.css) is not in --v-layout-top, which is where
+   the framework places this item, so without the margin the bar's lower edge covers
+   it. The bar pads its own content clear of a landscape notch. */
+.time-bar-slot {
+  margin-top: env(safe-area-inset-top, 0px);
 }
 
 .app-narrow .time-bar-slot {

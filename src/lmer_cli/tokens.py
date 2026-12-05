@@ -20,6 +20,10 @@ from urllib.parse import urlparse
 #: below Maintainer, and the run account should not need that role.
 EVIDENCE_TOKEN_PREFIX = "LMER_CI_BASELINE_TOKEN_"
 
+# clone_and_exec.is_remote_helper_url's pattern, kept in step with that copy
+# like the other host helpers here (tests/test_local_work_repo_sources.py pins it).
+_REMOTE_HELPER_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*::")
+
 #: Refusal notices already printed by :func:`_get_gitlab_token`. One session
 #: credentials many URLs against the same host, so without this the same
 #: diagnostic would repeat once per lookup.
@@ -45,6 +49,9 @@ def _host_from_git_url(url: str) -> str | None:
     url = (url or "").strip()
     if not url:
         return None
+    # A local work repo (#726): the session's ext:: bridge, or file://.
+    if _REMOTE_HELPER_URL.match(url) or url.lower().startswith("file:"):
+        return None
     if "://" in url:
         authority = url.split("://", 1)[1].split("/", 1)[0]
     elif ":" in url:
@@ -57,16 +64,60 @@ def _host_from_git_url(url: str) -> str | None:
     return host or None
 
 
+#: Key prefixes a forge CLI may read from ``~/.lmer/.env`` on the host (D5):
+#: ``GITLAB_*``, ``GITHUB_*`` and ``GH_TOKEN*``. Nothing else (``LMER_*``
+#: included) is ever taken from the file by these helpers.
+HOST_ENV_FALLBACK_PREFIXES = ("GITLAB_", "GITHUB_", "GH_TOKEN")
+
+#: ``None`` until a CLI boundary opts in with :func:`enable_host_env_fallback`;
+#: then the scoped values parsed from the file, read once per process. Library
+#: callers (the platform daemon's ``mr_activity``, the CI baseline) never opt
+#: in, so for them every lookup is ``os.environ`` only (#467 model unchanged).
+_host_env_fallback: dict[str, str] | None = None
+
+
+def enable_host_env_fallback() -> None:
+    """Opt this process into the scoped host ``~/.lmer/.env`` fallback (D5).
+
+    Called only at the CLI boundary of ``lmer gitlab`` / ``lmer github``
+    (``gitlab-review``, ``github-review``, ``gitlab pipeline``). Reads the file
+    once; exported variables still win at lookup time, and containers or
+    ``LMER_ENV_ISOLATED`` yield nothing. Calling it again re-reads the file.
+    """
+    global _host_env_fallback
+    # deferred: import cost — keeps lmer_cli.tokens stdlib-only for library callers
+    from lmer_cli import env_sources
+
+    found = env_sources.host_env_fallback_prefixed(HOST_ENV_FALLBACK_PREFIXES)
+    _host_env_fallback = {key: value for key, (value, _src) in found.items()}
+
+
+def disable_host_env_fallback() -> None:
+    """Undo :func:`enable_host_env_fallback` (tests, long-lived embedders)."""
+    global _host_env_fallback
+    _host_env_fallback = None
+
+
+def _env_or_host_fallback(name: str) -> str | None:
+    """Read *name* from ``os.environ``; on a forge CLI that opted in, fall back
+    to its scoped ``~/.lmer/.env`` value (D5)."""
+    if name in os.environ:
+        return os.environ.get(name)
+    if _host_env_fallback is None:
+        return None
+    return _host_env_fallback.get(name)
+
+
 def _gitlab_token_issuing_host() -> str | None:
     """Host the generic ``GITLAB_TOKEN`` was issued for, or None if unknown.
 
     ``LMER_GITLAB_TOKEN_HOST`` names it explicitly; otherwise it defaults to
     the work-repo host, which is where a single-host setup's PAT comes from.
     """
-    explicit = os.environ.get("LMER_GITLAB_TOKEN_HOST", "").strip()
+    explicit = (_env_or_host_fallback("LMER_GITLAB_TOKEN_HOST") or "").strip()
     if explicit:
         return explicit.lower()
-    return _host_from_git_url(os.environ.get("LMER_WORK_REPO", ""))
+    return _host_from_git_url(_env_or_host_fallback("LMER_WORK_REPO") or "")
 
 
 def _sanitize_hostname(host: str) -> str:
@@ -98,11 +149,11 @@ def _per_host_env(prefix: str, host: str) -> str | None:
     closed, naming the variable to rename it to.
     """
     name = prefix + _sanitize_hostname(host)
-    value = os.environ.get(name)
+    value = _env_or_host_fallback(name)
     if value:
         return value
     legacy = prefix + _legacy_sanitize_hostname(host)
-    if legacy != name and os.environ.get(legacy):
+    if legacy != name and _env_or_host_fallback(legacy):
         _warn_once(
             f"⚠️  {legacy} not used for {host}: that name now means "
             f"{host.lower().replace('-', '.')} only — if it holds the token "
@@ -157,15 +208,15 @@ def _get_gitlab_token(
     Returns the token string, or ``None`` if nothing matches.
     """
     if dedicated_env:
-        token = os.environ.get(dedicated_env)
+        token = _env_or_host_fallback(dedicated_env)
         if token:
             return token
 
     if for_work_repo:
-        token = os.environ.get("LMER_WORK_REPO_TOKEN")
+        token = _env_or_host_fallback("LMER_WORK_REPO_TOKEN")
         if token:
             return token
-        token = os.environ.get("GITLAB_TOKEN_worklog")
+        token = _env_or_host_fallback("GITLAB_TOKEN_worklog")
         if token:
             return token
 
@@ -176,11 +227,11 @@ def _get_gitlab_token(
 
     if _is_github_host(host):
         for var in ("GH_TOKEN", "GITHUB_TOKEN"):
-            token = os.environ.get(var)
+            token = _env_or_host_fallback(var)
             if token:
                 return token
 
-    token = os.environ.get("GITLAB_TOKEN")
+    token = _env_or_host_fallback("GITLAB_TOKEN")
     if not token:
         return None
     issuing_host = _gitlab_token_issuing_host()

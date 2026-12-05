@@ -48,7 +48,9 @@ class TestGateScriptsHoldTheMarker:
 
     @pytest.mark.parametrize("script,label", sorted(GATES.items()))
     def test_wraps_its_run_with_the_right_label(self, script, label):
-        assert f'with hold_gate_lock("{label}")' in _source(script)
+        gate_cli = (REPO_ROOT / "src" / "lmer_cli" / "gate_cli.py").read_text(encoding="utf-8")
+        assert f'lock_fn("{label}")' in gate_cli
+        assert "hold_gate_lock_fn=hold_gate_lock" in _source(script)
 
     @pytest.mark.parametrize("script", sorted(GATES))
     def test_fallback_contextmanager_is_a_working_no_op(self, script):

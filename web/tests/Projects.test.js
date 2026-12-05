@@ -1323,21 +1323,53 @@ it('opens Ratchet\'s own run on its question badge and focuses the ask dock ther
   expect(wrapper.getComponent(RunDetail).props('focusQuestions')).toBeGreaterThan(first)
 })
 
-it('sets the supervisor authority, reads unset as none and clears the key for none', async () => {
+it('sets the supervisor scopes, reads unset as none and clears the key for an empty set', async () => {
   const wrapper = mountPane(ProjectSettings, { project: { ...projects[0], repositories: [], settings: {} } })
   await flushPromises()
   const select = wrapper.getComponent('.supervisor-authority')
-  expect(select.props('modelValue')).toBe('none')
+  expect(select.props('modelValue')).toEqual([])
   expect(select.props('label')).toBe('What Ratchet may approve for workers')
+  expect(select.props('items').map(item => item.value)).toEqual(['answer', 'confirm', 'steer', 'scope', 'lifecycle'])
   const save = () => wrapper.findAll('button').find(button => button.text() === 'Save project').trigger('click')
-  select.vm.$emit('update:modelValue', 'approvals')
+  select.vm.$emit('update:modelValue', ['steer', 'answer', 'steer'])
   await save()
   await flushPromises()
-  expect(api.updateProject.mock.calls.at(-1)[1].settings.supervisor_authority).toBe('approvals')
-  select.vm.$emit('update:modelValue', 'none')
+  expect(api.updateProject.mock.calls.at(-1)[1].settings.supervisor_authority).toEqual(['answer', 'steer'])
+  select.vm.$emit('update:modelValue', [])
   await save()
   await flushPromises()
   expect(api.updateProject.mock.calls.at(-1)[1].settings.supervisor_authority).toBeNull()
+})
+
+it('offers the recommended scopes as one click and never applies them by itself', async () => {
+  const wrapper = mountPane(ProjectSettings, { project: { ...projects[0], repositories: [], settings: {} } })
+  await flushPromises()
+  const select = wrapper.getComponent('.supervisor-authority')
+  expect(select.props('modelValue')).toEqual([])
+  await wrapper.get('.supervisor-recommended').trigger('click')
+  expect(select.props('modelValue')).toEqual(['answer', 'confirm', 'steer', 'lifecycle'])
+  await wrapper.findAll('button').find(button => button.text() === 'Save project').trigger('click')
+  await flushPromises()
+  expect(api.updateProject.mock.calls.at(-1)[1].settings.supervisor_authority).toEqual(['answer', 'confirm', 'steer', 'lifecycle'])
+})
+
+it('reads a setting stored as a level through the frozen map', async () => {
+  for (const [level, expected] of [['approvals', ['answer', 'confirm']], ['full', ['answer', 'confirm', 'steer', 'scope', 'lifecycle']], ['none', []]]) {
+    const wrapper = mountPane(ProjectSettings, { project: { ...projects[0], repositories: [], settings: { supervisor_authority: level } } })
+    await flushPromises()
+    expect(wrapper.getComponent('.supervisor-authority').props('modelValue')).toEqual(expected)
+    wrapper.unmount()
+  }
+})
+
+it('saves the scopes as picked and never merges in one granted since the form loaded', async () => {
+  const wrapper = mountPane(ProjectSettings, { project: { ...projects[0], repositories: [], settings: { supervisor_authority: ['answer'] } } })
+  await flushPromises()
+  api.fetchProjects.mockResolvedValue({ projects: [{ ...projects[0], settings: { supervisor_authority: ['answer', 'scope'] } }, ...projects.slice(1)] })
+  wrapper.getComponent('.supervisor-authority').vm.$emit('update:modelValue', ['answer', 'confirm'])
+  await wrapper.findAll('button').find(button => button.text() === 'Save project').trigger('click')
+  await flushPromises()
+  expect(api.updateProject.mock.calls.at(-1)[1].settings.supervisor_authority).toEqual(['answer', 'confirm'])
 })
 
 it('labels project execution overrides readably and says what an empty one inherits', async () => {

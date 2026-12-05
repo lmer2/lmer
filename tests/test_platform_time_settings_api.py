@@ -9,6 +9,7 @@ never from the body, and sets only its own project. A write that would leave
 the registry unusable is refused, naming the problem, rather than turning
 tracking off.
 """
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -141,7 +142,7 @@ def test_adding_the_first_person_starts_tracking_without_a_restart(fleet, mirror
         assert reply["applied"] == timetrack_live.STARTED
         assert reply["default_person"]["effective"] == "sam", "one person listed is the default"
         assert _ok(http.get("/api/time/status"))["person"] == "sam"
-        assert _stored()["people"] == [{"key": "sam", "name": "Sam", "slack": ["U0SAM"]}]
+        assert _stored()["people"] == [{"key": "sam", "name": "Sam", "slack": ["U0SAM"], "track_time": True}]
     finally:
         unit.stop()
         timetrack_live.register_tracking(None)
@@ -202,6 +203,27 @@ def test_defaults_are_patched_cleared_and_validated(client):
     for body in ({"idle_grace_minutes": 0}, {"pause_hours": -1}, {"idle_grace_minutes": True},
                  {"writer_email": "not an email"}, {"default_person": "nobody"}, {"color": "red"}, {}):
         assert _detail(client.patch("/api/time/defaults", json=body), 400)["code"] == "time_settings_invalid"
+
+
+def test_count_actions_is_a_switch_on_by_default(client, monkeypatch):
+    """Issue #753, D32: the switch for the action signals."""
+    defaults = _ok(client.get("/api/time/settings"))["defaults"]
+    assert defaults["count_actions"] == {
+        "value": True, "source": "default", "stored": None, "env": "LMER_PLATFORM_TIME_COUNT_ACTIONS",
+        "kind": "bool", "default": True,
+    }
+    reply = _ok(client.patch("/api/time/defaults", json={"count_actions": False}))
+    assert reply["defaults"]["count_actions"]["value"] is False
+    assert _stored()["time_count_actions"] is False
+    assert cfg.time_settings()["count_actions"].value is False
+    monkeypatch.setenv("LMER_PLATFORM_TIME_COUNT_ACTIONS", "true")
+    assert cfg.time_settings()["count_actions"].source == "env"
+    assert cfg.time_settings()["count_actions"].value is True
+    for value in ("off", 0, "no"):
+        assert _detail(client.patch("/api/time/defaults", json={"count_actions": value}), 400)["code"] \
+            == "time_settings_invalid"
+    _ok(client.patch("/api/time/defaults", json={"count_actions": None}))
+    assert "time_count_actions" not in _stored()
 
 
 def test_the_switch_stops_and_restarts_tracking_and_keeps_the_registry(client):
@@ -307,6 +329,10 @@ def test_a_start_in_flight_for_a_removed_person_opens_no_timer_until_they_are_li
         assert db.execute("SELECT COUNT(*) FROM timers").fetchone()[0] == 0
 
     _ok(client.post("/api/time/people", json={"key": PERSON, "slack": [SLACK_ID]}))
+    assert held.start(PERSON, docs, at=held.now(), trigger="manual").outcome == timetrack.REFUSED, \
+        "listed again, but a new person is not tracked until the operator says so (#777)"
+
+    _ok(client.patch(f"/api/time/people/{PERSON}", json={"track_time": True}))
     assert held.start(PERSON, docs, at=held.now(), trigger="manual").outcome == timetrack.STARTED
 
 
@@ -346,8 +372,10 @@ def test_an_assistant_lists_the_unmapped_person_it_talks_to(asked):
 
     assert (reply["person"], reply["created"], reply["identity"]) == ("sam", True, f"slack:{SLACK_USER}")
     entry = next(person for person in _stored()["people"] if person["key"] == "sam")
-    assert entry == {"key": "sam", "name": "Sam", "slack": [SLACK_USER]}, "the body names no identity"
-    assert _ok(http.get("/api/time/status", headers=headers))["acting"]["person"] == "sam"
+    assert entry == {"key": "sam", "name": "Sam", "slack": [SLACK_USER], "track_time": False}, \
+        "the body names no identity"
+    assert _detail(http.get("/api/time/status", headers=headers), 403)["code"] == "time_not_tracked", \
+        "listed through chat, so not tracked until the operator turns it on (#777)"
 
 
 def test_an_assistant_cannot_attach_the_asker_to_someone_else(asked):
@@ -532,3 +560,251 @@ def test_writers_share_one_drain_lock():
     second = timesheet_writer.TimesheetWriter(cfg.load())
     assert first._drain_lock is second._drain_lock, (
         "a writer whose stop timed out would drain the shared clone beside its successor")
+
+
+# --- the operator's "track time" flag (#777) ----------------------------------------
+
+def _entry(key):
+    return next(person for person in _stored()["people"] if person["key"] == key)
+
+
+def test_people_listed_before_the_flag_stay_tracked(client):
+    assert "track_time" not in _entry(OTHER)
+    assert _ok(client.patch(f"/api/time/people/{OTHER}", json={"name": "B"}))
+    assert "track_time" not in _entry(OTHER), "an unrelated edit does not write the flag"
+
+
+def test_a_new_person_is_not_tracked_unless_the_operator_says_so(client):
+    _ok(client.post("/api/time/people", json={"key": "sam", "slack": ["U0SAM"]}))
+    _ok(client.post("/api/time/people", json={"key": "kim", "slack": ["U0KIM"], "track_time": True}))
+
+    assert _entry("sam")["track_time"] is False
+    assert _entry("kim")["track_time"] is True
+
+
+def test_the_operator_turns_tracking_off_and_on_for_a_person(client):
+    _ok(client.patch(f"/api/time/people/{OTHER}", json={"track_time": False}))
+    assert _entry(OTHER)["track_time"] is False
+    _ok(client.patch(f"/api/time/people/{OTHER}", json={"track_time": True}))
+    assert _entry(OTHER)["track_time"] is True
+
+
+@pytest.mark.parametrize("method, path, body", [
+    ("POST", "/api/time/people", {"key": "sam", "track_time": "yes"}),
+    ("PATCH", f"/api/time/people/{OTHER}", {"track_time": 0}),
+])
+def test_track_time_must_be_true_or_false(client, method, path, body):
+    before = _stored()
+    detail = _detail(client.request(method, path, json=body), 400)
+    assert detail["code"] == "time_settings_invalid" and "track_time must be true or false" in detail["message"]
+    assert _stored() == before
+
+
+#: The two routes that edit a person: Time tracking's and People and access's (the card's switch).
+PERSON_ROUTES = ["/api/time/people/{key}", "/api/people/{key}"]
+
+
+@pytest.mark.parametrize("route", PERSON_ROUTES)
+def test_the_default_person_cannot_be_turned_off(client, route):
+    before = _stored()
+    detail = _detail(client.patch(route.format(key=PERSON), json={"track_time": False}), 400)
+
+    assert detail["code"] == "time_settings_invalid"
+    assert "the person the control UI and lmer-ctl act for" in detail["message"]
+    assert _stored() == before
+
+
+def test_a_not_tracked_person_cannot_become_the_default(client):
+    _ok(client.patch(f"/api/time/people/{OTHER}", json={"track_time": False}))
+    before = _stored()
+
+    assert _detail(client.patch("/api/time/defaults", json={"default_person": OTHER}), 400)["code"] == (
+        "time_settings_invalid")
+    assert _stored() == before
+
+
+def test_the_only_person_listed_cannot_be_turned_off(fleet, mirror, monkeypatch):
+    """With nobody named, the one person listed is who the operator credential acts for."""
+    projects.migrate()
+    store.write_json(cfg.config_path(), {"people": [dict(PEOPLE[0])], "work_repo_mirror": str(mirror)})
+    secret = cfg.ensure_secret(fleet)
+    http = TestClient(api.create_app(cfg.load(), secret, state_builder=lambda *_a, **_k: {}),
+                      headers=_bearer(secret))
+
+    assert _detail(http.patch(f"/api/time/people/{PERSON}", json={"track_time": False}), 400)["code"] == (
+        "time_settings_invalid")
+
+
+UNTRACKED_ASKER = [{**PEOPLE[0], "track_time": False}, PEOPLE[1]]
+#: Every route a person's own time goes through, as an assistant calls it for them.
+ASKER_ROUTES = [
+    ("GET", "/api/time/status", None),
+    ("POST", "/api/time/start", {}),
+    ("POST", "/api/time/stop", {}),
+    ("POST", "/api/time/away", {"note": "reviewing", "minutes": 30}),
+    ("DELETE", "/api/time/away", None),
+    ("PATCH", "/api/time/current", {"title": "x"}),
+    ("PUT", "/api/time/auto", {"on": False}),
+    ("GET", "/api/time/entries", None),
+    ("POST", "/api/time/me", {"name": "Renamed"}),
+]
+
+
+@pytest.mark.parametrize("method, path, body", ASKER_ROUTES)
+def test_a_not_tracked_asker_is_refused_on_every_time_route(asked, method, path, body):
+    http, headers, _session, request_id = asked(UNTRACKED_ASKER, default_person=OTHER)
+    before = _stored()
+
+    detail = _detail(http.request(method, path, json=body, headers=headers), 403)
+
+    assert detail["code"] == "time_not_tracked"
+    assert detail["message"] == "The operator has turned time tracking off for Alex on this platform."
+    assert _stored() == before
+    with timesheet_store.database() as db:
+        assert db.execute("SELECT COUNT(*) FROM timers").fetchone()[0] == 0
+
+
+def test_a_not_tracked_asker_cannot_change_project_time_settings(asked):
+    http, headers, session, request_id = asked(UNTRACKED_ASKER, default_person=OTHER)
+    home = projects.session_home(session)
+    before = projects.get(home)["settings"]
+
+    detail = _detail(http.patch("/api/time/project", json={"clients": ["acme"]}, headers=headers), 403)
+
+    assert detail["code"] == "time_not_tracked"
+    assert projects.get(home)["settings"] == before
+    assert actions(request_id)[0]["state"] == "refused"
+
+
+def test_a_tracked_asker_still_changes_project_time_settings(asked):
+    http, headers, session, _request_id = asked(PEOPLE, default_person=PERSON)
+    _ok(http.patch("/api/time/project", json={"clients": ["acme"]}, headers=headers))
+    assert projects.get(projects.session_home(session))["settings"]["time_clients"] == ["acme"]
+
+
+def test_a_not_tracked_persons_messages_start_nothing(client, tracking, docs):
+    _ok(client.patch(f"/api/time/people/{OTHER}", json={"track_time": False}))
+    tracking(SimpleNamespace(message=_record("s-1", author_id="U0BLAIR", author="Blair"), session="s-1"))
+    tracking.activity.process()
+
+    assert timetrack.get_tracker().status(OTHER)["running"] is None
+    assert _ok(client.get("/api/time/settings"))["unmapped"] == [], "listed, so not offered to add"
+
+
+@pytest.mark.parametrize("route", PERSON_ROUTES)
+def test_turning_a_person_off_ends_their_timer_and_keeps_the_entry(client, docs, route):
+    held = timetrack.get_tracker()
+    assert held.start(OTHER, docs, at=held.now(), trigger="manual").outcome == timetrack.STARTED
+
+    reply = _ok(client.patch(route.format(key=OTHER), json={"track_time": False}))
+
+    if route.startswith("/api/people"):
+        assert next(row for row in reply["people"] if row["key"] == OTHER)["track_time"] is False
+    assert _kept_stops(OTHER) == ["manual"], "ended at the switch, as removing them does"
+    with timesheet_store.database() as db:
+        assert db.execute("SELECT COUNT(*) FROM timers").fetchone()[0] == 0
+    assert held.start(OTHER, docs, at=held.now(), trigger="manual").outcome == timetrack.REFUSED
+
+    _ok(client.patch(route.format(key=OTHER), json={"track_time": True}))
+    assert held.start(OTHER, docs, at=held.now(), trigger="manual").outcome == timetrack.STARTED
+
+
+def test_turning_a_person_off_ends_an_automatic_timer_at_its_last_activity(client, docs):
+    held = timetrack.get_tracker()
+    began = held.now() - timedelta(seconds=40)
+    last = began + timedelta(seconds=10)
+    assert held.note_activity(OTHER, docs, at=began).outcome == timetrack.STARTED
+    assert held.note_activity(OTHER, docs, at=last).outcome == timetrack.REFRESHED
+
+    _ok(client.patch(f"/api/people/{OTHER}", json={"track_time": False}))
+
+    with timesheet_store.database() as db:
+        rows = [dict(row) for row in db.execute("SELECT end, trigger_stop FROM kept WHERE person=?", (OTHER,))]
+    assert [(datetime.fromisoformat(row["end"]), row["trigger_stop"]) for row in rows] == [(last, "idle")], \
+        "ended at its last activity, not at the switch"
+
+
+def test_a_second_person_never_makes_a_hand_edited_untracked_person_the_default(fleet, mirror, monkeypatch):
+    projects.migrate()
+    store.write_json(cfg.config_path(), {"people": [{**PEOPLE[0], "track_time": False}],
+                                         "work_repo_mirror": str(mirror)})
+    secret = cfg.ensure_secret(fleet)
+    http = TestClient(api.create_app(cfg.load(), secret, state_builder=lambda *_a, **_k: {}),
+                      headers=_bearer(secret))
+    before = _stored()
+
+    assert _detail(http.post("/api/time/people", json={"key": "sam"}), 400)["code"] == "time_settings_invalid"
+    assert _stored() == before
+
+
+def test_removing_the_default_refuses_to_leave_only_an_untracked_person(client):
+    _ok(client.patch(f"/api/time/people/{OTHER}", json={"track_time": False}))
+    before = _stored()
+
+    detail = _detail(client.delete(f"/api/time/people/{PERSON}"), 400)
+
+    assert detail["code"] == "time_settings_invalid"
+    assert f"removing '{PERSON}' leaves only '{OTHER}', who is not tracked" in detail["message"]
+    assert _stored() == before
+
+
+def test_the_operator_hears_that_a_hand_edited_default_is_not_tracked(fleet, mirror, monkeypatch):
+    projects.migrate()
+    store.write_json(cfg.config_path(), {"people": [{**PEOPLE[0], "track_time": False}, PEOPLE[1]],
+                                         "default_person": PERSON, "work_repo_mirror": str(mirror)})
+    unit = timetrack_live.TimeTracking().start(cfg.load())
+    timetrack_live.register_tracking(unit)
+    try:
+        secret = cfg.ensure_secret(fleet)
+        http = TestClient(api.create_app(cfg.load(), secret, state_builder=lambda *_a, **_k: {}),
+                          headers=_bearer(secret))
+        detail = _detail(http.get("/api/time/status"), 409)
+        assert detail["code"] == "time_no_default_person"
+        assert f"default_person '{PERSON}' is not tracked" in detail["message"]
+    finally:
+        unit.stop()
+        timetrack_live.register_tracking(None)
+
+
+def test_a_not_tracked_asker_is_refused_while_another_entry_is_malformed(asked):
+    """Fails closed: someone else's typo in the people list lets no flagged person through."""
+    broken = {"key": "carol", "slack": ["U0CAROL"], "track_time": "no"}
+    http, headers, session, _request_id = asked([*UNTRACKED_ASKER, broken], default_person=OTHER)
+    home = projects.session_home(session)
+    before = projects.get(home)["settings"]
+
+    assert _detail(http.patch("/api/time/project", json={"clients": ["acme"]}, headers=headers), 403)["code"] == (
+        "time_not_tracked")
+    assert projects.get(home)["settings"] == before
+
+
+def test_a_not_tracked_asker_is_refused_while_a_time_setting_is_broken(asked):
+    http, headers, session, _request_id = asked(UNTRACKED_ASKER, default_person=OTHER, time_min_entry_seconds=-1)
+    home = projects.session_home(session)
+    before = projects.get(home)["settings"]
+
+    assert _detail(http.patch("/api/time/project", json={"clients": ["acme"]}, headers=headers), 403)["code"] == (
+        "time_not_tracked")
+    assert _detail(http.post("/api/time/me", json={"name": "X"}, headers=headers), 403)["code"] == "time_not_tracked"
+    assert projects.get(home)["settings"] == before
+
+
+def test_a_timer_running_when_a_hand_edit_turns_someone_off_ends_at_start_up(platform, docs):
+    first = timetrack_live.TimeTracking().start(platform)
+    held = first.tracker
+    assert held.start(OTHER, docs, at=held.now(), trigger="manual").outcome == timetrack.STARTED
+    first.stop()
+
+    edited = _stored()
+    next(person for person in edited["people"] if person["key"] == OTHER)["track_time"] = False
+    store.write_json(cfg.config_path(), edited)
+    second = timetrack_live.TimeTracking().start(cfg.load({"lmer_bin": platform.lmer_bin}))
+    try:
+        assert _kept_stops(OTHER) == ["manual"]
+        with timesheet_store.database() as db:
+            assert db.execute("SELECT COUNT(*) FROM timers").fetchone()[0] == 0
+    finally:
+        second.stop()
+        timetrack.register_tracker(None)
+        timesheet_writer.register_writer(None)
+        timetrack_activity.register_activity(None)

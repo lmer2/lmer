@@ -20,7 +20,7 @@ from slack_chat.permalink import slack_thread_link
 from slack_chat.client import SlackError
 from slack_chat.registry import is_thread_connected
 
-from . import assistant, connectors, projects
+from . import assistant, config, connectors, grants, host_unlock, people, projects
 from . import project_requests
 
 logger = logging.getLogger(__name__)
@@ -119,6 +119,8 @@ def drop(transport, conversation, event, reason: str) -> None:
     event = event if isinstance(event, dict) else {}
     allow_list = (dm_access.SLACK_ALLOW_LIST_ENV if transport == "slack"
                   else dm_access.MATRIX_ALLOW_LIST_ENV)
+    if reason in ("no_grant", "no_scope_here", "dm_no_person"):
+        allow_list = "grants"
     logger.info(
         "assistant_ingress_dropped transport=%s conversation=%s event=%s sender=%s reason=%s allow_list=%s",
         transport, conversation, event.get("event_id") or event.get("ts"),
@@ -174,14 +176,25 @@ def _receive(body: dict, settings: Settings, *, env=None, client=None) -> dict:
     event = body.get("event")
     if not isinstance(event, dict):
         raise ThreadError("event must be an object", status=400)
+    granted = grants.active()
+    if granted:
+        # Before admission (spec section 9): a host holder's code or `lock` is
+        # handled here and never becomes a request.
+        try:
+            unlocked = host_unlock.intercept(transport, conversation, event, environ, client)
+        except (SlackError, MatrixError) as exc:
+            raise ThreadError(f"could not check the {transport} direct message: {exc}", status=502) from exc
+        if unlocked is not None:
+            return unlocked
     try:
         if transport == "slack":
-            prepared = _slack(conversation, event, environ, client)
+            prepared = _slack(conversation, event, environ, client, use_grants_for_mentions=granted)
         else:
-            prepared = _matrix(conversation, event, environ, client)
+            prepared = _matrix(conversation, event, environ, client, use_grants_for_mentions=granted)
     except (SlackError, MatrixError) as exc:
         raise ThreadError(f"could not prepare the {transport} request: {exc}", status=502) from exc
     sender, event_id, root, permalink, parent, reader = prepared
+    access = _access(transport, sender, parent) if granted else None
     if not projects.enabled() and _held(transport, conversation, root, permalink):
         return {"status": "connected"}
     identity = hashlib.sha256(json.dumps(
@@ -212,7 +225,10 @@ def _receive(body: dict, settings: Settings, *, env=None, client=None) -> dict:
             message = payload["message"]
             message["original_text"] = message["text"]
             message["text"] = _request_text(transport, event, environ, reader)[:MAX_TEXT]
-        return project_requests.admit(identity, payload, reader)
+        admitted = project_requests.admit(identity, payload, reader, access=access)
+        if access and admitted.get("status") == "accepted":
+            host_unlock.UNLOCKS.touch(access.get("person"))
+        return admitted
     # A connection may have been established while history was being fetched.
     if _held(transport, conversation, root, permalink):
         return {"status": "connected"}
@@ -222,7 +238,24 @@ def _receive(body: dict, settings: Settings, *, env=None, client=None) -> dict:
             "session": live.get("id") if live else None, "permalink": permalink}
 
 
-def _slack(conversation: str, event: dict, env, client):
+def _access(transport, sender, parent):
+    """Who a request speaks for once grants are active (#754), or why it is dropped.
+
+    A mention needs a registered person with a grant somewhere; nobody else
+    gets an answer. A reply under Ratchet's DM already passed the DM env list
+    (spec section 5) and carries the scopes the person holds in its project.
+    """
+    person = people.Registry.for_access(config.load()).person_for_sender(transport, sender)
+    if parent:
+        if person is None:
+            raise _Ignored("dm_no_person")
+        return {"person": person, "kind": project_requests.DM_REPLY}
+    if person is None or not grants.has_grant(person):
+        raise _Ignored("no_grant")
+    return {"person": person, "kind": project_requests.MENTION}
+
+
+def _slack(conversation: str, event: dict, env, client, *, use_grants_for_mentions=False):
     if event.get("bot_id") or event.get("subtype"):
         raise _Ignored("bot_or_subtype")
     sender = _required(event.get("user"), "sender")
@@ -235,14 +268,16 @@ def _slack(conversation: str, event: dict, env, client):
     if not parent and event.get("type") != "app_mention":
         raise _Ignored("not_mentioned")
     reader = client or thread_access._slack_client(thread_access.slack_token(env))
-    if not _slack_allowed(reader, sender, env):
+    # Once grants are active the DM env list still decides DM replies; a
+    # mention is decided by grants instead (spec section 8).
+    if (parent or not use_grants_for_mentions) and not _slack_allowed(reader, sender, env):
         raise _Ignored("denied")
     host = reader.workspace()["host"]
     permalink = slack_thread_link(host, conversation, root)
     return sender, event_id, root, permalink, parent, reader
 
 
-def _matrix(conversation: str, event: dict, env, client):
+def _matrix(conversation: str, event: dict, env, client, *, use_grants_for_mentions=False):
     if event.get("type") != "m.room.message":
         raise _Ignored("not_message")
     sender = _required(event.get("sender"), "sender")
@@ -262,7 +297,7 @@ def _matrix(conversation: str, event: dict, env, client):
     parent = dm_parents.lookup("matrix", conversation, root) if root != event_id else None
     if not parent and not is_assistant_mention(event, account.user_id):
         raise _Ignored("not_mentioned")
-    if not dm_access.permits(sender, env=env):
+    if (parent or not use_grants_for_mentions) and not dm_access.permits(sender, env=env):
         raise _Ignored("denied")
     reader = client or thread_access._matrix_client(account)
     if not parent:

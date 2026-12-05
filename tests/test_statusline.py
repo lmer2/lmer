@@ -837,8 +837,12 @@ class TestStatuslineProvisioning:
 
     def test_claude_status_delegates_to_renderer(self):
         wrapper = (REPO_ROOT / "bin" / "claude-status").read_text()
-        assert "hooks/statusline.py" in wrapper
-        assert 'exec python3 "$STATUSLINE"' in wrapper
+        assert "internal statusline" in wrapper
+        statusline_cmd = (
+            REPO_ROOT / "src" / "lmer_cli" / "commands" / "statusline.py"
+        ).read_text()
+        assert 'resources.hooks_dir() / "statusline.py"' in statusline_cmd
+        assert "os.execv" in statusline_cmd
 
     def test_scripts_are_executable(self):
         assert os.access(REPO_ROOT / "bin" / "claude-status", os.X_OK)

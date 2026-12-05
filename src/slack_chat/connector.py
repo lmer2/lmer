@@ -17,6 +17,7 @@ import shlex
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Callable, Iterable, Mapping, Optional
@@ -24,7 +25,7 @@ from typing import Callable, Iterable, Mapping, Optional
 import requests
 
 from ask_channel import bus
-from lmer_cli import thread_access, thread_posts
+from lmer_cli import person_access, thread_access, thread_posts
 from lmer_cli.comms import CHANNEL_UBER, META_OPERATOR_ONLY, assistant_display_name, off_thread
 from lmer_cli.connector_delivery import RecoveryRequired, verified_rejection
 from lmer_cli.connector_lifecycle import PLATFORM_SESSION_ENV, ConnectorLifecycle
@@ -36,7 +37,11 @@ from lmer_cli.thread_requests import MAX_READ_LIMIT
 from lmer_cli.util import get_bool_env
 from matrix_bridge.scrub import scrub_text
 
-from .client import COMPLETE_UPLOAD_REFUSALS, CONNECTION_NOTICE_BLOCK_PREFIX, SlackClient, SlackError
+from . import budget as replies_budget
+from . import push
+from .client import (
+    BUDGET_WAIT_CANCELLED, COMPLETE_UPLOAD_REFUSALS, CONNECTION_NOTICE_BLOCK_PREFIX, SlackClient, SlackError,
+)
 from .permalink import parse_slack_permalink, slack_thread_link
 from lmer_cli.assistant_mentions import route_connected_mention
 
@@ -97,10 +102,13 @@ ATTACH_FROM_NOW_ENV = "LMER_CHAT_ATTACH_FROM_NOW"
 #: Initial cursor when neither a durable checkpoint nor a subscriber ack exists.
 ATTACH_SINCE_ENV = "LMER_CHAT_ATTACH_SINCE"
 
-#: The two lines a connector says for itself, as said before the session's
-#: speaker tag is known; :func:`attachment_notice` and :func:`detach_notice` add
-#: it. The matrix connector imports these rather than writing its own, so the
-#: two transports cannot drift.
+#: Each Slack Web API call the connector makes, ``auth.test`` and its notices
+#: included: without one a stalled call holds the connector forever.
+SLACK_REQUEST_TIMEOUT = 30.0
+
+#: The two lines a connector says for itself; the "Sent by" line under them
+#: names the session once it is known. The matrix connector imports these rather
+#: than writing its own, so the two transports cannot drift.
 ATTACH_ACK = "🔗 lmer is listening in this thread."
 DETACH_NOTE = "🔌 lmer has stopped listening in this thread."
 #: Said in the thread, by the connector or by the listener that spawned it, when
@@ -115,16 +123,9 @@ def files_unreadable(scopes: Optional[Iterable[str]]) -> bool:
     return scopes is not None and thread_access.SLACK_FILES_READ not in scopes
 
 
-def _as_speaker(line: str, speaker: Optional[str], slack_markup: bool) -> str:
-    tag = thread_posts.speaker_tag(speaker, slack_markup=slack_markup)
-    return f"{line[:-1]} as {tag}." if tag else line
-
-
-def attachment_notice(
-    launch_settings: Optional[dict], *, slack_markup: bool = True, speaker: Optional[str] = None,
-) -> str:
+def attachment_notice(launch_settings: Optional[dict], *, slack_markup: bool = True) -> str:
     """Format launch labels for Slack markup or a Matrix plain-text body."""
-    ack = _as_speaker(ATTACH_ACK, speaker, slack_markup)
+    ack = ATTACH_ACK
     if launch_settings is None:
         return ack
 
@@ -138,15 +139,14 @@ def attachment_notice(
     return ack + f" Preset: {label('preset', 'none')}; model: {label('model', 'harness default')}."
 
 
-def detach_notice(speaker: Optional[str] = None, *, slack_markup: bool = True) -> str:
-    return _as_speaker(DETACH_NOTE, speaker, slack_markup)
+def detach_notice() -> str:
+    return DETACH_NOTE
 
 
 #: The supervisor caps a long-poll at 30 s.
 BUS_POLL_SECONDS = 25.0
 
-#: Slack's own limit is 40 000 characters; a thread reply is read on a phone.
-MAX_SLACK_CHARS = 3500
+MAX_SLACK_CHARS = thread_posts.MAX_POST_CHARS
 
 _OPTION_NUMBER_RE = re.compile(r"^\s*(\d{1,2})[.)]?\s*$")
 
@@ -253,17 +253,37 @@ def _head(text: str, limit: int = 80) -> str:
     return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
+def _own(record: dict) -> bool:
+    """The session itself speaking: a worker's agent channel, or the assistant's
+    own records, which the supervisor alone marks — the assistant also writes
+    onto worker buses as "uber-lmer", and those are not the worker speaking."""
+    source = record.get("source") or {}
+    return source.get("channel") in (None, "agent") or (record.get("meta") or {}).get("session_origin") is True
+
+
+def outbound_speaker(record: dict, speaker: Optional[str] = None) -> Optional[str]:
+    """Who the "Sent by" line under *record*'s post names (#574, #626): the
+    session's own *speaker* on what it said itself, nothing on what it relays."""
+    if not _own(record):
+        return None
+    if speaker:
+        return speaker
+    # Before the speaker is known, the assistant still goes by its display name.
+    source = record.get("source") or {}
+    return None if source.get("channel") in (None, "agent") else _who(source)
+
+
 def render_outbound(
     record: dict, questions: Optional[dict] = None, *, own_channel: str = CHANNEL,
-    speaker: Optional[str] = None, slack_markup: bool = True,
+    slack_markup: bool = True,
 ) -> Optional[str]:
     """The thread text for one bus record, or ``None`` when the record came from
     the thread this render is for, or is a quiet progress note.
 
     *questions* maps question id → record, for the answer lines. *own_channel*
     is whose thread is being rendered: the matrix connector renders with the
-    same code and must skip matrix's records, not Slack's. *speaker* is the
-    session's own tag (#574), put on what the session itself said.
+    same code and must skip matrix's records, not Slack's. Who spoke is not
+    rendered here: it goes in the post's footer (:func:`outbound_speaker`).
 
     A ``close`` is bookkeeping the humans in the thread already know about (they
     are the ones who answered), so it is skipped too — it stays on the bus, the
@@ -278,16 +298,9 @@ def render_outbound(
     text = str(record.get("text") or "")
     meta = record.get("meta") or {}
     agent = source.get("channel") in (None, "agent")
-    # The session itself speaking: a worker's agent channel, or the assistant's
-    # own records, which the supervisor alone marks — the assistant also writes
-    # onto worker buses as "uber-lmer", and those are not the worker speaking.
-    own = agent or meta.get("session_origin") is True
-    # Before the speaker is known, the assistant still goes by its display name.
-    fallback = None if agent else _who(source)
-    tag = thread_posts.speaker_tag(speaker or fallback, slack_markup=slack_markup) if own else ""
-    said = f"{tag} {text}" if tag else text
+    own = _own(record)
     if kind == "question":
-        lines = [f"❓ {said}"]
+        lines = [f"❓ {text}"]
         options = record.get("options") or []
         for index, option in enumerate(options, start=1):
             lines.append(f"{index}. {option}")
@@ -305,14 +318,14 @@ def render_outbound(
         else:
             body = f"✅ answered{about} from {_who(source)}: {text}"
     elif kind == "milestone":
-        body = f"🏁 {said}"
+        body = f"🏁 {text}"
     elif kind == "command":
         body = f"⌨️ [{_who(source)}] {text}"
     elif kind == "message":
         label = _who(source)
         if meta.get("fidelity") in ("reconstructed", "confirmed"):
             label += " · typed"
-        body = said if own else f"💬 [{label}] {text}"
+        body = text if own else f"💬 [{label}] {text}"
         # Where it went, when it went somewhere else (issue #414): the record is
         # on this session's bus because the run said it, but it was posted into a
         # thread this session is not connected to, and a reader here would
@@ -320,7 +333,7 @@ def render_outbound(
         if agent and meta.get("thread"):
             body = f"↗️ posted into {meta['thread']}:\n{body}"
     else:
-        body = f"{tag} [{kind}] {text}".lstrip() if own else f"[{_who(source)}] {kind}: {text}"
+        body = f"[{kind}] {text}" if own else f"[{_who(source)}] {kind}: {text}"
     for item in record.get("attachments") or []:
         name = item.get("name") if isinstance(item, dict) else None
         if name:
@@ -438,6 +451,9 @@ def _share_refused(exc: Exception) -> bool:
 class SlackConnector(ConnectorLifecycle):
     """Two loops on two threads, one thread in Slack. See the module docstring."""
 
+    SLACK_MARKUP = True
+    _scrub = staticmethod(scrub_text)
+
     _transport_fields = ("_cursor_ts", "_accepted_inbound")
     _bus_poll_seconds = BUS_POLL_SECONDS
 
@@ -470,6 +486,9 @@ class SlackConnector(ConnectorLifecycle):
         self._launch_settings: Optional[dict] = None
         #: questions whose one free-text chance has been used (`_first_since`)
         self._answered_freely: set = set()
+        self._holds = person_access.Holds("slack_connector")
+        #: questions whose thread has been told who may answer them (#754)
+        self._answer_refusals: set = set()
         #: Whether the thread has been told this connector is listening — and so
         #: whether it is owed the line saying it has stopped.
         self._announced = False
@@ -489,6 +508,11 @@ class SlackConnector(ConnectorLifecycle):
         self._accepted_inbound = set()
         #: Slack file ids this connector uploaded, to know their share as its own echo.
         self._uploaded: set = set()
+        #: The ts of this connector's own recent posts: a push hint for one is no reason to read.
+        self._own_posts: deque = deque(maxlen=push.RECENT_HINTS)
+        self._watch: Optional[push.Watch] = None
+        #: The human messages the last live poll found, for the push miss check.
+        self._polled_humans: list = []
         self._init_lifecycle()
 
     # -- clients, resolved lazily so construction never touches the network --
@@ -496,7 +520,8 @@ class SlackConnector(ConnectorLifecycle):
     @property
     def slack(self) -> SlackClient:
         if self._slack is None:
-            self._slack = SlackClient(self.config.bot_token)
+            self._slack = SlackClient(self.config.bot_token, timeout=SLACK_REQUEST_TIMEOUT,
+                                      budget_class=replies_budget.BACKGROUND, cancelled=self._stop.is_set)
         return self._slack
 
     @property
@@ -524,7 +549,41 @@ class SlackConnector(ConnectorLifecycle):
     # -- inbound: Slack → bus --------------------------------------------------
 
     def _inbound_loop(self):
-        self._loop("inbound", self._inbound_once, interval=self._inbound_interval)
+        self._loop("inbound", self._inbound_once, interval=self._inbound_wait)
+
+    def _push_watch(self) -> Optional[push.Watch]:
+        if self._watch is None and self._lease is not None:
+            self._watch = push.Watch(self.config.bot_token, self.config.channel, self._lease.key.directory)
+        return self._watch
+
+    def _inbound_wait(self) -> float:
+        """Wait until a poll is due; 0, so the loop polls at once.
+
+        Today's interval while the channel is not pushing. While it is, a hint
+        past the cursor, or the safety poll. A nudge, in either case.
+        """
+        polling = self._inbound_interval()
+        watch = self._push_watch()
+        if watch is None:
+            return polling
+        # Real time, as the plain interval wait it replaces.
+        started = time.monotonic()
+        try:
+            while not self._stop.is_set():
+                if watch.due(self._cursor_ts, self._own_posts):
+                    break
+                limit = push.SAFETY_POLL_SECONDS if watch.live() else polling
+                remaining = limit - (time.monotonic() - started)
+                if remaining <= 0:
+                    break
+                self._stop.wait(min(push.TICK_SECONDS, remaining))
+        except Exception as exc:
+            # This runs outside the loop's error handling: a push record must
+            # cost latency, never the connector.
+            logger.warning("slack_push_wait_failed channel=%s error=%s: polling at the interval",
+                           self.config.channel, type(exc).__name__)
+            return max(0.0, polling - (time.monotonic() - started))
+        return 0
 
     def _inbound_interval(self) -> float:
         """The wait before the next poll: doubling while the thread is quiet."""
@@ -574,14 +633,23 @@ class SlackConnector(ConnectorLifecycle):
                             if verdict == thread_posts.INGEST:
                                 inbound.append((message, poster))
                     ready = self._posters.due() + inbound
+                    self._polled_humans = [message for message, poster in inbound if poster is None]
                     self._state.save()
                 posted = resumed
                 for message, poster in ready:
-                    self._post_inbound(message, poster)
+                    try:
+                        self._post_inbound(message, poster)
+                    except person_access.PosterUnknown as exc:
+                        # Held, not failed (#754): this and the rest wait, in order,
+                        # for the next poll; the cursor does not move past them.
+                        self._holds.held(exc)
+                        self._stop.wait(self._holds.pause())
+                        return posted
                     with self._state.lock:
                         self._posters.ack(message)
                         self._state.save()
                     posted += 1
+                self._holds.clear()
             with self._state.lock:
                 latest = max((message.get("ts", "") for message in messages if message.get("ts")), default=None)
                 if latest and (self._cursor_ts is None or latest > self._cursor_ts):
@@ -630,6 +698,8 @@ class SlackConnector(ConnectorLifecycle):
         answered, so the next poll is a fast one again."""
         self._last_activity = self._clock()
         self._poll_interval = self.config.poll_seconds
+        if isinstance(ts, str) and ts:
+            self._own_posts.append(ts)
         self._posters.wrote(ts)
         poster = thread_posts.Poster.for_session(self._posters.session)
         if poster is not None and isinstance(ts, str) and ts:
@@ -653,14 +723,21 @@ class SlackConnector(ConnectorLifecycle):
                     self._accept_inbound(ts)
                     self._state.save()
                 return {}
+        refused = []
+
         def prepare():
+            human = poster is None and self._is_human(message)
+            # Asked first: a dropped or held post must not bring files into the store.
+            access = self._person_access(message) if human else None
+            if access is not None and not access.relayed:
+                logger.info("slack_connector_poster_without_grant ts=%s sender=%s", ts, message.get("user"))
+                return None
             body, attachments, unstaged = self._inbound_body(message)
             text = _with_references(body, attachments, unstaged)
             if not text:
                 return None
             if not ts:
                 raise ValueError("Slack input has no source timestamp")
-            human = poster is None and self._is_human(message)
             source = {"channel": CHANNEL, "author": self._author(message, poster),
                       "ref": f"{self.config.channel}:{self.config.thread_ts}:{ts}"}
             if human:
@@ -668,20 +745,41 @@ class SlackConnector(ConnectorLifecycle):
             kind, in_reply_to = "message", None
             oldest = self._oldest_open_question()
             if oldest is not None:
-                bound = answer_binding(text, oldest, first_since_question=self._first_since(oldest),
-                                       refuse_operator_only=not human)
+                # Once grants decide, binding a question follows the poster's scopes:
+                # operator for an operator-only one, answer for any other (#754).
+                # Before, any human here could answer either.
+                if access is not None and not access.may_answer(oldest):
+                    bound = None
+                    if answer_binding(text, oldest, first_since_question=self._first_since(oldest)) is not None:
+                        refused.append(oldest)
+                else:
+                    bound = answer_binding(text, oldest, first_since_question=self._first_since(oldest),
+                                           refuse_operator_only=not human)
                 if bound is not None:
                     kind, in_reply_to, text = "answer", oldest.get("id"), bound
-            human = poster is None and self._is_human(message)
-            return {"question": oldest.get("id") if oldest else None,
+            meta = thread_posts.relay_meta(poster, human)
+            if access is not None:
+                meta = {**(meta or {}), **access.meta()}
+            # Only a post that could have answered uses up the question's free-text slot.
+            could_answer = oldest is not None and (access is None or access.may_answer(oldest))
+            return {"question": oldest.get("id") if could_answer else None,
                     "human_receipt": human,
                     "request": {"kind": kind, "text": text, "source": source, "in_reply_to": in_reply_to,
-                                "meta": thread_posts.relay_meta(poster, human),
+                                "meta": meta,
                                 "attachments": [{k: v for k, v in item.items() if k != "reference"} for item in attachments]}}
-        return self._post_prepared(ts, prepare, lambda: self._accept_inbound(ts)) or {}
+        result = self._post_prepared(ts, prepare, lambda: self._accept_inbound(ts)) or {}
+        if refused:
+            self._note_answer_refused(refused[0], person_access.needed_scope(refused[0]))
+        return result
 
     def _accept_inbound(self, ref):
         self._accepted_inbound.add(ref)
+
+    def _person_access(self, message: dict):
+        """The poster's grant here, ``None`` while grants do not decide (#754).
+        Raises :class:`PosterUnknown` to hold the post for the next poll."""
+        return person_access.poster(CHANNEL, message.get("user"), self.config.channel,
+                                    self.config.thread_ts, self.config.platform_session)
 
     def _first_since(self, question: dict) -> bool:
         """Whether no human message has been accepted since this question."""
@@ -743,7 +841,7 @@ class SlackConnector(ConnectorLifecycle):
         self._acquire(ThreadKey(CHANNEL, self.config.channel, self.config.thread_ts))
 
     def _attachment_notice(self):
-        notice = attachment_notice(self._launch_settings, speaker=self._speaker_label())
+        notice = attachment_notice(self._launch_settings)
         try:
             self._identify()
         except Exception as exc:
@@ -754,18 +852,15 @@ class SlackConnector(ConnectorLifecycle):
         return notice
 
     def _detach_notice(self):
-        return detach_notice(self._speaker_label())
+        return detach_notice()
 
-    def _send_notice(self, text):
+    def _send_notice(self, text, footer=None):
         text = scrub_text(text)
         return self.slack.post_message(self.config.channel, self.config.thread_ts, text,
-                                       connection_notice=True)
+                                       footer=footer, connection_notice=True)
 
     def _remember_notice(self, receipt):
         self._mirrored(receipt)
-
-    def _tagged_notice(self, text):
-        return thread_posts.tagged(self._speaker_label(), text, slack_markup=True)
 
     def _inert(self, text):
         # Slack's three control characters: escaped, a quoted <!channel> or
@@ -774,13 +869,16 @@ class SlackConnector(ConnectorLifecycle):
 
     def _send_record(self, record):
         self._ensure_ready()
-        text = self._pending_text(record) or render_outbound(
-            record, self._questions, speaker=self._speaker_label(),
+        rendered = self._rendered(
+            record, lambda item: render_outbound(item, self._questions), outbound_speaker,
         )
-        if text is None:
+        if rendered is None:
             return
-        self._deliver_part(record, "text", {"text": text},
-                           lambda: self.slack.post_message(self.config.channel, self.config.thread_ts, text),
+        text, footer = rendered
+        payload = {"text": text, **({"footer": footer} if footer else {})}
+        self._deliver_part(record, "text", payload,
+                           lambda: self.slack.post_message(self.config.channel, self.config.thread_ts, text,
+                                                           footer=footer),
                            self._mirrored)
         if (record.get("meta") or {}).get("thread"):
             return  # its files went to the thread it names
@@ -831,12 +929,11 @@ class SlackConnector(ConnectorLifecycle):
                     if upload is not None:
                         payload = {**identity, "file_id": upload["file_id"]}
                 if payload is None:
-                    note = thread_posts.tagged(
-                        self._speaker_label(),
-                        withheld_note(prepared.name, prepared.withheld, slack_markup=True),
-                        slack_markup=True,
-                    )
+                    note = withheld_note(prepared.name, prepared.withheld, slack_markup=True)
                     payload = {"text": scrub_text(note), "index": index}
+                    footer = self._record_footer(record, outbound_speaker)
+                    if footer:
+                        payload["footer"] = footer
             if "file_id" in payload:
                 self._uploaded.add(payload["file_id"])
                 poster = thread_posts.Poster.for_session(self._posters.session)
@@ -845,7 +942,8 @@ class SlackConnector(ConnectorLifecycle):
 
             def send():
                 if "text" in payload:
-                    return self.slack.post_message(self.config.channel, self.config.thread_ts, payload["text"])
+                    return self.slack.post_message(self.config.channel, self.config.thread_ts, payload["text"],
+                                                   footer=payload.get("footer"))
                 return self.slack.complete_upload(payload["file_id"], self.config.channel,
                                                   self.config.thread_ts, title=payload["name"])
 
@@ -861,12 +959,18 @@ class SlackConnector(ConnectorLifecycle):
                 if reason is None:
                     raise
                 committed = pending["parts"].get(part + ":note")
-                note = committed["payload"]["text"] if committed else scrub_text(thread_posts.tagged(
-                    self._speaker_label(), withheld_note(payload["name"], reason, slack_markup=True), slack_markup=True,
-                ))
+                if committed:
+                    note = committed["payload"]
+                else:
+                    note = {"text": scrub_text(withheld_note(payload["name"], reason, slack_markup=True)),
+                            "index": index}
+                    footer = self._record_footer(record, outbound_speaker)
+                    if footer:
+                        note["footer"] = footer
                 self._deliver_part(
-                    record, part + ":note", {"text": note, "index": index},
-                    lambda: self.slack.post_message(self.config.channel, self.config.thread_ts, note),
+                    record, part + ":note", note,
+                    lambda: self.slack.post_message(self.config.channel, self.config.thread_ts, note["text"],
+                                                    footer=note.get("footer")),
                     self._mirrored,
                 )
 
@@ -883,7 +987,28 @@ class SlackConnector(ConnectorLifecycle):
         # that has just said something is the likeliest to be answered, and
         # its post is seen by this poll at the latest.
         before = self._cursor_ts
-        self._poll_thread(replay=not self._replayed)
+        watch = self._push_watch()
+        if watch is not None:
+            watch.before_poll()
+        self._polled_humans = []
+        try:
+            self._poll_thread(replay=not self._replayed)
+        except SlackError as exc:
+            if exc.code == BUDGET_WAIT_CANCELLED and self._stop.is_set():
+                return  # stopping, not failing
+            raise
+        try:
+            missed = watch is not None and watch.missed(self._polled_humans)
+        except Exception as exc:
+            # The poll has delivered: a miss that cannot be recorded is not a failed poll.
+            logger.warning("slack_push_miss_record_failed channel=%s error=%s",
+                           self.config.channel, type(exc).__name__)
+            missed = False
+        if missed:
+            logger.warning(
+                "slack_push_missed channel=%s: a reply arrived that Socket Mode did not push; "
+                "the channel polls until a pushed reply arrives again", self.config.channel,
+            )
         if self._cursor_ts != before:
             self._last_activity = self._clock()
         with self._state.lock:

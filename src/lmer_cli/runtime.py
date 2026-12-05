@@ -2,7 +2,7 @@
 Container runtime detection and configuration.
 
 This module handles:
-- Detecting available container runtime (Docker or Podman)
+- Detecting Podman container runtime
 - Building base container run arguments with resource limits
 - Constructing environment variable arguments
 - Determining repository root path and install mode
@@ -25,6 +25,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, List, Optional
 
+import yaml
 from dotenv import dotenv_values, load_dotenv
 
 from .log import warning
@@ -143,56 +144,54 @@ def _available_controllers() -> "set[str] | None":
         return None
 
 
-#: Names the runtime explicitly instead of detecting it. The only way to pick
-#: podman on a host that also has docker: both usually live in ``/usr/bin``, so
-#: PATH cannot hide one without hiding the other.
+#: Names the runtime explicitly instead of detecting it. Kept as a configuration
+#: validation point: only ``podman`` is supported.
 RUNTIME_ENV = "LMER_CONTAINER_RUNTIME"
 
-_SUPPORTED_RUNTIMES = ("docker", "podman")
+_SUPPORTED_RUNTIMES = ("podman",)
 
 
 def detect_runtime() -> str:
     """
-    Detect available container runtime on the system.
+    Detect available Podman runtime on the system.
 
-    ``LMER_CONTAINER_RUNTIME`` (``docker`` or ``podman``) wins when set and
-    must name a binary on PATH; an invalid or missing choice is an error rather
-    than a silent fallback, because the two runtimes get different run flags
-    (``--userns=keep-id``) and a quiet swap would surface later as ownership
-    failures. Otherwise checks PATH for docker and podman binaries, in that
-    order.
+    ``LMER_CONTAINER_RUNTIME`` must be ``podman`` (trimmed, case-insensitive)
+    when set and must name a binary on PATH. Setting ``docker`` or any other
+    runtime raises :class:`RuntimeErrorDetect` rather than falling back silently.
 
     Returns:
-        'docker' or 'podman'
+        'podman'
 
     Raises:
         RuntimeErrorDetect: If the override is invalid or not on PATH, or
-            neither Docker nor Podman is found
+            Podman is not found
     """
     override = (os.environ.get(RUNTIME_ENV) or "").strip().lower()
     if override:
+        if override == "docker":
+            raise RuntimeErrorDetect(
+                f"{RUNTIME_ENV}={os.environ[RUNTIME_ENV]!r} is not supported; "
+                f"lmer requires podman (Docker support was removed)"
+            )
         if override not in _SUPPORTED_RUNTIMES:
             raise RuntimeErrorDetect(
                 f"{RUNTIME_ENV}={os.environ[RUNTIME_ENV]!r} is not supported; "
-                f"use one of: {', '.join(_SUPPORTED_RUNTIMES)}"
+                f"use podman"
             )
         if not shutil.which(override):
             raise RuntimeErrorDetect(
                 f"{RUNTIME_ENV}={override} but {override} is not on PATH"
             )
         return override
-    if shutil.which("docker"):
-        return "docker"
     if shutil.which("podman"):
         return "podman"
-    raise RuntimeErrorDetect("Neither Docker nor Podman found in PATH")
+    raise RuntimeErrorDetect("Podman not found in PATH. Install Podman to use lmer.")
 
 
-#: The detach sequence on every console lmer attaches, replacing the runtimes'
-#: Ctrl-P Ctrl-Q, which swallows input (Ctrl-P is history-up in most TUIs).
-#: Detach keys belong to the attaching client (`start`/`attach`), not the
-#: container: docker's `create` has no such flag. Both runtimes need a sequence,
-#: since docker has no way to disable detaching.
+#: The detach sequence on every console lmer attaches, replacing Podman's
+#: default Ctrl-P Ctrl-Q, which swallows input (Ctrl-P is history-up in most
+#: TUIs). Detach keys belong to the attaching client (`start`/`attach`), not
+#: the container.
 DETACH_KEYS = "ctrl-],ctrl-\\"
 
 #: Seconds a stop waits before killing a session container: room for the
@@ -306,6 +305,12 @@ def _is_lmer_pyproject(path: Path) -> bool:
         return False
 
 
+#: Explicitly forces ``detect_install_mode()`` to ``installed`` or ``developer``.
+#: Used by the containerized platform running on the ``core`` image so
+#: ``repo_root_path()`` returns ``None`` instead of ``/Agents/global``.
+INSTALL_MODE_ENV = "LMER_INSTALL_MODE"
+
+
 def detect_install_mode() -> InstallMode:
     """
     Detect whether lmer is running from a git checkout or an installed package.
@@ -316,9 +321,23 @@ def detect_install_mode() -> InstallMode:
     Installed mode: No such pyproject.toml found (e.g. uv tool install
     places the package in an isolated venv).
 
+    ``LMER_INSTALL_MODE`` (``installed`` or ``developer``, case-insensitive)
+    overrides detection when set to a recognized value.
+
     Returns:
         InstallMode.DEVELOPER or InstallMode.INSTALLED
     """
+    override = os.environ.get(INSTALL_MODE_ENV, "").strip().lower()
+    if override == InstallMode.INSTALLED.value:
+        return InstallMode.INSTALLED
+    if override == InstallMode.DEVELOPER.value:
+        return InstallMode.DEVELOPER
+    if override:
+        warning(
+            f"Ignoring unrecognized {INSTALL_MODE_ENV}={override!r} "
+            "(expected 'installed' or 'developer')"
+        )
+
     p = Path(__file__).resolve()
     for parent in [p] + list(p.parents):
         pyproject = parent / "pyproject.toml"
@@ -400,13 +419,36 @@ def apply_env_file_defaults(
             for key in set(os.environ) - before:
                 sources[key] = f".env ({location})"
             continue
-        for key, value in dotenv_values(dotenv_path=str(env_file)).items():
-            if only is not None and key not in only:
-                continue
-            if key not in os.environ and value is not None:
-                os.environ[key] = value
-                sources[key] = f".env ({location})"
+    for key, (value, location) in read_env_file_defaults(candidates, only=only).items():
+        if key not in os.environ:
+            os.environ[key] = value
+            sources[key] = f".env ({location})"
     return sources
+
+
+def read_env_file_defaults(
+    candidates: "list[tuple[str, Path]]",
+    *,
+    only: "Iterable[str] | None" = None,
+) -> "dict[str, tuple[str, str]]":
+    """``{var: (value, location)}`` the ``.env`` files define, first file wins.
+
+    The file half of :func:`apply_env_file_defaults`, without touching
+    ``os.environ``, for callers that must see the files' values without
+    seeding the environment (``lmer platform --container --print``, #780).
+    ``${VAR}`` references resolve file-first, as there.
+    """
+    wanted = set(only) if only is not None else None
+    found: "dict[str, tuple[str, str]]" = {}
+    for location, env_file in candidates:
+        if not env_file.exists():
+            continue
+        for key, value in dotenv_values(dotenv_path=str(env_file)).items():
+            if wanted is not None and key not in wanted:
+                continue
+            if value is not None and key not in found:
+                found[key] = (value, location)
+    return found
 
 
 def env_file_disagreements(
@@ -687,6 +729,14 @@ def _resolve_cpus(scope: "LaunchScope | None" = None) -> "tuple[str, str]":
     )
 
 
+def parse_memory_bytes(raw: str) -> int | None:
+    """Parse a byte-size string matching :data:`_MEMORY_RE` into bytes."""
+    match = _MEMORY_RE.match(raw)
+    if not match:
+        return None
+    return int(match.group(1)) * _MEMORY_UNIT_BYTES[(match.group(2) or "").lower()]
+
+
 def _valid_memory(raw: str) -> str | None:
     """Accept ``raw`` as a ``--memory`` value, or None to reject it.
 
@@ -707,11 +757,8 @@ def _valid_memory(raw: str) -> str | None:
     int64 saturation is negative, not the "unset" encoding, so they fail
     loudly at launch.)
     """
-    match = _MEMORY_RE.match(raw)
-    if not match:
-        return None
-    size = int(match.group(1)) * _MEMORY_UNIT_BYTES[(match.group(2) or "").lower()]
-    return raw if size >= _MIN_MEMORY_BYTES else None
+    size = parse_memory_bytes(raw)
+    return raw if size is not None and size >= _MIN_MEMORY_BYTES else None
 
 
 MEMORY_HINT = "must be a size of at least 6m, e.g. 4g or 512m"
@@ -727,9 +774,62 @@ def _resolve_memory(scope: "LaunchScope | None" = None) -> "tuple[str, str]":
     )
 
 
+_MIN_TMPFS_BYTES = 1024**2  # 1m
+TMPFS_TMP_KNOB = "TMPFS_TMP"
+TMPFS_TMP_SIZE_KNOB = "TMPFS_TMP_SIZE"
+TMPFS_TMP_HINT = "must be 1/true/yes or 0/false/no"
+TMPFS_TMP_SIZE_HINT = "must be a size of at least 1m, e.g. 1g or 512m"
+
+
+def format_tmpfs_size(num_bytes: int) -> str:
+    """Format *num_bytes* cleanly for ``--tmpfs size=...`` without a ``b`` suffix."""
+    for divisor, suffix in ((1024**3, "g"), (1024**2, "m"), (1024, "k")):
+        if num_bytes % divisor == 0:
+            return f"{num_bytes // divisor}{suffix}"
+    return str(num_bytes)
+
+
+def default_tmpfs_tmp_size(memory_value: str) -> str:
+    """Default ``/tmp`` tmpfs cap: half of container memory (floored at 1m)."""
+    mem_bytes = parse_memory_bytes(memory_value)
+    if mem_bytes is None:
+        mem_bytes = parse_memory_bytes(DEFAULT_MEMORY)
+    assert mem_bytes is not None
+    return format_tmpfs_size(max(_MIN_TMPFS_BYTES, mem_bytes // 2))
+
+
+def _valid_tmpfs_size(raw: str) -> str | None:
+    """Accept ``raw`` (>= 1m) and normalize it for ``--tmpfs size=...``."""
+    size = parse_memory_bytes(raw)
+    if size is not None and size >= _MIN_TMPFS_BYTES:
+        return format_tmpfs_size(size)
+    return None
+
+
+@dataclass(frozen=True)
+class TmpfsTmpPlan:
+    """Resolved ``/tmp`` tmpfs mount setting and its configuration source."""
+
+    enabled: bool
+    size: "str | None"
+    source: str
+    memory_capped: bool = True
+    skipped_reason: "str | None" = None
+
+
 _GPU_RE = re.compile(r"^\d+(,\d+)*$", re.ASCII)
 GPU_HINT = "must be 'all' or a comma-separated list of GPU indexes, e.g. 0 or 0,1"
 _GPU_INFO_TIMEOUT_SECONDS = 10
+CDI_SPEC_DIRS = (Path("/etc/cdi"), Path("/var/run/cdi"))
+_CDI_SPEC_SUFFIXES = (".json", ".yaml")
+_NO_CDI_DEVICE_REASON = "podman info does not report an nvidia.com/gpu CDI device"
+#: What helps when an engine before Podman 6.0 cannot be checked from here:
+#: regenerating a CDI spec cannot, because its spec directories are not on
+#: this machine.
+_REMOTE_ENGINE_REMEDIATION = (
+    "upgrade the engine to Podman 6.0 or newer, or run lmer on the engine's own "
+    "host against a local engine (no CONTAINER_HOST, --remote, or remote connection)"
+)
 
 
 def _valid_gpu(raw: str) -> str | None:
@@ -780,27 +880,174 @@ def resolve_gate_ci_baseline(scope: "LaunchScope | None" = None) -> "tuple[str, 
     )
 
 
+def resolve_tmpfs_tmp(
+    scope: "LaunchScope | None" = None,
+    *,
+    memory_value: "str | None" = None,
+    memory_capped: bool = True,
+) -> TmpfsTmpPlan:
+    """Resolve whether ``/tmp`` gets a RAM-backed tmpfs and its size cap."""
+    enabled_value, enabled_source = _resolve_limit_env(
+        resource_env_names(TMPFS_TMP_KNOB, scope),
+        "1",
+        _valid_toggle,
+        TMPFS_TMP_HINT,
+    )
+    if enabled_value == "0":
+        return TmpfsTmpPlan(
+            enabled=False,
+            size=None,
+            source=enabled_source,
+            memory_capped=memory_capped,
+        )
+
+    effective_memory = memory_value or _resolve_memory(scope)[0]
+    default_size = default_tmpfs_tmp_size(effective_memory)
+    size_value, size_source = _resolve_limit_env(
+        resource_env_names(TMPFS_TMP_SIZE_KNOB, scope),
+        default_size,
+        _valid_tmpfs_size,
+        TMPFS_TMP_SIZE_HINT,
+    )
+    if not memory_capped and enabled_source == "default" and size_source == "default":
+        return TmpfsTmpPlan(
+            enabled=False,
+            size=None,
+            source="default",
+            memory_capped=False,
+            skipped_reason="container --memory limit is not active",
+        )
+
+    if memory_capped:
+        size_bytes = parse_memory_bytes(size_value)
+        mem_bytes = parse_memory_bytes(effective_memory)
+        if size_bytes is not None and mem_bytes is not None and size_bytes > mem_bytes:
+            warning(
+                f"⚠️  {size_source} ({size_value}) exceeds container --memory "
+                f"({effective_memory}); filling /tmp will hit the container "
+                "memory limit before the tmpfs cap"
+            )
+
+    source = size_source if size_source != "default" else enabled_source
+    return TmpfsTmpPlan(
+        enabled=True,
+        size=size_value,
+        source=source,
+        memory_capped=memory_capped,
+    )
+
+
 def gpu_remediation(runtime: str) -> str:
     """Operator action for enabling NVIDIA GPU support on ``runtime``."""
-    if runtime == "docker":
-        return (
-            "install the NVIDIA driver and Container Toolkit, run "
-            "'nvidia-ctk runtime configure --runtime=docker', and restart Docker"
-        )
     return (
         "install the NVIDIA driver and Container Toolkit, generate or refresh the "
         "NVIDIA CDI specification, and ensure Podman can read it"
     )
 
 
-def _runtime_gpu_support(runtime: str) -> "tuple[bool, str]":
-    """Read the runtime's structured metadata for configured NVIDIA support."""
-    if runtime == "docker":
-        command = [runtime, "info", "--format", "{{json .Runtimes}}"]
-    elif runtime == "podman":
-        command = [runtime, "info", "--format", "json"]
-    else:
-        return False, f"runtime {runtime!r} has no GPU mapping"
+def _valid_nvidia_cdi_device(device: object) -> bool:
+    """A CDI device entry Podman would load: a name and non-empty edits.
+
+    CDI's ``Device.validate`` rejects a device whose ``containerEdits`` are
+    empty ("invalid device, empty device edits"), so a name alone is not
+    enough.
+    """
+    if not isinstance(device, dict) or not device.get("name"):
+        return False
+    edits = device.get("containerEdits")
+    return isinstance(edits, dict) and any(edits.values())
+
+
+def _has_nvidia_cdi_spec() -> bool:
+    """Return True when a CDI spec under :data:`CDI_SPEC_DIRS` defines a valid ``nvidia.com/gpu`` device.
+
+    Podman before 6.0 does not expose ``host.discoveredDevices`` in ``podman
+    info`` even when CDI is configured and working; reading Podman's default
+    CDI spec directories bridges that gap without shelling out to third-party
+    tools. Files are picked the way CDI's own scan picks them: only the exact,
+    case-sensitive ``.json`` and ``.yaml`` suffixes. An unreadable directory
+    or file is skipped. ``cdi_spec_dirs`` in containers.conf is not read.
+    """
+    for directory in CDI_SPEC_DIRS:
+        try:
+            entries = sorted(directory.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.suffix not in _CDI_SPEC_SUFFIXES:
+                continue
+            try:
+                raw = entry.read_text(encoding="utf-8")
+                spec = json.loads(raw) if entry.suffix == ".json" else yaml.safe_load(raw)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError):
+                continue
+            if not isinstance(spec, dict) or spec.get("kind") != "nvidia.com/gpu":
+                continue
+            devices = spec.get("devices")
+            if isinstance(devices, list) and any(
+                _valid_nvidia_cdi_device(device) for device in devices
+            ):
+                return True
+    return False
+
+
+def _podman_reports_devices(metadata: dict, host: dict) -> "bool | None":
+    """Whether this Podman prints ``host.discoveredDevices`` at all.
+
+    True for Podman 6.0 or newer, False for older releases, None when
+    ``podman info`` does not say. Podman 6 declares the key ``omitempty``, so
+    its absence is not a version signal; ``host.cdiSpecDirs`` (6.0+, never
+    omitted) and ``version.Version`` (5.x and 6.x) are.
+    """
+    if "cdiSpecDirs" in host:
+        return True
+    version = metadata.get("version")
+    raw = version.get("Version") if isinstance(version, dict) else None
+    match = re.match(r"(\d+)\.", raw) if isinstance(raw, str) else None
+    if match is None:
+        return None
+    return int(match.group(1)) >= 6
+
+
+def _podman_pre6_cdi_support(host: dict) -> "tuple[bool, str, str | None]":
+    """The file-scan fallback for a Podman older than 6.0, which reports no devices.
+
+    Only a local engine (``serviceIsRemote`` exactly ``false``) is scanned: a
+    remote engine's spec directories are not on this machine, so that case
+    returns :data:`_REMOTE_ENGINE_REMEDIATION` instead of the spec advice.
+    """
+    remote = host.get("serviceIsRemote")
+    if remote is not False:
+        where = "the engine is remote" if remote is True else (
+            "podman info does not say whether the engine is local"
+        )
+        return False, (
+            f"podman before 6.0 does not report CDI devices and {where}, "
+            "so its CDI spec directories cannot be checked"
+        ), _REMOTE_ENGINE_REMEDIATION
+
+    if _has_nvidia_cdi_spec():
+        return True, "", None
+    scanned = " or ".join(str(directory) for directory in CDI_SPEC_DIRS)
+    return False, (
+        "podman before 6.0 does not report CDI devices, and no valid "
+        f"nvidia.com/gpu CDI spec (.json or .yaml) was found in {scanned}"
+    ), None
+
+
+def _runtime_gpu_support(runtime: str) -> "tuple[bool, str, str | None]":
+    """Decide from ``podman info`` (and, before Podman 6, local CDI specs) whether NVIDIA GPUs are available.
+
+    Podman 6.0+ reports resolved CDI devices under ``host.discoveredDevices``,
+    and that report is authoritative whenever the key is present. Older
+    Podman releases do not report devices, so for a local engine lmer reads
+    the CDI spec directories itself (:func:`_has_nvidia_cdi_spec`). A remote
+    engine's directories are not on this machine, so it is never scanned.
+
+    Returns ``(supported, reason, remediation)``; a ``None`` remediation means
+    the default :func:`gpu_remediation` advice applies.
+    """
+    command = [runtime, "info", "--format", "json"]
 
     try:
         result = subprocess.run(
@@ -810,30 +1057,37 @@ def _runtime_gpu_support(runtime: str) -> "tuple[bool, str]":
             timeout=_GPU_INFO_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        return False, f"{runtime} info timed out"
+        return False, f"{runtime} info timed out", None
     except (OSError, subprocess.SubprocessError):
-        return False, f"{runtime} info could not be read"
+        return False, f"{runtime} info could not be read", None
     if result.returncode != 0:
-        return False, f"{runtime} info exited {result.returncode}"
+        return False, f"{runtime} info exited {result.returncode}", None
 
     try:
         metadata = json.loads(result.stdout)
     except (json.JSONDecodeError, TypeError):
-        return False, f"{runtime} info returned malformed JSON"
+        return False, f"{runtime} info returned malformed JSON", None
 
-    if runtime == "docker":
-        supported = isinstance(metadata, dict) and "nvidia" in metadata
-        return supported, "docker info does not report the nvidia runtime"
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("host"), dict):
+        return False, _NO_CDI_DEVICE_REASON, None
 
-    host = metadata.get("host", {}) if isinstance(metadata, dict) else {}
-    devices = host.get("discoveredDevices", []) if isinstance(host, dict) else []
-    supported = isinstance(devices, list) and any(
-        isinstance(device, dict)
-        and device.get("source") == "cdi"
-        and str(device.get("id", "")).startswith("nvidia.com/gpu=")
-        for device in devices
-    )
-    return supported, "podman info does not report an nvidia.com/gpu CDI device"
+    host = metadata["host"]
+    if "discoveredDevices" in host:
+        devices = host["discoveredDevices"]
+        supported = isinstance(devices, list) and any(
+            isinstance(device, dict)
+            and device.get("source") == "cdi"
+            and str(device.get("id", "")).startswith("nvidia.com/gpu=")
+            for device in devices
+        )
+        return supported, _NO_CDI_DEVICE_REASON, None
+
+    # Podman 6+ omits an empty discoveredDevices: no key means no devices.
+    # An unknown version keeps the metadata-only answer.
+    if _podman_reports_devices(metadata, host) is not False:
+        return False, _NO_CDI_DEVICE_REASON, None
+
+    return _podman_pre6_cdi_support(host)
 
 
 @dataclass(frozen=True)
@@ -851,19 +1105,14 @@ def gpu_grant_plan(runtime: str, scope: "LaunchScope | None" = None) -> GPUGrant
     if not value:
         return GPUGrant(None, source)
 
-    supported, reason = _runtime_gpu_support(runtime)
+    supported, reason, remediation = _runtime_gpu_support(runtime)
     if not supported:
         warning(
             f"⚠️  {source} requested GPU access ({value}), but {reason}; "
             "launching without GPU access"
         )
-        warning(f"   To enable it, {gpu_remediation(runtime)}.")
+        warning(f"   To enable it, {remediation or gpu_remediation(runtime)}.")
         return GPUGrant(None, f"{source}; unsupported")
-
-    if runtime == "docker":
-        # Docker CSV-parses this argv element; literal quotes preserve a comma list.
-        argument = value if value == "all" else f'"device={value}"'
-        return GPUGrant(value, source, ("--gpus", argument))
 
     args = tuple(
         part
@@ -924,14 +1173,12 @@ def resource_limit_plan(
         ("--memory", lambda: _resolve_memory(scope), "memory"),
         ("--pids-limit", _resolve_pids_limit, "pids"),
     ]
-    controllers = None
-    if runtime == "podman" and os.geteuid() != 0:
-        controllers = _available_controllers()
+    controllers = _available_controllers() if os.geteuid() != 0 else None
 
     plan: List[ResourceLimit] = []
     dropped: list[str] = []
     for flag, resolve, controller in flag_specs:
-        # None means the gate does not apply (docker, root, cgroup v1,
+        # None means the gate does not apply (root podman, cgroup v1,
         # unreadable slice): pass every flag, as before.
         applied = controllers is None or controller in controllers
         if not applied:
@@ -1029,7 +1276,7 @@ def keep_id_applies(runtime: str, user: str) -> bool:
     it (issue #384), so the two cannot drift into warning about a remap that
     will not happen, or staying silent about one that will.
     """
-    return runtime == "podman" and not is_root_container_user(user)
+    return not is_root_container_user(user)
 
 
 def base_run_args(
@@ -1055,7 +1302,7 @@ def base_run_args(
     - User and working directory
 
     Args:
-        runtime: Container runtime ('docker' or 'podman')
+        runtime: Container runtime ('podman')
         exec_mode: Whether running in exec mode
         user: Container user specification (e.g., 'developer' or '1000:1000')
         limits: The resource plan from :func:`resource_limit_plan`, so the
@@ -1064,7 +1311,7 @@ def base_run_args(
         gpu: The optional GPU grant plan announced by the caller.
 
     Returns:
-        List of base Docker/Podman arguments
+        List of base Podman arguments
     """
     args: List[str] = [runtime, "create"]
     # PID 1 init (tini): reap orphaned grandchildren and forward signals.
@@ -1095,7 +1342,7 @@ def base_run_args(
         # keep-id avoids podman's whole-rootfs chown on a cold image
         # (issue #351).
         args += ["--userns=keep-id"]
-    elif runtime == "podman":
+    else:
         # A root container user wants the *default* rootless map, and saying
         # so has to be explicit: omitting --userns does not select the
         # default, it defers to PODMAN_USERNS and then containers.conf's

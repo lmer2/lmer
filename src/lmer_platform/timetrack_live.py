@@ -82,7 +82,11 @@ class TimeTracking:
                 writer.start()
                 self.writer = writer
                 register_writer(writer)
-                activity = ActivityConsumer(config, self.tracker, Registry.from_config(config))
+                registry = Registry.from_config(config)
+                if registry.untracked:
+                    # A hand edit read at start-up turns no one off through apply().
+                    self._close_timers({person.key for person in registry.untracked})
+                activity = ActivityConsumer(config, self.tracker, registry)
                 activity.start()
                 self.activity = activity
                 register_activity(activity)
@@ -95,22 +99,31 @@ class TimeTracking:
         with self._lock:
             self._stop_parts()
 
-    def _stop_parts(self) -> None:
-        # The activity first: its last decisions may queue entries for the writer.
+    def _stop_parts(self, *, close_timers: bool = False) -> None:
+        # The activity first: its last decisions may start or extend timers and
+        # queue entries for the writer.
         activity, self.activity = self.activity, None
+        self._stop_part(activity, register_activity)
+        if close_timers and self.tracker is not None:
+            # Before the writer stops, while there is a tracker: a timer left
+            # open would accrue the off period, and nobody could stop it.
+            self._close_timers(None)
         writer, self.writer = self.writer, None
-        for part, unregister in ((activity, register_activity), (writer, register_writer)):
-            if part is None:
-                continue
-            try:
-                part.stop()
-            except Exception as exc:
-                logger.warning("platform_time_tracking_stop_failed part=%s error=%s",
-                               type(part).__name__, exc)
-            unregister(None)
+        self._stop_part(writer, register_writer)
         if self.tracker is not None:
             register_tracker(None)
         self.tracker = None
+
+    @staticmethod
+    def _stop_part(part, unregister) -> None:
+        if part is None:
+            return
+        try:
+            part.stop()
+        except Exception as exc:
+            logger.warning("platform_time_tracking_stop_failed part=%s error=%s",
+                           type(part).__name__, exc)
+        unregister(None)
 
     def _close_timers(self, people) -> None:
         try:
@@ -131,11 +144,7 @@ class TimeTracking:
                 config = replace(self.config, **{name: getattr(config, name) for name in TIME_FIELDS})
             if not config.time_tracking_runs or config.time_problems:
                 was = self.running
-                if was:
-                    # Before the parts stop, while there is a tracker: a timer left
-                    # open would accrue the off period, and nobody could stop it.
-                    self._close_timers(None)
-                self._stop_parts()
+                self._stop_parts(close_timers=was)
                 self.start(config)
                 return STOPPED if was else OFF
             if not self.running:

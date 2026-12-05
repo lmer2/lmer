@@ -1,6 +1,6 @@
 <script setup>
 
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import {
   mdiBellRingOutline,
   mdiClose,
@@ -12,6 +12,7 @@ import {
   mdiUnfoldMoreHorizontal,
 } from '@mdi/js'
 import ThreadLinks from './ThreadLinks.vue'
+import ActivityChip from './ActivityChip.vue'
 import Chat from './Chat.vue'
 import RatchetFace from './RatchetFace.vue'
 import {
@@ -24,6 +25,9 @@ import { ago } from '../format.js'
 import { readDraft, storeDraft } from '../projects.js'
 import { chatShowTranscript, refreshChatSettings } from '../operatorChat.js'
 import StatusStrip from './StatusStrip.vue'
+import OperatorTasks from './OperatorTasks.vue'
+import DocumentStrip from './DocumentStrip.vue'
+import { DOCUMENT_CONTEXT, closeDocumentsFrom } from '../documentViewer.js'
 import { assistantName, offReason } from '../ratchet.js'
 
 const props = defineProps({
@@ -31,6 +35,10 @@ const props = defineProps({
   now: { type: Number, default: () => Date.now() },
   mood: { type: String, default: 'loading' },
   moodReason: { type: String, default: '' },
+  // The one-line fleet state the task strip's header reads, from the parent's poll.
+  sitrep: { type: String, default: '' },
+  // Bumped by the bar's task chip to expand the strip.
+  tasksExpand: { type: Number, default: 0 },
 })
 
 // `settings` carries the section to open: 'orders' for the standing-orders button.
@@ -48,6 +56,7 @@ const stopping = ref(false)
 const confirmingRestart = ref(false)
 const confirmingStop = ref(false)
 const chat = ref(null)
+const pollTick = ref(0)
 
 let timer = null
 let disposed = false
@@ -59,6 +68,16 @@ const composerActive = computed(() => running.value || rotating.value)
 watch(running, active => { if (!active) waitingDraft.value = readDraft(draftKey).text })
 const sessionId = computed(() => status.value ? status.value.session_id || status.value.history_session : null)
 const busy = computed(() => starting.value || restarting.value || stopping.value)
+
+// Its documents open in App.vue's one viewer, named as this drawer's (issue 769);
+// comments on them go to the session that is running now.
+provide(DOCUMENT_CONTEXT, {
+  source: 'assistant',
+  key: `assistant:${props.workspace.id}`,
+  get owner() { return assistantName.value },
+  workspace: props.workspace.id,
+  delivery: () => ({ target: running.value ? status.value?.session_id || null : null, live: running.value, run: null }),
+})
 const queued = computed(() => status.value?.pending || 0)
 // uber lmer's own unanswered asks to the operator (issue 507), counted by the daemon
 // from the same ask channel the run view answers them in.
@@ -101,6 +120,7 @@ async function load() {
     if (stale(mine)) return
     status.value = reply
     problem.value = null
+    pollTick.value += 1
   } catch (exc) {
     if (stale(mine)) return
     problem.value = exc.message
@@ -142,7 +162,10 @@ onMounted(() => {
   timer = setInterval(load, POLL_MS)
 })
 
+// A document from this drawer goes with its project; closing the drawer leaves
+// it open, since it no longer sits inside the drawer (issue 769).
 onBeforeUnmount(() => {
+  closeDocumentsFrom('assistant', props.workspace.id)
   disposed = true
   generation += 1
   clearInterval(timer)
@@ -282,6 +305,11 @@ onBeforeUnmount(() => {
     </v-dialog>
 
     <div class="uber-body pa-3">
+      <OperatorTasks :workspace-id="workspace.id" :count="status?.operator_tasks || 0"
+        :unreadable="status?.operator_tasks === null" :tick="pollTick"
+        :sitrep="sitrep" :expand="tasksExpand" :now="now" />
+      <!-- What Ratchet offers to be read (issue 702); opens in the one viewer (issue 769). -->
+      <DocumentStrip v-if="sessionId" :session-id="sessionId" :owner="assistantName" :now="now" />
       <!-- A block between the alerts and the flex body: v-alert is `flex: 1 1`, so as
            a flex item it took an equal share of the pane's height with the chat. -->
       <div class="uber-notices">
@@ -346,6 +374,9 @@ onBeforeUnmount(() => {
           :agent-label="assistantName"
           @replying="emit('replying', $event)"
         >
+          <template v-if="running" #composer-status>
+            <ActivityChip :activity="status?.activity" :session-id="status?.session_id" />
+          </template>
           <!-- The slot keeps its width without the bell, so the text never reflows.
                `.stop`: a click in the field focuses it and raises a phone keyboard. -->
           <template #composer-inner>
@@ -378,6 +409,7 @@ onBeforeUnmount(() => {
 /* `min-height`, not `height`: a short window scrolls the drawer rather than
    squeezing the conversation to nothing. */
 .uber-pane {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 100%;

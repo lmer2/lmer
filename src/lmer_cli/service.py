@@ -1,15 +1,23 @@
 """
-Service mode: resolve running Docker containers for target-exec.
+Service mode: resolve running Podman containers for target-exec.
 
 This module handles finding and inspecting running containers so lmer
-can use `docker exec` to run commands inside a project's dev environment.
+can use `podman exec` to run commands inside a project's dev environment.
 """
 
+import http.client
 import json
+import logging
+import os
+import socket
+import stat
 import subprocess
 import sys
+import threading
 from collections import Counter
 from dataclasses import dataclass
+
+logger = logging.getLogger("lmer_cli.service")
 
 #: Compose's own labels. A service group is *read* from the project label rather
 #: than declared anywhere (issue #312): a stack that is already up has named its
@@ -24,38 +32,247 @@ class ServiceError(Exception):
     pass
 
 
-def _docker_ps(runtime: str, filter_arg: str) -> list[tuple[str, str]]:
-    """
-    Run `runtime ps --filter <filter_arg>` and return [(id, name), ...].
+@dataclass(frozen=True)
+class RunningContainer:
+    """Metadata for one running container from a single runtime snapshot."""
 
-    Raises ServiceError on runtime invocation failure or non-zero exit.
+    container_id: str
+    name: str
+    labels: dict[str, str]
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP/1.1 connection over a local Unix domain socket."""
+
+    def __init__(self, socket_path: str, timeout: float = 10.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(self._socket_path)
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def _is_unix_socket(path: str) -> bool:
+    """Whether *path* exists and is a Unix domain socket."""
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+_SOCKET_CACHE_LOCK = threading.Lock()
+_SOCKET_PATH_CACHE: dict[tuple[str, ...], str | None] = {}
+_SOCKET_ENV_KEYS = (
+    "CONTAINER_HOST",
+    "CONTAINER_CONNECTION",
+    "CONTAINERS_CONF",
+    "PODMAN_CONNECTIONS_CONF",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+)
+
+
+def _socket_cache_key(runtime: str) -> tuple[str, ...]:
+    """Cache key capturing Podman's client endpoint environment."""
+    return (runtime, *(os.environ.get(name, "") for name in _SOCKET_ENV_KEYS))
+
+
+def _clear_socket_cache() -> None:
+    """Clear the cached Podman socket lookup (for tests)."""
+    with _SOCKET_CACHE_LOCK:
+        _SOCKET_PATH_CACHE.clear()
+
+
+def _invalidate_socket_cache(runtime: str) -> None:
+    """Evict cached socket paths for *runtime* after a socket error."""
+    with _SOCKET_CACHE_LOCK:
+        for key in [k for k in _SOCKET_PATH_CACHE if k[0] == runtime]:
+            del _SOCKET_PATH_CACHE[key]
+
+
+def _podman_socket_path(runtime: str) -> str | None:
+    """Local Podman Unix socket path matching the client's active engine, or None.
+
+    When ``CONTAINER_CONNECTION`` is unset and ``CONTAINER_HOST`` is set,
+    ``unix://`` targets the local socket directly (important inside session
+    containers) and non-Unix schemes defer to the CLI. Otherwise queries
+    ``runtime info --format json`` once per process environment so
+    ``containers.conf`` / ``podman system connection default`` cannot disagree
+    with CLI calls, skipping the socket whenever ``serviceIsRemote`` is true.
     """
+    if os.path.basename(runtime) != "podman":
+        return None
+    if not (os.environ.get("CONTAINER_CONNECTION") or "").strip():
+        container_host = (os.environ.get("CONTAINER_HOST") or "").strip()
+        if container_host:
+            if container_host.startswith("unix://"):
+                candidate = container_host[len("unix://"):]
+                return candidate if _is_unix_socket(candidate) else None
+            return None
+
+    cache_key = _socket_cache_key(runtime)
+    with _SOCKET_CACHE_LOCK:
+        if cache_key in _SOCKET_PATH_CACHE:
+            cached = _SOCKET_PATH_CACHE[cache_key]
+            if cached is None or _is_unix_socket(cached):
+                return cached
+            del _SOCKET_PATH_CACHE[cache_key]
+
     try:
         result = subprocess.run(
-            [runtime, "ps", "--filter", filter_arg, "--format", "{{.ID}}\t{{.Names}}"],
+            [runtime, "info", "--format", "json"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
+        logger.debug("podman_socket_info_failed runtime=%s error=%s", runtime, exc)
+        return None
+
+    if result.returncode != 0:
+        logger.debug(
+            "podman_socket_info_exited runtime=%s returncode=%s",
+            runtime,
+            result.returncode,
+        )
+        return None
+
+    try:
+        payload = json.loads(result.stdout)
+    except (ValueError, TypeError) as exc:
+        logger.debug("podman_socket_info_bad_json runtime=%s error=%s", runtime, exc)
+        return None
+
+    host = payload.get("host") if isinstance(payload, dict) else None
+    if not isinstance(host, dict):
+        return None
+
+    if host.get("serviceIsRemote"):
+        resolved: str | None = None
+        logger.debug("podman_socket_skipped_remote runtime=%s", runtime)
+    else:
+        remote_socket = host.get("remoteSocket")
+        path = (
+            (remote_socket.get("path") or "").strip()
+            if isinstance(remote_socket, dict)
+            else ""
+        )
+        exists = remote_socket.get("exists") if isinstance(remote_socket, dict) else None
+        resolved = path if (path and exists is not False and _is_unix_socket(path)) else None
+
+    with _SOCKET_CACHE_LOCK:
+        _SOCKET_PATH_CACHE[cache_key] = resolved
+    return resolved
+
+
+def _unix_http_get_json(
+    socket_path: str, path: str, *, timeout: float = 10.0
+) -> object:
+    """Issue a GET request over *socket_path* and decode the JSON response."""
+    conn = _UnixHTTPConnection(socket_path, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"Host": "localhost", "Connection": "close"})
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            raise OSError(f"HTTP {resp.status} from {socket_path}{path}")
+        return json.loads(body.decode("utf-8"))
+    finally:
+        conn.close()
+
+
+def _parse_ps_json(payload: object) -> list[RunningContainer]:
+    """Normalize libpod HTTP JSON and `podman ps --format json` output."""
+    if payload is None:
+        return []
+    if not isinstance(payload, list):
+        raise ValueError("expected JSON list of containers")
+
+    containers: list[RunningContainer] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("Id") or item.get("ID") or "").strip()
+        if not cid:
+            continue
+        name = ""
+        raw_names = item.get("Names")
+        if isinstance(raw_names, list):
+            for entry in raw_names:
+                if isinstance(entry, str) and entry.strip():
+                    name = entry.strip().lstrip("/")
+                    break
+        elif isinstance(raw_names, str) and raw_names.strip():
+            name = raw_names.strip().lstrip("/")
+        if not name and isinstance(item.get("Name"), str):
+            name = item["Name"].strip().lstrip("/")
+        raw_labels = item.get("Labels")
+        labels = (
+            {str(k): str(v) for k, v in raw_labels.items() if v is not None}
+            if isinstance(raw_labels, dict)
+            else {}
+        )
+        containers.append(
+            RunningContainer(container_id=cid, name=name, labels=labels)
+        )
+    return containers
+
+
+def _podman_ps_json(runtime: str) -> list[RunningContainer]:
+    """Query running containers in one `runtime ps --format json` call."""
+    try:
+        result = subprocess.run(
+            [runtime, "ps", "--format", "json"],
             capture_output=True, text=True, timeout=10,
         )
-    except (subprocess.SubprocessError, FileNotFoundError) as e:
+    except (subprocess.SubprocessError, FileNotFoundError, OSError) as e:
         raise ServiceError(f"Failed to query {runtime}: {e}")
 
     if result.returncode != 0:
         raise ServiceError(f"{runtime} ps failed: {result.stderr.strip()}")
 
-    out: list[tuple[str, str]] = []
-    for line in result.stdout.strip().splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if "\t" in line:
-            cid, name = line.split("\t", 1)
-        else:
-            cid, name = line, ""
-        out.append((cid, name))
-    return out
+    stdout = result.stdout.strip()
+    if not stdout:
+        return []
+    try:
+        return _parse_ps_json(json.loads(stdout))
+    except (ValueError, TypeError) as e:
+        raise ServiceError(f"Failed to parse {runtime} ps JSON output: {e}")
+
+
+def list_running_containers(runtime: str) -> list[RunningContainer]:
+    """Return every running container visible to *runtime* in one query."""
+    sock = _podman_socket_path(runtime)
+    if sock is not None:
+        try:
+            payload = _unix_http_get_json(
+                sock, "/v4.0.0/libpod/containers/json", timeout=10.0
+            )
+            return _parse_ps_json(payload)
+        except Exception as exc:
+            logger.debug(
+                "podman_socket_snapshot_failed runtime=%s socket=%s error=%s",
+                runtime,
+                sock,
+                exc,
+            )
+            _invalidate_socket_cache(runtime)
+    return _podman_ps_json(runtime)
 
 
 def resolve_container(
-    runtime: str, service_name: str, *, announce: bool = True
+    runtime: str,
+    service_name: str,
+    *,
+    announce: bool = True,
+    containers: "list[RunningContainer] | None" = None,
 ) -> str:
     """
     Find a running container matching the given service name.
@@ -64,13 +281,8 @@ def resolve_container(
     1. Compose service label `com.docker.compose.service=<service_name>`.
     2. Exact container name `<service_name>`.
 
-    Docker's `--filter name=` is a *substring* match, so this function
-    post-filters the results to enforce an exact-name match. This is what
-    keeps `--service myapp` from accidentally selecting
-    `myappdev-database-1`.
-
     Args:
-        runtime: Container runtime ('docker' or 'podman')
+        runtime: Container runtime ('podman')
         service_name: Compose service name OR exact container name
         announce: Whether a successful resolution prints its line to stderr.
             True for the interactive path, where the line confirms that
@@ -79,6 +291,8 @@ def resolve_container(
             line per slot per poll would bury the daemon's log. A flag rather
             than a second resolver, so the polled answer cannot drift from the
             interactive one.
+        containers: Optional pre-fetched running-container snapshot to resolve
+            against without issuing another runtime query.
 
     Returns:
         Container ID of the running container
@@ -86,52 +300,43 @@ def resolve_container(
     Raises:
         ServiceError: If no unambiguous match is found
     """
+    snapshot = list_running_containers(runtime) if containers is None else containers
+
     # 1. Compose service label
-    label_matches = _docker_ps(
-        runtime, f"label={COMPOSE_SERVICE_LABEL}={service_name}"
-    )
+    label_matches = [
+        c for c in snapshot
+        if c.labels.get(COMPOSE_SERVICE_LABEL) == service_name
+    ]
     if len(label_matches) == 1:
-        cid, name = label_matches[0]
+        match = label_matches[0]
         if announce:
             print(
-                f"✅ Resolved service '{service_name}' → container {name} "
-                f"({cid[:12]}) [compose label]",
+                f"✅ Resolved service '{service_name}' → container {match.name} "
+                f"({match.container_id[:12]}) [compose label]",
                 file=sys.stderr,
             )
-        return cid
+        return match.container_id
     if len(label_matches) > 1:
-        names = ", ".join(n for _, n in label_matches)
+        names = ", ".join(c.name for c in label_matches)
         raise ServiceError(
             f"Multiple containers share compose service label '{service_name}': "
             f"{names}. Pass an exact container name to disambiguate."
         )
 
-    # 2. Exact container name. Docker's name filter is a substring match,
-    # so we ask for it and then keep only true-equal matches.
-    name_matches = [
-        (cid, name)
-        for cid, name in _docker_ps(runtime, f"name={service_name}")
-        if name == service_name
-    ]
+    # 2. Exact container name.
+    name_matches = [c for c in snapshot if c.name == service_name]
     if len(name_matches) == 1:
-        cid, name = name_matches[0]
+        match = name_matches[0]
         if announce:
             print(
-                f"✅ Resolved service '{service_name}' → container {name} ({cid[:12]})",
+                f"✅ Resolved service '{service_name}' → container {match.name} "
+                f"({match.container_id[:12]})",
                 file=sys.stderr,
             )
-        return cid
+        return match.container_id
 
-    # No match — list running containers for the error message.
-    try:
-        result = subprocess.run(
-            [runtime, "ps", "--format", "{{.Names}}"],
-            capture_output=True, text=True, timeout=10,
-        )
-        running = [n.strip() for n in result.stdout.strip().splitlines() if n.strip()]
-    except Exception:
-        running = []
-
+    # No match — format the error from the same snapshot with zero extra calls.
+    running = [c.name for c in snapshot if c.name]
     msg = (
         f"No running container matched '{service_name}' "
         f"(checked compose service label and exact container name)"
@@ -148,7 +353,7 @@ def inspect_container_workdir(runtime: str, container_id: str) -> str:
     Get the working directory configured in a container.
 
     Args:
-        runtime: Container runtime ('docker' or 'podman')
+        runtime: Container runtime ('podman')
         container_id: Container ID to inspect
 
     Returns:
@@ -187,7 +392,7 @@ class ServiceMember:
     service: str
     container_id: str
     container_name: str
-    workdir: str
+    workdir: "str | None"
 
 
 #: Field spellings for the container id in an ``inspect --format`` template,
@@ -273,25 +478,13 @@ def _parse_inspect(stdout: str) -> list[dict]:
     return records
 
 
-def _running_projects(runtime: str) -> list[str]:
-    """Every compose project with at least one running container."""
-    try:
-        result = subprocess.run(
-            [runtime, "ps", "--format", "{{.ID}}"],
-            capture_output=True, text=True, timeout=10,
-        )
-        ids = [i.strip() for i in result.stdout.strip().splitlines() if i.strip()]
-        found = {
-            record["labels"].get(COMPOSE_PROJECT_LABEL)
-            for record in _inspect_all(runtime, ids)
-        }
-    except Exception:
-        return []
-    return sorted(project for project in found if project)
-
-
 def resolve_group(
-    runtime: str, project: str, *, announce: bool = True
+    runtime: str,
+    project: str,
+    *,
+    announce: bool = True,
+    containers: "list[RunningContainer] | None" = None,
+    include_workdir: bool = True,
 ) -> list[ServiceMember]:
     """Every running member of compose project *project*.
 
@@ -307,32 +500,53 @@ def resolve_group(
     accepting either replica's container name.
 
     Args:
-        runtime: Container runtime ('docker' or 'podman')
+        runtime: Container runtime ('podman')
         project: Compose project name — the group
         announce: Whether a successful resolution prints its line to stderr,
             for the same reason :func:`resolve_container` takes the flag.
+        containers: Optional pre-fetched running-container snapshot.
+        include_workdir: When False, derive members directly from the snapshot
+            without running `inspect`, leaving ``workdir=None`` (used when
+            callers only need member names, such as slot probing).
 
     Raises:
         ServiceError: when the project has no running containers.
     """
-    ids = [cid for cid, _ in _docker_ps(
-        runtime, f"label={COMPOSE_PROJECT_LABEL}={project}"
-    )]
-    members = [
-        ServiceMember(
-            service=record["labels"].get(COMPOSE_SERVICE_LABEL) or record["name"],
-            container_id=record["id"],
-            container_name=record["name"],
-            workdir=record["workdir"],
-        )
-        for record in _inspect_all(runtime, ids)
+    snapshot = list_running_containers(runtime) if containers is None else containers
+    matched = [
+        c for c in snapshot
+        if c.labels.get(COMPOSE_PROJECT_LABEL) == project
     ]
+    if not matched:
+        members: list[ServiceMember] = []
+    elif include_workdir:
+        members = [
+            ServiceMember(
+                service=record["labels"].get(COMPOSE_SERVICE_LABEL) or record["name"],
+                container_id=record["id"],
+                container_name=record["name"],
+                workdir=record["workdir"],
+            )
+            for record in _inspect_all(runtime, [c.container_id for c in matched])
+        ]
+    else:
+        members = [
+            ServiceMember(
+                service=c.labels.get(COMPOSE_SERVICE_LABEL) or c.name,
+                container_id=c.container_id,
+                container_name=c.name,
+                workdir=None,
+            )
+            for c in matched
+        ]
     if not members:
         msg = (
             f"No running containers in compose project {project!r} "
             f"(matched on the {COMPOSE_PROJECT_LABEL} label)"
         )
-        projects = _running_projects(runtime)
+        projects = sorted({
+            p for p in (c.labels.get(COMPOSE_PROJECT_LABEL) for c in snapshot) if p
+        })
         if projects:
             msg += f"\n   Running compose projects: {', '.join(projects)}"
         else:

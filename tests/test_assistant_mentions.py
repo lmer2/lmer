@@ -80,8 +80,8 @@ class Slack:
     def get_replies(self, channel, ts, oldest=None, **kw):
         return [{"ts": ts, "user": SLACK_USER, "text": "root"}]
 
-    def post_message(self, channel, thread_ts, text):
-        self.posts.append((channel, thread_ts, text))
+    def post_message(self, channel, thread_ts, text, **kwargs):
+        self.posts.append((channel, thread_ts, thread_posts.signed(text, kwargs.get("footer"))))
         return "1700000003.000000"
 
     def open_dm(self, user_id):
@@ -118,7 +118,7 @@ class Matrix:
         return []
 
     def send_thread_text(self, room, root, text, **kwargs):
-        self.posts.append((room, root, text))
+        self.posts.append((room, root, thread_posts.signed(text, kwargs.get("footer"))))
         return "$answer"
 
     def direct_room(self, user):

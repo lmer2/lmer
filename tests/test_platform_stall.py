@@ -115,12 +115,13 @@ def test_delivery_posts_unattributed_so_no_connector_relays_it(monkeypatch):
         return {"posted": {}}
 
     monkeypatch.setattr(stall.thread_access, "post_thread", post_thread)
+    monkeypatch.setenv("LMER_HOST", "box")
 
     posted, failed = stall.deliver("hello", ["https://good/1", "https://bad/2"])
 
     assert posted == ["https://good/1"]
     assert failed == [{"thread": "https://bad/2", "error": "channel_not_found"}]
-    assert all(label == "lmer platform" and "poster" not in kwargs
+    assert all(label == "lmer platform · box" and "poster" not in kwargs
                for _p, _t, label, kwargs in calls)
 
 

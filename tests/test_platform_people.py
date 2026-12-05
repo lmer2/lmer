@@ -290,6 +290,7 @@ def test_no_registry_maps_nobody_and_tracking_does_not_run(platform_root):
     ({"people": [{**ALICE, "matrix": ["alice"]}]}, "not an MXID"),
     ({"people": [{**ALICE, "slack": "U0ALICE"}]}, "slack must be a list"),
     ({"people": [ALICE], "default_person": "carol"}, "default_person 'carol' is not a listed person"),
+    ({"people": [{**ALICE, "track_time": "no"}]}, "track_time must be true or false"),
     ({"people": {"alice": ALICE}}, "people must be a list"),
     ({"people": ["alice"]}, "must be an object"),
 ])
@@ -348,6 +349,7 @@ def test_time_settings_defaults(platform_root):
         "sweep_seconds": 30,
         "writer_name": "lmer timesheet",
         "writer_email": "timesheet@lmer.invalid",
+        "count_actions": True,
     }
     assert {setting.source for setting in settings.values()} == {"default"}
     config = cfg.load()
@@ -362,6 +364,7 @@ def test_time_settings_defaults(platform_root):
 TIME_VALUES = {
     "idle_grace_minutes": 7, "min_entry_seconds": 5, "pause_hours": 2, "title_max_age_days": 9,
     "sweep_seconds": 11, "writer_name": "Timesheet Bot", "writer_email": "bot@example.org",
+    "count_actions": False,
 }
 
 
@@ -452,6 +455,8 @@ def test_an_unusable_export_falls_through_to_the_file(platform_root, monkeypatch
     ({"time_writer_email": "nobody"}, "time_writer_email"),
     ({"time_writer_name": "Bot <bot@example.org>"}, "time_writer_name"),
     ({"time_writer_name": ""}, "time_writer_name"),
+    ({"time_count_actions": "off"}, "time_count_actions"),
+    ({"time_count_actions": 1}, "time_count_actions"),
 ])
 def test_an_unusable_time_setting_in_config_json_disables_tracking(platform_root, caplog, values, field):
     _write({"people": [ALICE], "default_person": "alice", **values})
@@ -463,12 +468,23 @@ def test_an_unusable_time_setting_in_config_json_disables_tracking(platform_root
     assert [problem.split(" ", 1)[0] for problem in config.time_problems] == [field]
     assert getattr(config, field) == (
         cfg.TIME_INT_SETTINGS[field].default if field in cfg.TIME_INT_SETTINGS
+        else cfg.TIME_BOOL_SETTINGS[field] if field in cfg.TIME_BOOL_SETTINGS
         else cfg.TIME_STR_SETTINGS[field]
     ), "the field keeps a usable value of its type"
     assert "time tracking is disabled" in caplog.text
     registry = people.Registry.from_config(config)
     assert not registry.enabled
     assert registry.person_for(_message("slack", author_id="U0ALICE")) is None
+
+
+def test_count_actions_reads_true_or_false_from_config_json_and_the_environment(platform_root, monkeypatch):
+    _write({"people": [ALICE], "time_count_actions": "false"})
+    config = cfg.load()
+    assert config.time_count_actions is False and config.time_tracking_enabled
+    monkeypatch.setenv("LMER_PLATFORM_TIME_COUNT_ACTIONS", "TRUE")
+    assert cfg.load().time_count_actions is True
+    monkeypatch.setenv("LMER_PLATFORM_TIME_COUNT_ACTIONS", "yes")
+    assert cfg.load().time_count_actions is False, "an unusable export costs its own layer only"
 
 
 def test_time_integers_have_their_own_log_keys_and_units():
@@ -504,3 +520,109 @@ def test_the_writer_token_comes_from_the_environment_only(platform_root, monkeyp
         cfg.time_settings()
     assert "stub-writer-credential" not in caplog.text
     assert "stub-writer-credential" not in str(cfg.load().to_dict())
+
+
+# --- the registry grants read (#754) ------------------------------------------
+
+def test_a_broken_time_setting_leaves_the_access_registry_whole(platform_root):
+    # Time tracking switches off, but grants keep reading every person: a typo
+    # in a time default must not revoke anyone's grants.
+    _write({"people": [ALICE, BOB], "default_person": "alice", "time_min_entry_seconds": -1})
+    config = cfg.load()
+
+    assert not people.Registry.from_config(config).enabled
+    access = people.Registry.for_access(config)
+    assert access.enabled
+    assert access.person_for_sender("slack", "U0BOB") == "bob"
+    assert access.person_for_sender("matrix", "@alice:example.org") == "alice"
+
+
+def test_a_broken_people_list_empties_the_access_registry_too(platform_root):
+    _write({"people": [ALICE, {**BOB, "slack": ["U0ALICE"]}]})
+    access = people.Registry.for_access(cfg.load())
+
+    assert not access.enabled
+    assert access.persons == ()
+    assert any("listed under both" in problem for problem in access.problems)
+
+
+# --- people the operator keeps out of time tracking (#777) ---------------------
+
+def test_a_person_without_track_time_is_tracked(platform_root):
+    registry = _registry(platform_root)
+
+    assert [person.key for person in registry.persons] == ["alice", "bob"]
+    assert registry.untracked == ()
+
+
+def test_a_not_tracked_person_maps_to_nobody_and_is_not_unmapped(platform_root):
+    registry = _registry(platform_root, people=[ALICE, {**BOB, "track_time": False}])
+    slack, request = _message("slack", author_id="U0BOB"), ("slack", "U0BOB")
+
+    assert registry.enabled
+    assert registry.person_for(slack) is None, "their messages start and extend nothing"
+    assert registry.unmapped(slack) is None, "listed, so never offered under Not listed yet"
+    assert registry.lists("slack:U0BOB")
+    assert registry.person_for_sender(*request) is None
+    assert registry.untracked_for(slack) == "bob"
+    assert registry.untracked_sender(*request) == "bob"
+    assert registry.untracked_person("bob").name == "Bob"
+    assert registry.person("bob") is None
+    assert registry.person_for(_message("slack", author_id="U0ALICE")) == "alice"
+
+
+def test_a_not_tracked_person_keeps_their_grants_identity(platform_root):
+    _write({"people": [ALICE, {**BOB, "track_time": False}], "default_person": "alice"})
+    access = people.Registry.for_access(cfg.load())
+
+    assert access.person_for_sender("slack", "U0BOB") == "bob"
+    assert access.person("bob").track_time is False
+
+
+def test_a_hand_edited_not_tracked_default_person_acts_for_nobody(platform_root, caplog):
+    people._WARNED_DEFAULT.discard("alice")
+    with caplog.at_level(logging.WARNING, logger="lmer_platform.people"):
+        registry = _registry(platform_root, people=[{**ALICE, "track_time": False}, BOB])
+
+    assert registry.enabled, "tracking stays on for everyone else"
+    assert registry.default_person is None
+    assert registry.person_for(_message("platform", author="operator", meta=BY_OPERATOR)) is None
+    assert registry.person_for(_message("slack", author_id="U0BOB")) == "bob"
+    assert "platform_default_person_not_tracked person=alice" in caplog.text
+
+
+def test_the_only_person_is_not_the_implied_default_when_not_tracked(platform_root):
+    _write({"people": [{**ALICE, "track_time": False}]})
+    registry = people.Registry.from_config(cfg.load())
+
+    assert registry.default_person is None
+    assert registry.persons == ()
+
+
+def test_a_malformed_track_time_turns_tracking_off_but_keeps_everyones_grants(platform_root):
+    _write({"people": [ALICE, {**BOB, "track_time": "false"}], "default_person": "alice"})
+    config = cfg.load()
+
+    assert not people.Registry.from_config(config).enabled
+    access = people.Registry.for_access(config)
+    assert access.enabled, "a time setting never revokes grants"
+    assert access.person_for_sender("slack", "U0ALICE") == "alice"
+    assert access.person_for_sender("slack", "U0BOB") == "bob"
+
+
+def test_the_not_tracked_view_holds_while_a_time_setting_is_broken(platform_root):
+    _write({"people": [ALICE, {**BOB, "track_time": False}], "default_person": "alice",
+            "time_min_entry_seconds": -1})
+    config = cfg.load()
+
+    assert not people.Registry.from_config(config).enabled
+    assert people.Registry.not_tracked(config).untracked_sender("slack", "U0BOB") == "bob"
+
+
+def test_the_web_chat_of_a_not_tracked_default_names_that_person(platform_root):
+    registry = _registry(platform_root, people=[{**ALICE, "track_time": False}, BOB])
+    web = _message("platform", author="operator", meta=BY_OPERATOR)
+
+    assert registry.untracked_default == "alice"
+    assert registry.untracked_for(web) == "alice"
+    assert registry.unmapped(web) is None

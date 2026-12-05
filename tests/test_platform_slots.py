@@ -17,7 +17,7 @@ import time
 
 import pytest
 
-from lmer_cli.service import ServiceError
+from lmer_cli.service import RunningContainer, ServiceError
 from lmer_platform import config as cfg
 from lmer_platform import registry, slots, store
 from tests.conftest import strip_lmer_env
@@ -310,10 +310,7 @@ def test_a_free_slot_with_a_running_service_reads_free(
 def test_a_stopped_service_is_its_own_state_not_free(
     platform_root, presets_file, monkeypatch
 ):
-    def _down(runtime, service_name, *, announce=True):
-        raise ServiceError(f"No running container matched '{service_name}'")
-
-    monkeypatch.setattr(slots, "resolve_container", _down)
+    monkeypatch.setattr(slots, "list_running_containers", lambda runtime: [])
     monkeypatch.setattr(slots, "_detected_runtime", lambda: "a-runtime")
     _store_slots([{"name": "webapp", "preset": "webapp_dev"}])
 
@@ -328,11 +325,11 @@ def test_the_probe_reason_is_the_resolvers_own_text_flattened(
     platform_root, presets_file, monkeypatch
 ):
     """A row is one line; the no-match message is several."""
-    def _down(runtime, service_name, *, announce=True):
-        raise ServiceError("No running container matched 'webapp-web'\n"
-                           "   Running containers: other-web")
-
-    monkeypatch.setattr(slots, "resolve_container", _down)
+    monkeypatch.setattr(
+        slots,
+        "list_running_containers",
+        lambda runtime: [RunningContainer("cid-other", "other-web", {})],
+    )
     monkeypatch.setattr(slots, "_detected_runtime", lambda: "a-runtime")
     _store_slots([{"name": "webapp", "preset": "webapp_dev"}])
 
@@ -398,23 +395,29 @@ def test_the_spawn_path_asks_for_a_fresh_answer(
     assert len(service_up) == 2
 
 
-def test_distinct_services_are_cached_separately(
-    platform_root, presets_file, service_up
+def test_distinct_services_are_evaluated_from_one_shared_snapshot(
+    platform_root, presets_file, monkeypatch
 ):
+    monkeypatch.setattr(
+        slots,
+        "list_running_containers",
+        lambda runtime: presets_file.append(runtime)
+        or [RunningContainer("cid-web", "webapp-web", {})],
+    )
     _store_slots([
         {"name": "a", "preset": "webapp_dev"},
         {"name": "b", "preset": "other_dev"},
     ])
 
-    slots.slot_rows(cfg.load())
+    rows = {r.definition.name: r for r in slots.slot_rows(cfg.load())}
 
-    assert sorted(service for _, service, _ in service_up) == [
-        "other-web", "webapp-web"
-    ]
+    assert presets_file == ["a-runtime"]
+    assert rows["a"].state == slots.SLOT_FREE
+    assert rows["b"].state == slots.SLOT_SERVICE_DOWN
 
 
 class _StuckRuntime:
-    """A resolver that does not answer until released: the runtime stuck
+    """A snapshot reader that does not answer until released: the runtime stuck
     behind a long container removal."""
 
     def __init__(self):
@@ -422,17 +425,20 @@ class _StuckRuntime:
         self.calls = 0
         self._lock = threading.Lock()
 
-    def __call__(self, runtime, service_name, *, announce=True):
+    def __call__(self, runtime):
         with self._lock:
             self.calls += 1
         self.release.wait(30)
-        return "container-id"
+        return [
+            RunningContainer("cid-web", "webapp-web", {}),
+            RunningContainer("cid-other", "other-web", {}),
+        ]
 
 
 @pytest.fixture
 def stuck_runtime(platform_root, presets_file, monkeypatch):
     stuck = _StuckRuntime()
-    monkeypatch.setattr(slots, "resolve_container", stuck)
+    monkeypatch.setattr(slots, "list_running_containers", stuck)
     yield stuck
     stuck.release.set()
 
@@ -450,8 +456,10 @@ def test_a_fleet_read_does_not_wait_out_a_runtime_that_cannot_answer(stuck_runti
     assert "did not answer" in row.reason
 
 
-def test_one_fleet_read_shares_one_wait_across_its_slots(stuck_runtime, monkeypatch):
-    """Waited per binding, N stuck slots would cost N waits on every poll."""
+def test_one_fleet_read_shares_one_wait_and_flight_across_its_slots(
+    stuck_runtime, monkeypatch
+):
+    """Waited per binding, N stuck slots would cost N flights and N waits on every poll."""
     monkeypatch.setattr(slots, "PROBE_WAIT_SECONDS", 1.0)
     _store_slots([
         {"name": "a", "preset": "webapp_dev"},
@@ -461,7 +469,7 @@ def test_one_fleet_read_shares_one_wait_across_its_slots(stuck_runtime, monkeypa
     rows = slots.slot_rows(cfg.load())
     elapsed = time.monotonic() - started
 
-    assert stuck_runtime.calls == 2
+    assert stuck_runtime.calls == 1
     assert [row.state for row in rows] == [slots.SLOT_UNKNOWN] * 2
     assert elapsed < 1.9, f"two stuck slots took {elapsed:.2f}s: waited once per slot"
 
@@ -471,11 +479,11 @@ def test_a_probe_that_raises_is_cached_with_what_happened(
 ):
     calls = []
 
-    def broken(runtime, service_name, *, announce=True):
-        calls.append(service_name)
+    def broken(runtime):
+        calls.append(runtime)
         raise RuntimeError("the resolver broke")
 
-    monkeypatch.setattr(slots, "resolve_container", broken)
+    monkeypatch.setattr(slots, "list_running_containers", broken)
     _store_slots([{"name": "webapp", "preset": "webapp_dev"}])
 
     first = slots.slot_rows(cfg.load())[0]
@@ -483,7 +491,7 @@ def test_a_probe_that_raises_is_cached_with_what_happened(
 
     assert "the resolver broke" in first.reason
     assert second.reason == first.reason
-    assert calls == ["webapp-web"]
+    assert calls == ["a-runtime"]
 
 
 def test_concurrent_fleet_reads_share_one_probe(stuck_runtime):
@@ -519,10 +527,10 @@ def test_a_stuck_refresh_serves_the_last_known_answer(
     assert slots.slot_rows(cfg.load())[0].state == slots.SLOT_FREE
 
     stuck = _StuckRuntime()
-    monkeypatch.setattr(slots, "resolve_container", stuck)
+    monkeypatch.setattr(slots, "list_running_containers", stuck)
     with slots._PROBE_LOCK:
-        for key, (_, reason, members) in list(slots._PROBE_CACHE.items()):
-            slots._PROBE_CACHE[key] = (time.monotonic() - 1, reason, members)
+        for runtime, (_, containers, err) in list(slots._PROBE_CACHE.items()):
+            slots._PROBE_CACHE[runtime] = (time.monotonic() - 1, containers, err)
     try:
         started = time.monotonic()
         row = slots.slot_rows(cfg.load())[0]
@@ -565,17 +573,17 @@ def test_the_spawn_path_still_waits_for_its_answer(platform_root, presets_file, 
     """An action must not run on a stale or unknown answer."""
     answered = []
 
-    def slow(runtime, service_name, *, announce=True):
+    def slow(runtime):
         time.sleep(slots.PROBE_WAIT_SECONDS + 0.5)
-        answered.append(service_name)
-        return "container-id"
+        answered.append(runtime)
+        return [RunningContainer("cid-web", "webapp-web", {})]
 
-    monkeypatch.setattr(slots, "resolve_container", slow)
+    monkeypatch.setattr(slots, "list_running_containers", slow)
     _store_slots([{"name": "webapp", "preset": "webapp_dev"}])
 
     status = slots.slot_status(cfg.load(), "webapp", cached=False)
 
-    assert answered == ["webapp-web"]
+    assert answered == ["a-runtime"]
     assert status.state == slots.SLOT_FREE
 
 
@@ -602,16 +610,16 @@ def test_the_probe_goes_through_the_shared_resolver_with_the_detected_runtime(
 
     slots.slot_rows(cfg.load())
 
-    assert service_up == [("a-runtime", "webapp-web", False)]
+    assert service_up == ["a-runtime"]
 
 
-def test_the_probe_does_not_announce(platform_root, presets_file, service_up):
+def test_the_probe_does_not_announce(platform_root, presets_file, service_up, capsys):
     """A success line per slot per poll would bury the daemon's log."""
     _store_slots([{"name": "webapp", "preset": "webapp_dev"}])
 
     slots.slot_rows(cfg.load())
 
-    assert all(announce is False for _, _, announce in service_up)
+    assert capsys.readouterr().err == ""
 
 
 def test_resolve_container_still_announces_by_default(monkeypatch, capsys):
@@ -619,7 +627,9 @@ def test_resolve_container_still_announces_by_default(monkeypatch, capsys):
     from lmer_cli import service
 
     monkeypatch.setattr(
-        service, "_docker_ps", lambda runtime, filter_arg: [("cid123456789", "web")]
+        service,
+        "list_running_containers",
+        lambda runtime: [service.RunningContainer("cid123456789", "web", {})],
     )
 
     service.resolve_container("a-runtime", "web")
@@ -1484,12 +1494,15 @@ def test_a_group_slot_resolves_to_its_project(platform_root, presets_file):
 def test_a_group_slot_probes_the_project_not_a_service(
     platform_root, presets_file
 ):
-    """One query for the group, and it asks about the project."""
+    """One shared query for the group, resolving members from the project label."""
     _store_slots([{"name": "stack", "preset": "stack_dev"}])
 
-    slots.slot_rows(cfg.load())
+    row = slots.slot_rows(cfg.load())[0]
 
-    assert presets_file == [("a-runtime", "stack", False)]
+    assert presets_file == ["a-runtime"]
+    assert row.service_group == "stack"
+    assert row.state == slots.SLOT_FREE
+    assert "web" in row.members and "db" in row.members
 
 
 def test_a_group_whose_project_is_down_reads_service_down(
@@ -1698,13 +1711,16 @@ def test_a_group_preset_whose_args_rebind_the_group_is_unusable(
 def test_group_members_are_read_uncached_for_the_record(presets_file):
     """What a spawn records comes from a fresh read, never the poll cache, and
     covers both spellings a slot preset could name a held container by."""
-    assert slots.group_members("stack") == [
+    expected = [
         # service names…
         "db", "web", "webapp-web",
         # …then the container names of the same containers.
         "stack-db-1", "stack-web-1", "stack-webapp-web-1",
     ]
-    assert presets_file == [("a-runtime", "stack", False)]
+    assert slots.group_members("stack") == expected
+    assert presets_file == ["a-runtime"]
+    assert slots.group_members("stack") == expected
+    assert presets_file == ["a-runtime", "a-runtime"]
 
 
 def test_group_members_raises_when_the_project_is_gone(presets_file):
@@ -1726,3 +1742,137 @@ def test_an_occupant_carries_a_schema_two_launch_s_uid_and_only_then():
     assert slots._occupant_of({"id": "s-2", "run": run}) == {
         "session_id": "s-2", "host": "h", "project": "p", "slug": "chat",
     }
+
+
+class TestSharedSnapshotProbing:
+    """Multi-slot polls share one running-container snapshot per TTL."""
+
+    @pytest.fixture
+    def multi_presets(self, tmp_path, monkeypatch):
+        from tests.conftest import SLOT_PRESETS
+
+        presets = dict(SLOT_PRESETS)
+        for i in range(1, 4):
+            presets[f"stopped_{i}"] = {"checkout": "/srv/s", "service": f"down-{i}"}
+        path = tmp_path / "slot-presets.json"
+        path.write_text(json.dumps(presets), encoding="utf-8")
+        monkeypatch.setenv("LMER_PRESETS_FILE", str(path))
+        monkeypatch.setattr(slots, "_detected_runtime", lambda: "a-runtime")
+        return path
+
+    def test_multiple_slots_and_groups_share_one_snapshot_per_ttl(
+        self, platform_root, multi_presets, monkeypatch
+    ):
+        from lmer_cli.service import (
+            COMPOSE_PROJECT_LABEL,
+            COMPOSE_SERVICE_LABEL,
+            RunningContainer,
+        )
+
+        snapshot = [
+            RunningContainer("cid-web", "webapp-web", {}),
+            RunningContainer(
+                "cid-stack-web",
+                "stack-web-1",
+                {COMPOSE_PROJECT_LABEL: "stack", COMPOSE_SERVICE_LABEL: "web"},
+            ),
+            RunningContainer(
+                "cid-stack-db",
+                "stack-db-1",
+                {COMPOSE_PROJECT_LABEL: "stack", COMPOSE_SERVICE_LABEL: "db"},
+            ),
+        ]
+        calls = []
+
+        def fake_list(runtime):
+            calls.append(runtime)
+            return list(snapshot)
+
+        monkeypatch.setattr(slots, "list_running_containers", fake_list)
+        clock = _Clock()
+        monkeypatch.setattr(slots, "time", clock)
+
+        _store_slots([
+            {"name": "d1", "preset": "stopped_1"},
+            {"name": "d2", "preset": "stopped_2"},
+            {"name": "d3", "preset": "stopped_3"},
+            {"name": "up", "preset": "webapp_dev"},
+            {"name": "grp", "preset": "stack_dev"},
+        ])
+
+        first = {r.definition.name: r for r in slots.slot_rows(cfg.load())}
+        assert calls == ["a-runtime"]
+        assert first["d1"].state == slots.SLOT_SERVICE_DOWN
+        assert first["d2"].state == slots.SLOT_SERVICE_DOWN
+        assert first["d3"].state == slots.SLOT_SERVICE_DOWN
+        assert first["up"].state == slots.SLOT_FREE
+        assert first["grp"].state == slots.SLOT_FREE
+        assert "db" in first["grp"].members and "web" in first["grp"].members
+
+        # Subsequent read inside TTL makes zero calls.
+        second = {r.definition.name: r for r in slots.slot_rows(cfg.load())}
+        assert calls == ["a-runtime"]
+        assert [r.state for r in second.values()] == [r.state for r in first.values()]
+
+        # Expiry triggers one refresh call across every slot.
+        clock.now += slots.PROBE_TTL_SECONDS + 1
+        slots.slot_rows(cfg.load())
+        assert calls == ["a-runtime", "a-runtime"]
+
+    def test_uncached_multi_slot_read_queries_once(
+        self, platform_root, multi_presets, monkeypatch
+    ):
+        from lmer_cli.service import RunningContainer
+
+        calls = []
+        monkeypatch.setattr(
+            slots,
+            "list_running_containers",
+            lambda rt: calls.append(rt) or [RunningContainer("cid1", "webapp-web", {})],
+        )
+        _store_slots([
+            {"name": "d1", "preset": "stopped_1"},
+            {"name": "up", "preset": "webapp_dev"},
+            {"name": "grp", "preset": "stack_dev"},
+        ])
+
+        rows = {r.definition.name: r for r in slots.slot_rows(cfg.load(), cached=False)}
+        assert calls == ["a-runtime"]
+        assert rows["up"].state == slots.SLOT_FREE
+        assert rows["d1"].state == slots.SLOT_SERVICE_DOWN
+        assert rows["grp"].state == slots.SLOT_SERVICE_DOWN
+
+    def test_stuck_snapshot_runs_one_flight_across_slots(
+        self, platform_root, multi_presets, monkeypatch
+    ):
+        from lmer_cli.service import RunningContainer
+
+        release = threading.Event()
+        calls = []
+
+        def stuck(runtime):
+            calls.append(runtime)
+            release.wait(30)
+            return [RunningContainer("cid1", "webapp-web", {})]
+
+        monkeypatch.setattr(slots, "PROBE_WAIT_SECONDS", 0.2)
+        monkeypatch.setattr(slots, "list_running_containers", stuck)
+        _store_slots([
+            {"name": "d1", "preset": "stopped_1"},
+            {"name": "up", "preset": "webapp_dev"},
+        ])
+        try:
+            started = time.monotonic()
+            rows = slots.slot_rows(cfg.load())
+            elapsed = time.monotonic() - started
+            assert elapsed < 1.5
+            assert calls == ["a-runtime"]
+            assert [r.state for r in rows] == [slots.SLOT_UNKNOWN, slots.SLOT_UNKNOWN]
+        finally:
+            release.set()
+
+        deadline = time.monotonic() + 10
+        while slots.slot_rows(cfg.load())[1].state != slots.SLOT_FREE:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert calls == ["a-runtime"]

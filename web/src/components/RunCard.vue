@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import {
   mdiAccountMultipleOutline, mdiRobotOutline, mdiChevronRight,
   mdiClipboardTextOutline, mdiEyeOffOutline, mdiLinkVariant, mdiOpenInNew,
@@ -11,7 +11,9 @@ import {
   portUrl, shortTarget, stateMeta, targetLink, targetRef, toneColor,
 } from '../format.js'
 import { assistantName } from '../ratchet.js'
+import { statusView } from '../status.js'
 import { burnLabel, burnTitle } from '../usage.js'
+import ActivityChip from './ActivityChip.vue'
 import StatusStrip from './StatusStrip.vue'
 import ThreadLinks from './ThreadLinks.vue'
 
@@ -45,51 +47,30 @@ defineEmits(['open', 'forget', 'open-chat', 'threads-changed'])
 const meta = computed(() => stateMeta(props.run.state))
 const ledger = computed(() => ledgerSummary(props.run.ledger))
 
-// What the run says about itself, which is not what the chip says: the state in
-// `meta` is *derived*, and liveness outranks a non-terminal committed record by
-// design (spec D24) — so a live session reads "running" while its own state.yaml
-// can say it is paused, or say nothing yet. A terminal status is the exception:
-// the chip reads "complete" and the session is still reported, so a finished run
-// that is still up does not read as one still working (issue 308). A row carrying
-// only the derived word makes that disagreement invisible, and the disagreement is
-// the thing an operator has to be able to see from the fleet.
-//
-// The status and not the phase, since the operator asked for the phase to be shown
-// plainly (2026-07-29): a phase is where the work has got to, which is what the row
-// is *for*, so it went up to the identity line. What stays here is the one value
-// that competes with the state chip and therefore has to stay quieter than it.
-//
-// Labelled, because "in-progress" under a chip reading "running" is two
-// state-shaped words with nothing saying which is whose. Null when the run has
-// recorded nothing — every run in its first seconds — so the element is absent
-// rather than an empty slot held open on every row.
-const committed = computed(
-  () => (props.run.status ? `status: ${props.run.status}` : null),
-)
+// What the run records about itself, which is not what the state chip says: that is
+// derived, and liveness outranks a non-terminal committed record (spec D24), so a
+// live session reads "running" whatever state.yaml says. A terminal status is the
+// exception and the session is still reported. Showing both is what
+// makes a disagreement visible from the fleet. Null while the run has recorded
+// nothing, so no empty slot is held open.
+const recorded = computed(() => statusView(props.run.status))
 
-// How long the live session's harness has been quiet, which is the one thing the
-// state chip cannot say: while a run is non-terminal the chip reads `running` from
-// the moment a session starts until the moment it exits (spec D24 — run state moves
-// at the *end*), so a run that finished its work and is sitting at its prompt looks
-// exactly like one that
-// is working. "idle 22m" is what tells them apart, and it is the difference
-// between winding a run down and interrupting it.
+// Time since the session's terminal last drew anything, as the daemon measured it
+// on its own monotonic clock, so nothing about this device's clock can turn a busy
+// session into an idle-looking one. Absent is ordinary (no live session, an
+// unreachable one, an image that predates the fact) and renders nothing rather
+// than an idle of zero, which would read as "just did something".
 //
-// The daemon's own seconds rather than an age computed here from a timestamp: the
-// number was measured by one monotonic clock in the process that saw the output
-// (lmer_cli.supervisor), so nothing about *this* device's clock can turn a busy
-// session into an idle-looking one — the exposure `ago()` accepts for a commit
-// time it has no other form of. The cost is that it is as fresh as the last poll,
-// which is invisible at the resolutions `duration()` renders.
-//
-// Absent renders nothing, and absent is ordinary: a run with no live session, a
-// session the platform cannot reach, and one whose image predates the fact all
-// report nothing rather than an idle of zero — which would read as "just did
-// something", the opposite of what is known.
+// Shown only where the activity chip cannot speak: with no chip, or while it reads
+// "Activity unknown". Beside a chip that says "Idle 8s" it is a second idle
+// measurement of something else.
 const idle = computed(() => {
   const label = duration(props.run.session?.activity?.idle_seconds)
   return label ? `idle ${label}` : null
 })
+const chipShown = computed(() => !!(props.run.live && props.run.session))
+const chipBlind = ref(false)
+const showIdle = computed(() => !!idle.value && (!chipShown.value || chipBlind.value))
 
 // When the orchestrator last looked at this run (issue 244). Beside the other time
 // facts rather than up by the chip: it says nothing about the run — which may be
@@ -323,28 +304,33 @@ const forgettable = computed(
         >{{ resource ? resource.label : shortTarget(run.target) }}</v-chip>
       </div>
 
-      <!-- The run's own words about itself, and deliberately the quietest thing in
-           the row: small, dimmed, and below both the state chip and the identity.
-           Subordinate is the whole design — the chip is the platform's verdict and
-           has to keep winning the glance, while this is the record that verdict was
-           derived from, there to be read once the chip has made you look. Painting
-           it, sizing it up, or giving it a chip of its own would put a second
-           state-shaped thing in the row for the eye to arbitrate between. -->
-      <div class="d-flex flex-wrap ga-3 text-body-small text-medium-emphasis mt-2">
-        <span
-          v-if="committed"
+      <!-- The run's own record and the session's own activity, below the state chip and
+           the identity. Small, unpainted chips at the activity chip's size, so they stay
+           quieter than the state chip, which is the platform's verdict and has to keep
+           winning the glance. Icon and word carry each one; colour is urgency here. -->
+      <div class="d-flex flex-wrap align-center ga-3 text-body-small text-medium-emphasis mt-2">
+        <v-chip
+          v-if="recorded"
+          class="run-status"
+          size="x-small"
+          variant="tonal"
+          label
+          :prepend-icon="recorded.icon"
           title="what the run records about itself; the chip above is what the platform derived"
-        >{{ committed }}</span>
+        >{{ recorded.label }}</v-chip>
+        <ActivityChip
+          v-if="chipShown"
+          :activity="run.session.activity"
+          :session-id="run.session.id"
+          size="x-small"
+          @blind="chipBlind = $event"
+        />
         <span v-if="ledger">{{ ledger }}</span>
-        <!-- Beside the run's age rather than up by the chip: it is a fact the
-             chip's verdict does not contain, not a competing verdict, and the two
-             time facts belong to each other — one is when the run last committed
-             anything, the other is when its session last drew anything. The
-             tooltip is the wall-clock moment the container dated it to, the same
-             way the age's tooltip is the timestamp behind it. -->
         <span
-          v-if="idle"
-          :title="run.session?.activity?.last_output_at || ''"
+          v-if="showIdle"
+          :title="run.session?.activity?.last_output_at
+            ? `time since the terminal last drew output, at ${run.session.activity.last_output_at}`
+            : 'time since the terminal last drew output'"
         >{{ idle }}</span>
         <!-- Lifted by emphasis rather than colour when the run has gone
              unchecked: findable while scanning, without competing with the

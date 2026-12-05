@@ -298,7 +298,6 @@ def test_service_mode_scrubs_env_without_touching_checkout_config(
     monkeypatch.setattr(clone_and_exec, "provision_documentation", lambda *args: None)
     monkeypatch.setattr(clone_and_exec, "clone_aux_repos", lambda *args: None)
     monkeypatch.setattr(clone_and_exec, "setup_napkin_and_links", lambda *args, **kwargs: None)
-    monkeypatch.setattr(clone_and_exec, "_trust_mise_config", lambda *args: None)
     monkeypatch.setattr(clone_and_exec, "find_runner", lambda *args: "/bin/true")
     monkeypatch.setattr(clone_and_exec, "dispatch_runner", lambda *args: 0)
 
@@ -459,3 +458,104 @@ def test_fresh_secondary_clone_on_bind_mount_persists_no_local_helper(
     assert ".git-credentials-" not in config
     credential_files = list(session_home.glob(".git-credentials-*-*"))
     assert len(credential_files) == 1
+
+
+class TestHostScopedGitCredentials:
+    """Issue #568: session host-level GIT_CONFIG_* fallback for same-host deps."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_cred_env(self, monkeypatch):
+        prefixes = ("GITLAB_TOKEN", "GIT_CONFIG")
+        exact = (
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "LMER_GITLAB_TOKEN_HOST",
+            "LMER_WORK_REPO",
+            "LMER_WORK_REPO_TOKEN",
+        )
+        for key in list(os.environ):
+            if key.startswith(prefixes) or key in exact:
+                monkeypatch.delenv(key, raising=False)
+        try:
+            yield
+        finally:
+            for key in list(os.environ):
+                if key.startswith(prefixes) or key in exact:
+                    os.environ.pop(key, None)
+
+    def test_unsanitize_gitlab_token_host(self):
+        assert clone_and_exec._unsanitize_gitlab_token_host("gitlab_example_com") == "gitlab.example.com"
+        assert clone_and_exec._unsanitize_gitlab_token_host("my__gitlab_example_com") == "my-gitlab.example.com"
+        assert clone_and_exec._unsanitize_gitlab_token_host("worklog") is None
+        assert clone_and_exec._unsanitize_gitlab_token_host("") is None
+        assert clone_and_exec._unsanitize_gitlab_token_host("_bad_com") is None
+
+    def test_host_helper_covers_same_host_deps_while_preserving_per_repo_isolation(
+        self, tmp_path, session_home, monkeypatch
+    ):
+        monkeypatch.setenv("GITLAB_TOKEN_git_example_com", "host-shared-token")
+        monkeypatch.setenv("GITLAB_TOKEN_worklog", "work-only-token")
+        monkeypatch.setenv("LMER_WORK_REPO_TOKEN", "work-repo-only")
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", "Existing")
+
+        gitconfig = session_home / ".gitconfig"
+        gitconfig.write_text("[user]\n\temail = dev@example.com\n")
+        gitconfig_before = gitconfig.read_text()
+
+        written = clone_and_exec._configure_host_git_credentials()
+        assert len(written) == 1
+        assert stat.S_IMODE(written[0].stat().st_mode) == 0o600
+        assert os.environ["GIT_CONFIG_COUNT"] == "2"
+        assert os.environ["GIT_CONFIG_KEY_0"] == "user.name"
+        assert os.environ["GIT_CONFIG_KEY_1"] == "credential.https://git.example.com.helper"
+        assert gitconfig.read_text() == gitconfig_before
+
+        # Repo with dedicated per-repo credential still keeps its own token.
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git("init", cwd=repo)
+        _, repo_cred = clone_and_exec._write_session_git_credential(
+            "https://oauth2:dedicated-repo-token@git.example.com/org/first.git"
+        )
+        clone_and_exec._persist_git_credential_helper(repo, repo_cred)
+
+        own_fill = _git(
+            "credential", "fill", cwd=repo,
+            input_text="protocol=https\nhost=git.example.com\npath=org/first.git\n\n",
+        )
+        assert "password=dedicated-repo-token" in own_fill
+
+        # Unrelated same-host private dependency falls back to the host token.
+        dep_fill_in_repo = _git(
+            "credential", "fill", cwd=repo,
+            input_text="protocol=https\nhost=git.example.com\npath=org/private-dep.git\n\n",
+        )
+        assert "password=host-shared-token" in dep_fill_in_repo
+
+        dep_fill_outside = _git(
+            "credential", "fill", cwd=tmp_path,
+            input_text="protocol=https\nhost=git.example.com\npath=org/private-dep.git\n\n",
+        )
+        assert "password=host-shared-token" in dep_fill_outside
+
+    def test_generic_gitlab_token_stays_scoped_to_issuing_host(
+        self, session_home, monkeypatch
+    ):
+        monkeypatch.setenv("GITLAB_TOKEN", "generic-token")
+        monkeypatch.setenv("LMER_WORK_REPO", "https://git.example.com/group/project.git")
+        written = clone_and_exec._configure_host_git_credentials()
+        assert len(written) == 1
+        assert os.environ["GIT_CONFIG_KEY_0"] == "credential.https://git.example.com.helper"
+        other_fill = subprocess.run(
+            ["git", "credential", "fill"],
+            cwd=session_home,
+            input="protocol=https\nhost=other.example.com\npath=a/b.git\n\n",
+            text=True,
+            capture_output=True,
+            check=False,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+        assert other_fill.returncode != 0
+        assert "generic-token" not in (other_fill.stdout + other_fill.stderr)

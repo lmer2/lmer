@@ -1,10 +1,12 @@
-"""Tests for the Claude-command to pi prompt-template converter."""
+"""Tests for the Claude-command to pi prompt-template / agy skill converter."""
 
 from pathlib import Path
 
 from lmer_cli.container.prompt_templates import (
     convert_command_text,
+    convert_command_to_agy_skill,
     main,
+    render_agy_skills,
     render_prompt_templates,
 )
 
@@ -128,3 +130,65 @@ class TestMain:
     def test_main_quiet_when_nothing_to_render(self, tmp_path, capsys):
         assert main([str(tmp_path / "prompts"), str(tmp_path / "missing")]) == 0
         assert "Rendered" not in capsys.readouterr().out
+
+    def test_main_agy_skills_format(self, tmp_path, capsys):
+        src = tmp_path / "cmds"
+        src.mkdir()
+        (src / "start.md").write_text(
+            "---\ndescription: Start task (supports work modes: finish, phasic)\n"
+            "allowed-tools: Bash(work:*)\n---\n!bash /Agents/global/hooks/start.sh\n"
+        )
+        target = tmp_path / "skills"
+        assert main(["--format", "agy-skills", str(target), str(src)]) == 0
+        skill = target / "start" / "SKILL.md"
+        assert skill.is_file()
+        assert "Rendered 1 agy slash-command skill(s)" in capsys.readouterr().out
+
+
+class TestConvertCommandToAgySkill:
+    def test_quotes_name_and_description_with_colons(self):
+        src = (
+            "---\n"
+            "description: Start task by reading instructions (supports work modes: finish, phasic)\n"
+            "argument-hint: [mode]\n"
+            "allowed-tools: Bash(work:*)\n"
+            "---\n\n"
+            "Load instructions:\n\n"
+            "!bash /Agents/global/hooks/start.sh\n"
+        )
+        out = convert_command_to_agy_skill("start", src)
+        assert 'name: "start"\n' in out
+        assert (
+            'description: "Start task by reading instructions '
+            '(supports work modes: finish, phasic)"\n'
+        ) in out
+        assert "allowed-tools" not in out
+        assert "argument-hint" not in out
+        assert "!bash /Agents/global/hooks/start.sh" not in out
+        assert (
+            "Run `bash /Agents/global/hooks/start.sh` now and follow the "
+            "instructions in its output." in out
+        )
+        assert "$ARGUMENTS" not in out
+
+    def test_fallback_description_when_missing(self):
+        out = convert_command_to_agy_skill("doctor", "Just check health.\n")
+        assert 'name: "doctor"\n' in out
+        assert 'description: "Run lmer /doctor command"\n' in out
+        assert "Just check health." in out
+
+
+class TestRenderAgySkills:
+    def test_renders_skills_with_work_override(self, tmp_path):
+        global_src = tmp_path / "global"
+        work_src = tmp_path / "work"
+        global_src.mkdir()
+        work_src.mkdir()
+        (global_src / "start.md").write_text("---\ndescription: global start\n---\ng\n")
+        (global_src / "Gate-Check.md").write_text("---\ndescription: run gate\n---\nc\n")
+        (work_src / "start.md").write_text("---\ndescription: work start\n---\nw\n")
+
+        target = tmp_path / "skills"
+        assert render_agy_skills(target, [global_src, work_src]) == 2
+        assert 'description: "work start"' in (target / "start" / "SKILL.md").read_text()
+        assert 'name: "gate-check"' in (target / "gate-check" / "SKILL.md").read_text()

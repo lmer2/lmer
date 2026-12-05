@@ -10,20 +10,26 @@ as messages.
 from __future__ import annotations
 
 import html
+import json
+import socket
+import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from dataclasses import replace
 
 import pytest
 import requests
+import uvicorn
 
 from ask_channel import bus
 from lmer_cli import comms, supervisor, targets, thread_access, thread_posts
-from slack_chat import connector, registry
+from slack_chat import connector, push, registry
 from slack_chat.client import SlackError
 from tests.conftest import drain_connectors, strip_lmer_env
-from tests.timing_budgets import CONNECT_EXPIRED, DRAIN, JOIN, QUIET, outlast
+from tests.timing_budgets import CONNECT_EXPIRED, DRAIN, HANDOFF, JOIN, QUIET, outlast
 from tests.test_lmer_signal_cli import _Session
 
 
@@ -73,10 +79,12 @@ class FakeSlack:
     def auth_test(self):
         return self.bot_user_id
 
-    def post_message(self, channel, thread_ts, text, *, connection_notice=False):
+    def post_message(self, channel, thread_ts, text, *, footer=None, connection_notice=False):
         self.attempts += 1
         if self.fail_post:
             raise SlackError("rate limited", code="ratelimited")
+        # What a reader sees as plain text: the footer is the last line.
+        text = thread_posts.signed(text, footer)
         ts = f"{1700000000 + len(self.posted)}.000100"
         self.posted.append((channel, thread_ts, text))
         # The bot's own post shows up in the thread, like the real thing.
@@ -1082,12 +1090,14 @@ class TestConfig:
 # ---------------------------------------------------------------------------
 
 
-def _free_port() -> int:
-    import socket
-
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+def _reserved_port() -> socket.socket:
+    """A bound, not listening, socket: connections to it are refused, as to a
+    free port, and no other socket can take the port before the test serves on
+    it. Handing over only the number let another process's socket take it under
+    load, and uvicorn then died on the bind (#771 item 8)."""
+    reserved = socket.socket()
+    reserved.bind(("127.0.0.1", 0))
+    return reserved
 
 
 class TestStartingBeforeTheSupervisor:
@@ -1110,71 +1120,84 @@ class TestStartingBeforeTheSupervisor:
         )
         return log, slack, connector.SlackConnector(config, slack=slack, notify=notify)
 
-    def _serve(self, log, port):
+    def _serve_on(self, log, reserved):
+        """The supervisor's server on a socket the test already holds, started as
+        ``_start_fastapi_server`` starts it; ``log=None`` serves without a bus."""
         buf = supervisor.OutputBuffer(limit=4096)
         app = supervisor._build_fastapi_app(buf, lambda data: len(data), "tok", comms=log)
-        return supervisor._start_fastapi_server(app, "127.0.0.1", port)
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False))
+        server.install_signal_handlers = lambda: None
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [reserved]},
+                                  name="lmer-supervisor-fastapi", daemon=True)
+        thread.start()
+
+        def shutdown() -> None:
+            server.should_exit = True
+
+        return thread, shutdown
 
     def test_it_waits_for_the_port_and_then_carries_the_thread(self, tmp_path):
-        port = _free_port()
-        log, slack, conn = self._connector(tmp_path, port)
-        conn.start()
-        time.sleep(QUIET)  # nothing is listening; the connector must still be alive
-        assert not slack.posted
-        thread, shutdown = self._serve(log, port)
-        try:
-            log.append(kind="milestone", text="pushed", source=comms.Source("agent"))
-            deadline = time.monotonic() + JOIN
-            while time.monotonic() < deadline and not slack.posted:
-                time.sleep(0.05)
-            assert [text for _, _, text in slack.posted] == ["🏁 pushed"]
-        finally:
-            conn.stop()
-            shutdown()
-            thread.join(timeout=JOIN)
+        with _reserved_port() as reserved:
+            log, slack, conn = self._connector(tmp_path, reserved.getsockname()[1])
+            served = None
+            try:
+                conn.start()
+                time.sleep(QUIET)  # nothing is listening; the connector must still be alive
+                assert not slack.posted
+                served = self._serve_on(log, reserved)
+                log.append(kind="milestone", text="pushed", source=comms.Source("agent"))
+                deadline = time.monotonic() + JOIN
+                while time.monotonic() < deadline and not slack.posted:
+                    time.sleep(0.05)
+                assert [text for _, _, text in slack.posted] == ["🏁 pushed"]
+            finally:
+                conn.stop()
+                if served:
+                    thread, shutdown = served
+                    shutdown()
+                    thread.join(timeout=JOIN)
 
     def test_a_supervisor_that_answers_without_a_bus_is_a_definite_no(self, tmp_path):
         """Not every refusal is worth waiting on: a pre-#407 image answers, and
         waiting 15 minutes for a bus it will never grow is not the behaviour."""
-        port = _free_port()
-        log, slack, conn = self._connector(tmp_path, port, budget=outlast(JOIN))
-        buf = supervisor.OutputBuffer(limit=4096)
-        app = supervisor._build_fastapi_app(buf, lambda data: len(data), "tok")  # no comms
-        thread, shutdown = supervisor._start_fastapi_server(app, "127.0.0.1", port)
+        with _reserved_port() as reserved:
+            log, slack, conn = self._connector(tmp_path, reserved.getsockname()[1], budget=outlast(JOIN))
+            thread, shutdown = self._serve_on(None, reserved)
+            said: list = []
+            conn._notify = said.append
+            try:
+                conn.start()
+                deadline = time.monotonic() + JOIN
+                while time.monotonic() < deadline and not said:
+                    time.sleep(0.05)
+                assert said and "never came up" in said[0], "a definite no must not wait out the budget"
+            finally:
+                conn.stop()
+                shutdown()
+                thread.join(timeout=JOIN)
+
+    def test_the_give_up_is_said_out_loud(self, tmp_path):
         said: list = []
-        conn._notify = said.append
-        try:
+        with _reserved_port() as reserved:
+            log, slack, conn = self._connector(
+                tmp_path, reserved.getsockname()[1], budget=CONNECT_EXPIRED, notify=said.append)
             conn.start()
             deadline = time.monotonic() + JOIN
             while time.monotonic() < deadline and not said:
                 time.sleep(0.05)
-            assert said and "never came up" in said[0], "a definite no must not wait out the budget"
-        finally:
             conn.stop()
-            shutdown()
-            thread.join(timeout=JOIN)
-
-    def test_the_give_up_is_said_out_loud(self, tmp_path):
-        port = _free_port()
-        said: list = []
-        log, slack, conn = self._connector(tmp_path, port, budget=CONNECT_EXPIRED, notify=said.append)
-        conn.start()
-        deadline = time.monotonic() + JOIN
-        while time.monotonic() < deadline and not said:
-            time.sleep(0.05)
-        conn.stop()
         assert said and "never came up" in said[0] and "will not hear the session" in said[0]
 
     def test_stopping_during_the_wait_says_nothing(self, tmp_path):
         """A session that ends while the connector is still waiting is not a
         failure to report."""
-        port = _free_port()
         said: list = []
-        log, slack, conn = self._connector(tmp_path, port, notify=said.append)
-        conn.start()
-        time.sleep(QUIET)
-        conn.stop()
-        time.sleep(QUIET)
+        with _reserved_port() as reserved:
+            log, slack, conn = self._connector(tmp_path, reserved.getsockname()[1], notify=said.append)
+            conn.start()
+            time.sleep(QUIET)
+            conn.stop()
+            time.sleep(QUIET)
         assert said == []
 
 
@@ -1272,7 +1295,8 @@ def test_assistant_reply_reaches_slack_and_human_reply_reaches_its_pty(rig):
     rig.connector.start()
     try:
         rig.agent("message", "hello from the assistant")
-        rig.wait_until(lambda: any("[Ratchet] hello from the assistant" in text for _, _, text in rig.slack.posted))
+        rig.wait_until(lambda: any(text == "hello from the assistant\nSent by Ratchet"
+                                   for _, _, text in rig.slack.posted))
         rig.slack.human_says("hello back")
         rig.wait_until(lambda: b"hello back" in b"".join(rig.sink))
         assert b"[slack \xc2\xb7 tester] hello back" in b"".join(rig.sink)
@@ -1447,3 +1471,324 @@ class TestOutboundRedaction:
             assert _SHAPED not in repr(payload) and _ENV_VALUE not in repr(payload)
         assert sent[0][1]["text"].startswith("❓ use ***REDACTED***?\n1. yes ***REDACTED***\n2. no\n")
         assert "***REDACTED***" in sent[1][1]["blocks"][0]["text"]["text"]
+
+
+def test_the_connectors_own_slack_client_bounds_every_call(monkeypatch):
+    """auth.test and the notice posts went through a client with no timeout."""
+    config = connector.ConnectorConfig(
+        supervisor_url="http://testserver", supervisor_token="tok",
+        channel="C1", thread_ts="1699999999.000000", bot_token="xoxb-test",
+    )
+    client = connector.SlackConnector(config).slack
+    seen = []
+
+    def request(method, url, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        response = MagicMock(status_code=200, headers={})
+        response.json.return_value = {"ok": True, "user_id": "U1"}
+        return response
+
+    monkeypatch.setattr(client.session, "request", request)
+    assert client.auth_test() == "U1"
+    assert seen == [connector.SLACK_REQUEST_TIMEOUT]
+
+
+# ---------------------------------------------------------------------------
+# Socket Mode push as a hint (#687)
+# ---------------------------------------------------------------------------
+
+
+class _Clock:
+    """Wall time for the daemon's push records, steerable into the past."""
+
+    def __init__(self):
+        self.offset = 0.0
+
+    def __call__(self):
+        return time.time() + self.offset
+
+
+class TestPushHints:
+    THREAD = "1699999999.000000"
+
+    @staticmethod
+    def _slow(rig, seconds=30.0):
+        """Polling so slow that only a hint or a nudge can explain a prompt read."""
+        rig.connector.config = replace(rig.config, poll_seconds=seconds, idle_poll_seconds=seconds)
+
+    @staticmethod
+    def _watch(rig):
+        rig.connector._ensure_ready()
+        watch = rig.connector._push_watch()
+        assert watch is not None and watch.directory == push.thread_directory("C1", TestPushHints.THREAD)
+        return watch
+
+    @staticmethod
+    def _pushing(clock=None):
+        """A daemon connected 100 s ago that has since seen a thread reply in C1."""
+        clock = clock or _Clock()
+        publisher = push.Publisher("xoxb-test", clock=clock)
+        clock.offset = -100
+        publisher.connected()
+        clock.offset = -90
+        publisher.thread_event("C1", "1699990000.000000", "1699990001.000000")
+        clock.offset = 0
+        publisher.heartbeat()
+        return publisher, clock
+
+    @staticmethod
+    def _texts(rig):
+        return [record.text for record in rig.log.read_since(0)[0]]
+
+    @staticmethod
+    def _timed_wait(conn, stop_after=None):
+        if stop_after is not None:
+            threading.Timer(stop_after, conn._stop.set).start()
+        started = time.monotonic()
+        assert conn._inbound_wait() == 0
+        return time.monotonic() - started
+
+    def test_a_hint_in_a_pushing_channel_is_read_at_once(self, rig):
+        """G3: a quiet thread's reply reaches the session in seconds, not at the next poll."""
+        self._slow(rig, connector.MAX_POLL_SECONDS)  # longer than the wait below: only the hint can explain a read
+        publisher, _ = self._pushing()
+        rig.connector.start()
+        rig.wait_until(lambda: rig.connector._replayed)
+        ts = rig.slack.human_says("are you there?")
+        started = time.monotonic()
+        publisher.thread_event("C1", self.THREAD, ts)
+        rig.wait_until(lambda: any("are you there?" in text for text in self._texts(rig)))
+        assert time.monotonic() - started < JOIN
+
+    def test_with_the_app_unchanged_the_wait_is_todays_interval(self, rig):
+        """No event ever arrives, so the channel never counts as pushing."""
+        self._watch(rig)
+        self._slow(rig, 0.3)
+        push.Publisher("xoxb-test").connected()
+        rig.connector._inbound_once()  # handles the connect nudge
+        elapsed = self._timed_wait(rig.connector)
+        assert 0.3 <= elapsed < 0.3 + JOIN
+        assert rig.connector._inbound_interval() == 0.3, "the interval schedule is untouched"
+
+    def test_a_pushing_channel_waits_for_the_safety_poll_not_the_interval(self, rig):
+        self._watch(rig)
+        self._slow(rig, 0.3)
+        self._pushing()
+        rig.connector._inbound_once()  # handles the connect nudge
+        assert self._timed_wait(rig.connector, stop_after=1.5) >= 1.4, (
+            "a live channel does not poll on the 0.3 s interval")
+
+    def test_a_nudge_is_read_at_once_whatever_the_mode(self, rig):
+        """A reconnect or daemon start makes every live connector read once."""
+        self._watch(rig)  # its lease names this live process in owner.json
+        self._slow(rig)
+        push.Publisher("xoxb-test").connected()
+        assert self._timed_wait(rig.connector) < JOIN
+        rig.connector._inbound_once()
+        assert self._timed_wait(rig.connector, stop_after=1.0) >= 0.9, "the nudge was handled by that poll"
+
+    def test_a_hint_for_its_own_post_is_no_reason_to_read(self, rig):
+        self._watch(rig)
+        self._slow(rig)
+        publisher, _ = self._pushing()
+        rig.connector._inbound_once()
+        ts = rig.slack.post_message("C1", self.THREAD, "the agent speaks")
+        rig.connector._mirrored(ts)
+        publisher.thread_event("C1", self.THREAD, ts)
+        assert self._timed_wait(rig.connector, stop_after=1.0) >= 0.9
+
+    def test_a_hinted_reply_slack_never_returns_is_read_for_once_not_forever(self, rig):
+        """A reply deleted after its event stays hinted past the cursor: one read, then the safety poll."""
+        self._watch(rig)
+        self._slow(rig)
+        publisher, _ = self._pushing()
+        rig.connector._inbound_once()
+        publisher.thread_event("C1", self.THREAD, "1700009999.000100")
+        assert self._timed_wait(rig.connector) < JOIN
+        rig.connector._inbound_once()
+        assert self._timed_wait(rig.connector, stop_after=1.0) >= 0.9
+
+    def test_a_stop_during_a_budget_wait_is_not_a_failure(self, rig, monkeypatch):
+        def stopped(*args, **kwargs):
+            rig.connector._stop.set()
+            raise SlackError("stopped", code=connector.BUDGET_WAIT_CANCELLED)
+
+        rig.connector._ensure_ready()
+        monkeypatch.setattr(rig.slack, "get_replies", stopped)
+        rig.connector._inbound_once()  # returns quietly
+        monkeypatch.undo()
+        rig.connector._stop.clear()
+
+    def test_duplicate_and_stale_hints_deliver_once(self, rig):
+        """G4: a hint is only a reason to read; the cursor decides what is new."""
+        self._watch(rig)
+        publisher, _ = self._pushing()
+        rig.connector._inbound_once()
+        ts = rig.slack.human_says("only once")
+        for _ in range(3):
+            publisher.thread_event("C1", self.THREAD, ts)
+            rig.connector._inbound_once()
+        publisher.thread_event("C1", self.THREAD, "1699999999.500000")
+        assert not rig.connector._push_watch().due(rig.connector._cursor_ts, ()), "a stale hint is behind the cursor"
+        assert self._texts(rig).count("only once") == 1
+
+    def test_a_lost_hint_is_read_by_the_safety_poll(self, rig, monkeypatch):
+        """Through the wait itself: no hint, a slow interval, and the safety poll still reads."""
+        monkeypatch.setattr(push, "SAFETY_POLL_SECONDS", HANDOFF)
+        self._watch(rig)
+        self._slow(rig, HANDOFF + JOIN + 1)  # past the bound below: a fallback to the interval fails it
+        publisher, _ = self._pushing()
+        rig.connector._inbound_once()
+        rig.slack.human_says("never pushed")
+        publisher.heartbeat()  # as the daemon does: a slow run must not let push go stale
+        assert HANDOFF <= self._timed_wait(rig.connector) < HANDOFF + JOIN
+        rig.connector._inbound_once()
+        assert self._texts(rig).count("never pushed") == 1
+
+    def _restart(self, rig, original):
+        drain_connectors([original], DRAIN)
+        fresh = connector.SlackConnector(rig.config, slack=rig.slack, bus_client=rig.bus)
+        fresh.config = original.config
+        fresh._ensure_ready()
+        return fresh
+
+    def test_a_hint_written_before_a_restart_that_beat_the_poll_delivers_once(self, rig, monkeypatch):
+        """G4: the connector dies between the hint and its read; its successor reads it, once."""
+        # Both past the bound below: only the hint can explain a prompt read.
+        monkeypatch.setattr(push, "SAFETY_POLL_SECONDS", JOIN + 1)
+        self._watch(rig)
+        self._slow(rig, JOIN + 1)
+        publisher, _ = self._pushing()
+        original = rig.connector
+        original._inbound_once()
+        ts = rig.slack.human_says("across a restart")
+        assert publisher.thread_event("C1", self.THREAD, ts)
+        fresh = self._restart(rig, original)
+        try:
+            watch = fresh._push_watch()
+            # A fresh watch has handled no nudge, so the connect nudge alone would make it due.
+            watch._handled_nudge = push._activity(watch.directory)["nudge"]
+            publisher.heartbeat()  # as the daemon does: the drain must not let push go stale
+            assert fresh._cursor_ts < ts, "nobody read it before the restart"
+            assert self._timed_wait(fresh) < JOIN
+            fresh._inbound_once()
+            assert self._texts(rig).count("across a restart") == 1
+            assert self._timed_wait(fresh, stop_after=1.0) >= 0.9, "read, so no longer a reason"
+            fresh._inbound_once()
+            assert self._texts(rig).count("across a restart") == 1
+        finally:
+            fresh.stop(timeout=DRAIN)
+
+    def test_replies_said_while_the_connector_was_down_are_not_a_miss(self, rig, caplog):
+        self._watch(rig)
+        self._pushing()
+        original = rig.connector
+        original._inbound_once()
+        drain_connectors([original], DRAIN)
+        rig.slack.human_says("while it was down", ts=f"{time.time() - 30:.6f}")
+        fresh = connector.SlackConnector(rig.config, slack=rig.slack, bus_client=rig.bus)
+        try:
+            fresh._ensure_ready()
+            caplog.set_level("WARNING")
+            fresh._inbound_once()
+            assert self._texts(rig).count("while it was down") == 1
+            assert "slack_push_missed" not in caplog.text
+            assert fresh._push_watch().live()
+        finally:
+            fresh.stop(timeout=DRAIN)
+
+    def test_a_connector_whose_pid_the_daemon_cannot_see_still_gets_its_hint(self, rig):
+        """The platform container's daemon and a host connector share the directory, not the PID namespace."""
+        watch = self._watch(rig)
+        self._slow(rig)
+        publisher, _ = self._pushing()
+        rig.connector._inbound_once()
+        owner = watch.directory / "owner.json"
+        foreign = int(subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
+                                     capture_output=True, text=True, check=True).stdout)
+        assert json.loads(owner.read_text()).get("child_pid") is None
+        owner.write_text(json.dumps({**json.loads(owner.read_text()), "pid": foreign}))
+        ts = rig.slack.human_says("from the host")
+        assert publisher.thread_event("C1", self.THREAD, ts)
+        assert self._timed_wait(rig.connector) < JOIN
+
+    @pytest.mark.parametrize("record", ['{"recent": null}', '{"recent": 5}', '{"nudge": [1]}', "[]", "{"])
+    def test_a_malformed_activity_record_never_stops_the_connector(self, rig, record):
+        watch = self._watch(rig)
+        self._slow(rig, 0.3)
+        self._pushing()
+        rig.connector._inbound_once()
+        (watch.directory / push.ACTIVITY_FILE).write_text(record)
+        assert self._timed_wait(rig.connector, stop_after=1.5) < 1.5 + JOIN
+        rig.slack.human_says("still reading")
+        rig.connector._inbound_once()
+        assert self._texts(rig).count("still reading") == 1
+
+    def test_an_error_in_the_wait_falls_back_to_the_polling_interval(self, rig, monkeypatch, caplog):
+        watch = self._watch(rig)
+        self._slow(rig, 0.3)
+
+        def broken(*args, **kwargs):
+            raise TypeError("unexpected record")
+
+        monkeypatch.setattr(watch, "due", broken)
+        caplog.set_level("WARNING")
+        assert 0 < rig.connector._inbound_wait() <= 0.3
+        assert "slack_push_wait_failed channel=C1 error=TypeError" in caplog.text
+
+    def test_an_unannounced_reply_drops_the_channel_to_polling_until_the_next_event(self, rig, caplog):
+        """G7: the miss is evidence the app does not push here; the next pushed reply re-arms it."""
+        watch = self._watch(rig)
+        watch._started_at -= 60  # a connector that has held the thread for a minute
+        publisher, _ = self._pushing()
+        rig.connector._inbound_once()
+        rig.slack.human_says("pushed by nobody", ts=f"{time.time() - 30:.6f}")
+        caplog.set_level("WARNING")
+        rig.connector._inbound_once()
+        assert "slack_push_missed channel=C1" in caplog.text
+        assert self._texts(rig).count("pushed by nobody") == 1
+        assert not watch.live()
+        publisher.thread_event("C1", self.THREAD, f"{time.time():.6f}")
+        assert watch.live(), "the next pushed reply re-arms the channel at once"
+
+    def test_an_unwritable_miss_record_is_not_a_failed_poll(self, rig, monkeypatch, caplog):
+        """The reply is delivered and the cursor saved before the miss is recorded."""
+        watch = self._watch(rig)
+        watch._started_at -= 60
+        self._pushing()
+        rig.connector._inbound_once()
+        original = push._write
+
+        def unwritable(path, value):
+            if path.name.endswith(".missed.json"):
+                raise PermissionError("read-only")
+            return original(path, value)
+
+        monkeypatch.setattr(push, "_write", unwritable)
+        rig.slack.human_says("pushed by nobody", ts=f"{time.time() - 30:.6f}")
+        caplog.set_level("WARNING")
+        rig.connector._inbound_once()
+        assert "slack_push_miss_record_failed channel=C1 error=PermissionError" in caplog.text
+        assert self._texts(rig).count("pushed by nobody") == 1
+        rig.connector._inbound_once()
+        assert self._texts(rig).count("pushed by nobody") == 1, "the cursor moved past it"
+
+    def test_a_stopped_daemon_drops_every_channel_to_polling(self, rig):
+        watch = self._watch(rig)
+        publisher, _ = self._pushing()
+        assert watch.live()
+        publisher.disconnected()
+        assert not watch.live()
+        self._slow(rig, 0.3)
+        assert self._timed_wait(rig.connector) < 0.3 + JOIN
+
+    def test_its_slack_client_polls_in_the_background_class(self):
+        config = connector.ConnectorConfig(
+            supervisor_url="http://testserver", supervisor_token="tok",
+            channel="C1", thread_ts=self.THREAD, bot_token="xoxb-test", attach_ack=False,
+        )
+        conn = connector.SlackConnector(config)
+        assert conn.slack.budget_class == "background"
+        assert conn.slack.cancelled() is False
+        conn._stop.set()
+        assert conn.slack.cancelled() is True, "a stopping connector stops waiting for the budget"

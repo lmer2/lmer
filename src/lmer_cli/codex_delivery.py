@@ -30,6 +30,11 @@ DEFAULT_RPC_TIMEOUT = 10.0
 MAX_RPC_TIMEOUT = 600.0
 RUNTIME_INTERVAL = 5.0
 PENDING_INTERVAL = .5
+# How long an observed thread status stands without a newer one: three missed
+# observation intervals. One late tick is load, three is an outage.
+STATUS_FRESH_SECONDS = 3 * RUNTIME_INTERVAL
+# How many distinct thread statuses keep the time they were last seen.
+SEEN_STATUSES = 8
 # Escalation waits this long with the thread not running a turn and the input
 # still absent: a steer sent during a long tool call is only taken when the
 # call returns, so wall-clock time since submission says nothing.
@@ -115,6 +120,7 @@ class CodexDelivery:
         self._receipts = {}
         self._thread_id = None
         self._runtime = None
+        self._status = None
         self._next_runtime_read = 0.0
         self._warnings = set()
         self._closed = False
@@ -247,16 +253,18 @@ class CodexDelivery:
         for ident in loaded:
             if self._stop.is_set() or time.monotonic() >= deadline:
                 raise CodexDeliveryError('Codex thread discovery interrupted or timed out')
+            sent = time.monotonic()
             thread = self._request('thread/read', {'threadId': ident, 'includeTurns': False})['thread']
             if (not thread.get('ephemeral') and thread.get('parentThreadId') is None
                     and thread.get('threadSource') == 'user'):
-                primary.append(thread)
+                primary.append((thread, sent))
         if len(primary) != 1:
             raise CodexDeliveryError(f'Codex delivery needs one loaded primary thread; found {len(primary)}')
-        thread = primary[0]
+        thread, sent = primary[0]
         if self._thread_id is not None and thread['id'] != self._thread_id:
             raise CodexDeliveryError('Codex primary thread changed; input retained for review')
         self._thread_id = thread['id']
+        self._observe_status(thread, sent)
         self._runtime = {'thread_id': thread['id'], 'model': thread.get('model'),
                          'effort': thread.get('reasoningEffort'), 'observed_at': time.time()}
         model, effort = os.environ.get('LMER_LLM_NAME'), os.environ.get('LMER_REASONING_EFFORT')
@@ -267,6 +275,43 @@ class CodexDelivery:
         if mismatch:
             self._warn(f'Codex runtime differs from launch preset: {self._runtime["model"]}/{self._runtime["effort"]}; launch {model}/{effort}.')
         return thread
+
+    def _observe_status(self, thread, sent):
+        status = thread.get('status')
+        status = status if isinstance(status, dict) else {}
+        kind = status.get('type') if isinstance(status.get('type'), str) else None
+        flags = status.get('activeFlags')
+        flags = tuple(sorted({f for f in flags if isinstance(f, str)})) if isinstance(flags, list) else ()
+        # The thread held the status at some moment between the send and the
+        # answer. It is dated from the send, the earliest that moment can be.
+        now = sent
+        previous = self._status
+        # Past the freshness window the state may have changed unseen: start a new
+        # period. Within it the last status stood throughout, failed reads or not.
+        same = (previous is not None and now - previous['observed'] <= STATUS_FRESH_SECONDS
+                and (previous['type'], previous['flags']) == (kind, flags))
+        seen = ((kind, flags, now),) + tuple(
+            entry for entry in (previous or {}).get('seen', ()) if entry[:2] != (kind, flags))
+        # The first observation dates the state from when it was seen, not when it
+        # began: the app-server reports no start time for a thread status.
+        self._status = {'type': kind, 'flags': flags, 'observed': now,
+                        'since': previous['since'] if same else now, 'failed': None,
+                        'seen': seen[:SEEN_STATUSES]}
+
+    def activity_observation(self):
+        """The native thread's last observed status, on the monotonic clock, or ``None``.
+
+        ``observed`` is the last successful observation; ``failed`` is when the
+        first attempt after it failed. ``seen`` holds ``(type, flags, observed)``
+        for the last :data:`SEEN_STATUSES` distinct statuses, newest first: when
+        each was last seen, so a state held on screen is aged from the last
+        observation that reported it, not from a newer one that did not.
+        Mapping and ageing belong to :mod:`lmer_cli.harness_activity`, which
+        dates staleness from ``observed``.
+        """
+        # No lock, for the reason snapshot() gives.
+        status = self._status
+        return None if status is None else dict(status)
 
     def _persist(self):
         temporary = self.outbox.with_suffix('.tmp')
@@ -447,6 +492,9 @@ class CodexDelivery:
             self._disconnect()
             if self._runtime is not None:
                 self._runtime['observation_error'] = str(exc)
+            if self._status is not None:
+                # The first failure since the last success: retries add nothing.
+                self._status = {**self._status, 'failed': self._status.get('failed') or time.monotonic()}
             self._observation_failures += 1
             if self._observation_down is None and self._observation_failures >= OUTAGE_FAILURES:
                 self._observation_down = time.monotonic()

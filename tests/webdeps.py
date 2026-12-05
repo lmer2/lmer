@@ -1,9 +1,9 @@
 """Web test dependencies bootstrap themselves (one ``npm ci``, at the chokepoint).
 
-The node-dependent tests skip when Node is absent — but every lmer session
-container HAS Node (mise ships it), while ``web/node_modules`` is gitignored and
-therefore absent from every fresh checkout. That half was unhandled: the tests
-ran, and failed on missing packages (``@vue/compiler-sfc``, the bundle build),
+The node-dependent tests skip when Node is absent — but a session container
+often HAS Node (``--addon node``, or the platform's pinned toolchain), while
+``web/node_modules`` is gitignored and therefore absent from every fresh
+checkout. That half was unhandled: the tests ran, and failed on missing packages (``@vue/compiler-sfc``, the bundle build),
 and each fresh container's agent re-discovered ``npm ci`` the hard way during a
 gate run. Two sessions paid that toll on the same day before this existed.
 

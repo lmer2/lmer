@@ -103,6 +103,13 @@ export function attentionLabel(reason) {
   return ATTENTION_LABELS[reason] || reason
 }
 
+// The daemon decides which attention waits on the operator (#755); a stalled run
+// keeps its label but leaves the title and every "need you" count. A daemon older
+// than this bundle sends no flag, and its entries all count, as they used to.
+export function waitsOnOperator(run) {
+  return !!run?.attention && run.attention.waits_on_operator !== false
+}
+
 // What one entry on a session's ask channel is, in a word (T40). Here rather than
 // in a component because two views render the same entries — the dock above the
 // tabs and the record in the lmer tab — and a channel that called the same

@@ -190,6 +190,7 @@ from typing import AsyncIterator, Optional
 import requests
 
 from lmer_cli.codex_delivery import MAX_RPC_TIMEOUT, input_budget
+from lmer_cli import harness_activity
 
 from . import assistant_history, registry
 from .spawn import container_log_path_for, log_path_for, read_control_token
@@ -1311,7 +1312,8 @@ def session_activity(session_id: str) -> Optional[dict]:
     (:class:`lmer_cli.supervisor.OutputBuffer`).
 
     Returns the record as the supervisor reported it —
-    ``{"last_output_at": <iso|None>, "idle_seconds": <number>}`` — or ``None`` for
+    ``{"last_output_at": <iso|None>, "idle_seconds": <number>, "work": {...}}``, where
+    ``work`` is the normalised harness activity (:func:`_work_of`) — or ``None`` for
     every way of not knowing, of which there are three and all are ordinary:
 
     - **the session's image predates this** and answers a health probe with no
@@ -1346,7 +1348,52 @@ def _activity_of(payload: Optional[dict]) -> Optional[dict]:
     return {
         "last_output_at": last_output_at if isinstance(last_output_at, str) else None,
         "idle_seconds": idle,
+        "work": _work_of(payload.get("work")),
     }
+
+
+def _work_of(work) -> dict:
+    """The supervisor's ``work`` value, re-validated: it crosses from a container.
+
+    Anything this cannot vouch for reads ``unknown``, never a guess at the nearest
+    state, and an image that sends no ``work`` at all reads ``not-reported``. The
+    vocabulary is :mod:`lmer_cli.harness_activity`'s, the module that produced it.
+    ``seconds`` past :data:`~lmer_cli.harness_activity.MAX_SECONDS` is dropped
+    rather than shown: no work period runs that long, and the label has to fit.
+    ``valid_for`` (how long the page may hold a ``working`` or ``waiting``
+    reading) passes on only as a number in that range; without one the page
+    falls back to its own hold.
+    """
+    if not isinstance(work, dict):
+        return harness_activity.to_wire(harness_activity.unknown(harness_activity.NOT_REPORTED), 0.0)
+    source = work.get("source")
+    source = source[:harness_activity.MAX_NAME_CHARS] if isinstance(source, str) and source else None
+    state = work.get("state")
+    if state not in harness_activity.STATES:
+        return harness_activity.to_wire(harness_activity.unknown(harness_activity.UNREADABLE, source=source), 0.0)
+    if state == harness_activity.UNKNOWN:
+        reason = work.get("reason")
+        return harness_activity.to_wire(harness_activity.unknown(
+            reason if reason in harness_activity.REASONS else harness_activity.UNREADABLE, source=source), 0.0)
+    seconds = _bounded_seconds(work.get("seconds"))
+    valid_for = _bounded_seconds(work.get("valid_for")) if state in (
+        harness_activity.WORKING, harness_activity.WAITING) else None
+    waiting_on = work.get("waiting_on") if state == harness_activity.WAITING else None
+    return {
+        "state": state,
+        "waiting_on": waiting_on if waiting_on in harness_activity.WAITING_ON else None,
+        "seconds": seconds,
+        "source": source,
+        "reason": None,
+        "valid_for": valid_for,
+    }
+
+
+def _bounded_seconds(value) -> Optional[float]:
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not 0 <= value <= harness_activity.MAX_SECONDS):
+        return None
+    return value
 
 
 def session_output_state(session_id: str) -> Optional[dict]:

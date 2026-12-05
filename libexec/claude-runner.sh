@@ -25,12 +25,15 @@ else
     echo "⚠️  No .claude.json found"
 fi
 
-# Pre-trust the workspace so claude's folder-trust dialog (and, for a config
-# we have to seed, its first-run onboarding) never blocks the session (#415).
-# claude inherits this script's cwd, so that is the path it will key trust on.
-# shellcheck source=./claude-trust.sh
-source "$(dirname "$0")/claude-trust.sh"
-claude_pretrust_workspace "$CLAUDE_CONFIG_FILE" "$(pwd -P)"
+# claude_add_dir_chain / claude_pretrust_workspace (#415, #716). Guarded so a
+# runner copied without its siblings still launches claude.
+CLAUDE_TRUST_HELPER="$(dirname "$0")/claude-trust.sh"
+if [ -f "$CLAUDE_TRUST_HELPER" ]; then
+    # shellcheck source=./claude-trust.sh
+    source "$CLAUDE_TRUST_HELPER"
+else
+    echo "⚠️  claude-trust.sh not found beside claude-runner.sh; claude gets no --add-dir and no folder pre-trust"
+fi
 
 # Check statsig directory
 if [ -d "$HOME/.claude/statsig" ]; then
@@ -119,57 +122,44 @@ exit(0 if data.get('project', {}).get('name') in ('lmer', 'lmer-cli') else 1)
         else
             echo "✅ lmer_cli resolves to $RESOLVED_LMER"
         fi
-
-        # No --add-dir: Claude only sees /workspace (the development checkout)
-        EXTRA_ARGS=""
     fi
 fi
 
-# Check for global LMER installation first
+# Folders claude gets with --add-dir. The roots are hardcoded here (the
+# self-dev block above hardcodes the same two for its agent-files source);
+# claude_add_dir_chain takes them as parameters so tests can reach every
+# branch.
 LMER_GLOBAL_DIR="${LMER_GLOBAL_DIR:-/home/developer/.lmer}"
-if [ "$LMER_SELF_DEV" = "1" ]; then
-    # Self-dev path already handled above; skip the normal --add-dir chain
-    true
-elif [ -d "$LMER_GLOBAL_DIR" ]; then
-    echo "✅ Global LMER installation found at $LMER_GLOBAL_DIR"
-    EXTRA_ARGS="--add-dir $LMER_GLOBAL_DIR"
-    CLAUDE_GLOBAL_AGENT_FILES="$LMER_GLOBAL_DIR/agent-files/claude"
-elif [ -d "/Agents/global" ]; then
-    echo "✅ Global rules mounted at /Agents/global"
-    # Add --add-dir for global rules so Claude can access them
-    EXTRA_ARGS="--add-dir /Agents/global"
-    CLAUDE_GLOBAL_AGENT_FILES="/Agents/global/agent-files/claude"
-elif [ -d "/workspace" ] && [ -f "/workspace/AGENTS.md" ]; then
-    echo "✅ Global rules found at /workspace"
-    EXTRA_ARGS="--add-dir /workspace"
+ADD_DIRS=()
+ADD_DIR_BRANCH="none"
+if declare -F claude_add_dir_chain >/dev/null; then
+    claude_add_dir_chain "$LMER_SELF_DEV" "$LMER_GLOBAL_DIR" /Agents/global /workspace
+fi
+# An array, so a path with a space stays one argument.
+EXTRA_ARGS=()
+for add_dir in "${ADD_DIRS[@]}"; do
+    EXTRA_ARGS+=(--add-dir "$add_dir")
+done
 
-    if [ -d "/Agents/global" ]; then
-        EXTRA_ARGS="$EXTRA_ARGS --add-dir /Agents/global"
-        CLAUDE_GLOBAL_AGENT_FILES="/Agents/global/agent-files/claude"
-    fi
+if [ "$ADD_DIR_BRANCH" = "workspace" ] && [ $# -eq 0 ]; then
+    echo ""
+    echo "🚨 Global rules loaded at /Agents/global/AGENTS.md"
+    echo ""
+    echo "📖 Quick commands:"
+    echo "  📋 rgr        - Read all global rules"
+    echo "  🔀 rgr-git    - Read git rules only"
+    echo "  🧪 rgr-test   - Read testing rules only"
+    echo "  ✨ rgr-code   - Read code quality rules only"
+    echo ""
+    echo "💡 Start with: rgr"
+    echo ""
+fi
 
-    # If no arguments provided (interactive mode), remind about rules
-    if [ $# -eq 0 ]; then
-        echo ""
-        echo "🚨 Global rules loaded at /Agents/global/AGENTS.md"
-        echo ""
-        echo "📖 Quick commands:"
-        echo "  📋 rgr        - Read all global rules"
-        echo "  🔀 rgr-git    - Read git rules only"
-        echo "  🧪 rgr-test   - Read testing rules only"
-        echo "  ✨ rgr-code   - Read code quality rules only"
-        echo ""
-        echo "💡 Start with: rgr"
-        echo ""
-    fi
-else
-    echo "⚠️  Global rules not mounted, but ensuring access to /Agents/global if available"
-    if [ -d "/Agents/global" ]; then
-        EXTRA_ARGS="--add-dir /Agents/global"
-        CLAUDE_GLOBAL_AGENT_FILES="/Agents/global/agent-files/claude"
-    else
-        EXTRA_ARGS=""
-    fi
+# Trust claude's cwd (it inherits this script's) and every folder added above,
+# in one write, so neither the folder-trust dialog nor 2.1.326's add-dir prompt
+# blocks the session. Never "$@": only folders the runner chose.
+if declare -F claude_pretrust_workspace >/dev/null; then
+    claude_pretrust_workspace "$CLAUDE_CONFIG_FILE" "$(pwd -P)" "${ADD_DIRS[@]}"
 fi
 
 # ── Lay out commands, skills, agents, output styles, settings under ~/.claude ──
@@ -295,7 +285,7 @@ claude_apply_output_style "$SETTINGS_FILE" "$(dirname "$SETTINGS_FILE")/output-s
 # Check for Danger Zone mode (skip permissions)
 if [ "$LMER_DANGER_ZONE" = "1" ]; then
     echo "⚠️  DANGER ZONE: Skipping all permissions checks!"
-    EXTRA_ARGS="$EXTRA_ARGS --allow-dangerously-skip-permissions"
+    EXTRA_ARGS+=(--allow-dangerously-skip-permissions)
 fi
 
 # Translate LMER_REASONING_EFFORT into claude's --effort flag.
@@ -309,7 +299,7 @@ if [ -n "$LMER_REASONING_EFFORT" ]; then
     if [ "$effort_lower" != "auto" ]; then
         case "$effort_lower" in
             low|medium|high|xhigh|max)
-                EXTRA_ARGS="$EXTRA_ARGS --effort $effort_lower"
+                EXTRA_ARGS+=(--effort "$effort_lower")
                 echo "✅ Reasoning effort: $effort_lower"
                 ;;
             *)
@@ -325,7 +315,7 @@ fi
 # would go stale as models change. Unset or empty means no flag: claude uses
 # its own default model.
 if [ -n "$LMER_LLM_NAME" ]; then
-    EXTRA_ARGS="$EXTRA_ARGS --model $LMER_LLM_NAME"
+    EXTRA_ARGS+=(--model "$LMER_LLM_NAME")
     echo "✅ Claude model: $LMER_LLM_NAME"
 fi
 
@@ -334,7 +324,7 @@ fi
 # we inject it via --append-system-prompt-file. The chain is:
 #   1. Workspace AGENTS.md (project or provisioned global config)
 #   2. ~/.lmer/AGENTS.md (optional user-specific additions)
-AGENTS_PROMPT_ARGS=""
+AGENTS_PROMPT_ARGS=()
 AGENTS_COMBINED=""
 
 # The prompt file has to outlive this shell — the script ends in `exec`, so
@@ -386,13 +376,13 @@ if [ -n "$WORKSPACE_AGENTS" ] && [ -n "$USER_AGENTS" ]; then
     # Concatenate both into a temp file
     AGENTS_COMBINED=$(mktemp "$AGENTS_PROMPT_TEMPLATE")
     cat "$WORKSPACE_AGENTS" "$USER_AGENTS" > "$AGENTS_COMBINED"
-    AGENTS_PROMPT_ARGS="--append-system-prompt-file $AGENTS_COMBINED"
+    AGENTS_PROMPT_ARGS=(--append-system-prompt-file "$AGENTS_COMBINED")
     echo "✅ AGENTS.md system prompt: workspace + user (~/.lmer/AGENTS.md)"
 elif [ -n "$WORKSPACE_AGENTS" ]; then
-    AGENTS_PROMPT_ARGS="--append-system-prompt-file $WORKSPACE_AGENTS"
+    AGENTS_PROMPT_ARGS=(--append-system-prompt-file "$WORKSPACE_AGENTS")
     echo "✅ AGENTS.md system prompt: workspace"
 elif [ -n "$USER_AGENTS" ]; then
-    AGENTS_PROMPT_ARGS="--append-system-prompt-file $USER_AGENTS"
+    AGENTS_PROMPT_ARGS=(--append-system-prompt-file "$USER_AGENTS")
     echo "✅ AGENTS.md system prompt: user (~/.lmer/AGENTS.md)"
 fi
 
@@ -440,7 +430,7 @@ if [ -n "$(printf '%s' "$LMER_HUMAN_IDENTITY" | tr -d '[:space:]')" ]; then
         fi
         printf '\n\n' >> "$AGENTS_COMBINED"
         if "${LMER_PYTHON:-python3}" "$RENDERER" "$IDENTITY_TEMPLATE" >> "$AGENTS_COMBINED"; then
-            AGENTS_PROMPT_ARGS="--append-system-prompt-file $AGENTS_COMBINED"
+            AGENTS_PROMPT_ARGS=(--append-system-prompt-file "$AGENTS_COMBINED")
             echo "✅ Human identity injected into system prompt"
         else
             echo "⚠️  Failed to render human identity template at $IDENTITY_TEMPLATE"
@@ -505,7 +495,7 @@ append_prompt_fragment() {
     fi
     printf '\n\n' >> "$AGENTS_COMBINED"
     if "${LMER_PYTHON:-python3}" "$renderer" "$template" >> "$AGENTS_COMBINED"; then
-        AGENTS_PROMPT_ARGS="--append-system-prompt-file $AGENTS_COMBINED"
+        AGENTS_PROMPT_ARGS=(--append-system-prompt-file "$AGENTS_COMBINED")
         echo "✅ $label injected into system prompt"
         return 0
     fi
@@ -555,7 +545,7 @@ case "${LMER_NONINTERACTIVE,,}" in
             fi
             printf '\n\n' >> "$AGENTS_COMBINED"
             cat "$NONINTERACTIVE_FRAGMENT" >> "$AGENTS_COMBINED"
-            AGENTS_PROMPT_ARGS="--append-system-prompt-file $AGENTS_COMBINED"
+            AGENTS_PROMPT_ARGS=(--append-system-prompt-file "$AGENTS_COMBINED")
             echo "✅ Non-interactive session notice injected into system prompt"
         else
             echo "⚠️  LMER_NONINTERACTIVE set but non-interactive.md not found"
@@ -632,12 +622,12 @@ if [ "${LMER_DISABLE_SUPERVISOR:-0}" != "1" ] && command -v lmer-supervisor >/de
     SUPERVISOR_PYTHON="${LMER_PYTHON:-/Agents/global/.venv/bin/python3}"
     if [ -x "$SUPERVISOR_PYTHON" ] && [ -d /Agents/global/src/lmer_cli ]; then
         echo "✅ lmer-supervisor pinned to /Agents/global/src (operational tree)"
-        exec "$SUPERVISOR_PYTHON" -c 'import sys; sys.path.insert(0, "/Agents/global/src"); from lmer_cli.supervisor import main; sys.exit(main())' -- claude $EXTRA_ARGS $AGENTS_PROMPT_ARGS "$@"
+        exec "$SUPERVISOR_PYTHON" -c 'import sys; sys.path.insert(0, "/Agents/global/src"); from lmer_cli.supervisor import main; sys.exit(main())' -- claude "${EXTRA_ARGS[@]}" "${AGENTS_PROMPT_ARGS[@]}" "$@"
     fi
     # Said out loud because under self-dev an unpinned supervisor is exactly
     # the #236 configuration — the absence of the pin line must not be the
     # only signal.
     echo "⚠️  supervisor pin skipped (no usable interpreter or operational tree) — running unpinned"
-    exec lmer-supervisor -- claude $EXTRA_ARGS $AGENTS_PROMPT_ARGS "$@"
+    exec lmer-supervisor -- claude "${EXTRA_ARGS[@]}" "${AGENTS_PROMPT_ARGS[@]}" "$@"
 fi
-exec claude $EXTRA_ARGS $AGENTS_PROMPT_ARGS "$@"
+exec claude "${EXTRA_ARGS[@]}" "${AGENTS_PROMPT_ARGS[@]}" "$@"

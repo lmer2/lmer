@@ -79,7 +79,7 @@ def test_every_copy_source_is_in_the_merge_request_rule(merge_request_changes):
 def test_the_recipe_and_the_job_that_invokes_it_are_both_inputs(
     merge_request_changes,
 ):
-    """`build-platform-container`'s argument, for the same reason: a change to
+    """`build-platform-addon`'s argument, for the same reason: a change to
     how the job invokes the recipe would otherwise first run after the merge."""
     assert "Dockerfile.matrix-bridge" in merge_request_changes
     assert ".gitlab-ci.yml" in merge_request_changes

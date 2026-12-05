@@ -5,6 +5,67 @@ Design decisions and code conventions for working on lmer itself (`src/`,
 lmer, start at [INDEX.md](./INDEX.md). Add new decisions as dated sections so
 the rationale survives the people who made them.
 
+## Working on lmer itself
+
+Clone the repository and build from source:
+
+```bash
+git clone https://github.com/lmer2/lmer ~/Agents/global
+cd ~/Agents/global
+
+# Container workflow (FIPS-compliant)
+make build   # Build the container image
+make lmer ARGS="chat https://github.com/org/repo"  # Run lmer with Claude in a fresh container
+make test    # Run tests locally
+make help    # See all targets
+
+# Or a local Python environment
+uv sync
+uv run pre-commit install
+
+# An editable install of the lmer CLI from this checkout
+uv tool install -e lmer --from .
+```
+
+To build the session image from a checkout instead of pulling it from GHCR
+(also the fallback when GHCR is unreachable), run
+`lmer build --local <checkout>`. Override the pull source with
+`LMER_REGISTRY=<host>/<path>` for a self-hosted registry.
+
+**Path note:** `~/Agents/global` is the conventional host checkout location.
+Hooks and scripts inside the container refer to `/Agents/global`, the
+**in-container** mount path that lmer populates at start. You do not need to
+create `/Agents/global` on the host.
+
+### Rules outside lmer
+
+lmer appends [AGENTS.md](../AGENTS.md) to the agent's system prompt
+automatically ([libexec/claude-runner.sh](../libexec/claude-runner.sh)); it
+points the agent at [rules/](../rules/), split by topic (git, testing,
+code-quality, security, documentation, ci-cd, dependencies). For a standalone
+`claude` session, pass the file yourself:
+
+```bash
+claude --append-system-prompt-file ~/Agents/global/AGENTS.md
+```
+
+User-specific additions go in `~/.lmer/AGENTS.md`; the runner appends it after
+the workspace config.
+
+Optional host shortcuts for reading rules and running pre-commit (`rgr`,
+`rgrpc`, `pc`, `rgr-<topic>`) are installed by `hooks/install.sh`; see
+[hooks/README.md](../hooks/README.md). They are not installed in containers.
+Inside a session, use the `/rgr` slash command or
+`cat /Agents/global/rules/*.md`.
+
+### Releasing
+
+Releases go to [PyPI](https://pypi.org/project/lmer/) through the `release`
+taskdef and an SSH-signed `v*` tag on the GitHub mirror. The flow, signing
+model and error paths are in [RELEASE-FLOW.md](./RELEASE-FLOW.md). The
+one-time repository and PyPI setup is in
+[RELEASE-PROD-SETUP.md](./RELEASE-PROD-SETUP.md).
+
 ## Structured records: stdlib dataclasses; pydantic only at the FastAPI wire boundary
 
 **Decision (2026-07-15):** internal structured records use stdlib
@@ -237,6 +298,35 @@ attribute, hoist the module (`from lmer_cli import runtime`) and call
 
 **Enforced by** `tests/test_import_placement.py`, which names each import
 that lacks a valid comment.
+
+## Portable `bin/` gate shebangs (#560)
+
+Developer-invoked Python scripts in `bin/` (`bin/gate-check`, `bin/gate-commit`,
+`bin/gate-push`, `bin/gate-checkpoint`, `bin/gitlab-pipeline`) use
+`#!/usr/bin/env python3` and call `lmer_cli.venv_bootstrap.ensure_repo_venv(__file__)`
+when executed as `__main__`, instead of hardcoding
+`/Agents/global/.venv/bin/python3` in shebangs (`hooks/*.py` keep the container
+venv pin so workspace `.venv` mounts cannot shadow Claude hooks).
+
+The bootstrap trusts an interpreter only after it has imported what the script
+needs (`lmer_cli.gates`, or `lmer_cli.gitlab_pipeline` for `gitlab-pipeline`)
+with the checkout's `src/` first on `sys.path`; a venv whose `python3` merely
+exists is not enough:
+
+1. If the interpreter that `env` found can import the probe module, the script
+   runs there with no re-exec.
+2. Otherwise each candidate is probed in a subprocess, in this order, and the
+   script re-execs into the first that passes: the checkout's `.venv`, the main
+   checkout's `.venv` (from a linked worktree), `$LMER_PYTHON` (a path, or a
+   bare name looked up on `PATH`), `/Agents/global/.venv`, and the interpreter
+   that owns the `lmer` console script on `PATH` (a `uv tool install --editable`
+   or `pip` host install; read from the script's shebang, else the sibling
+   `python3`).
+3. If no candidate passes, or every exec fails, the script keeps running under
+   the original interpreter and shows that interpreter's `ImportError`.
+
+The internal `_LMER_VENV_REEXEC` guard stops a re-exec loop and is cleared
+right after the re-exec, so processes a gate spawns bootstrap afresh.
 
 ## Paths built from caller input: pass the name through `store.path_component`
 

@@ -2,6 +2,7 @@
 """Tests for lmer_cli.runtime module"""
 
 import csv
+import json
 import os
 import pytest
 import shutil
@@ -9,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch, MagicMock
+
+import yaml
 
 from lmer_cli import cli
 from lmer_cli.runtime import (
@@ -31,6 +34,11 @@ from lmer_cli.runtime import (
     GPUGrant,
     gpu_grant_plan,
     LaunchScope,
+    TmpfsTmpPlan,
+    default_tmpfs_tmp_size,
+    format_tmpfs_size,
+    parse_memory_bytes,
+    resolve_tmpfs_tmp,
     resource_env_names,
     resource_limit_plan,
     _user_cgroup_controllers_path,
@@ -47,20 +55,26 @@ class TestDetectRuntime:
     def _no_override(self, monkeypatch):
         monkeypatch.delenv("LMER_CONTAINER_RUNTIME", raising=False)
 
-    def test_override_picks_podman_when_both_available(self, monkeypatch):
+    def test_override_picks_podman(self, monkeypatch):
         monkeypatch.setenv("LMER_CONTAINER_RUNTIME", "podman")
         with patch("shutil.which", return_value="/usr/bin/runtime"):
             assert detect_runtime() == "podman"
 
     def test_override_is_case_and_whitespace_insensitive(self, monkeypatch):
-        monkeypatch.setenv("LMER_CONTAINER_RUNTIME", " Docker ")
+        monkeypatch.setenv("LMER_CONTAINER_RUNTIME", " PodMan ")
         with patch("shutil.which", return_value="/usr/bin/runtime"):
-            assert detect_runtime() == "docker"
+            assert detect_runtime() == "podman"
 
     def test_empty_override_falls_back_to_detection(self, monkeypatch):
         monkeypatch.setenv("LMER_CONTAINER_RUNTIME", "")
+        with patch("shutil.which", return_value="/usr/bin/podman"):
+            assert detect_runtime() == "podman"
+
+    def test_override_rejects_docker(self, monkeypatch):
+        monkeypatch.setenv("LMER_CONTAINER_RUNTIME", " Docker ")
         with patch("shutil.which", return_value="/usr/bin/runtime"):
-            assert detect_runtime() == "docker"
+            with pytest.raises(RuntimeErrorDetect, match="Docker support was removed"):
+                detect_runtime()
 
     def test_override_rejects_unknown_runtime(self, monkeypatch):
         monkeypatch.setenv("LMER_CONTAINER_RUNTIME", "nerdctl")
@@ -100,28 +114,23 @@ class TestDetectRuntime:
         assert seen["runtime"] == "podman"
         assert "LMER_CONTAINER_RUNTIME" not in os.environ
 
-    def test_detect_docker_when_available(self):
-        """Test Docker is detected when available"""
-        with patch("shutil.which") as mock_which:
-            mock_which.side_effect = lambda x: "/usr/bin/docker" if x == "docker" else None
-            assert detect_runtime() == "docker"
-
-    def test_detect_podman_when_docker_not_available(self):
-        """Test Podman is detected when Docker not available"""
+    def test_detect_podman_when_available(self):
+        """Test Podman is detected when available"""
         with patch("shutil.which") as mock_which:
             mock_which.side_effect = lambda x: "/usr/bin/podman" if x == "podman" else None
             assert detect_runtime() == "podman"
 
-    def test_prefers_docker_over_podman(self):
-        """Test Docker is preferred when both available"""
+    def test_ignores_docker_when_podman_absent(self):
+        """Docker alone on PATH is ignored; Podman is required."""
         with patch("shutil.which") as mock_which:
-            mock_which.return_value = "/usr/bin/runtime"  # Both available
-            assert detect_runtime() == "docker"
+            mock_which.side_effect = lambda x: "/usr/bin/docker" if x == "docker" else None
+            with pytest.raises(RuntimeErrorDetect, match="Podman not found"):
+                detect_runtime()
 
     def test_raises_when_no_runtime_available(self):
-        """Test exception raised when neither runtime available"""
+        """Test exception raised when Podman is unavailable"""
         with patch("shutil.which", return_value=None):
-            with pytest.raises(RuntimeErrorDetect, match="Neither Docker nor Podman"):
+            with pytest.raises(RuntimeErrorDetect, match="Podman not found"):
                 detect_runtime()
 
 
@@ -198,6 +207,41 @@ class TestDetectInstallMode:
         with patch("lmer_cli.runtime.detect_install_mode", return_value=InstallMode.INSTALLED):
             assert repo_root_path() is None
 
+    def test_env_override_forces_installed_or_developer_and_warns_on_bogus(self, monkeypatch):
+        """LMER_INSTALL_MODE=installed forces INSTALLED even inside a checkout."""
+        monkeypatch.setenv("LMER_INSTALL_MODE", " INSTALLED ")
+        assert detect_install_mode() == InstallMode.INSTALLED
+        assert repo_root_path() is None
+
+        monkeypatch.setenv("LMER_INSTALL_MODE", "developer")
+        assert detect_install_mode() == InstallMode.DEVELOPER
+        assert repo_root_path() is not None
+
+        with patch("lmer_cli.runtime.warning") as mock_warn:
+            monkeypatch.setenv("LMER_INSTALL_MODE", "bogus")
+            assert detect_install_mode() == InstallMode.DEVELOPER
+            mock_warn.assert_called_once()
+
+    def test_install_mode_env_is_stripped_from_spawned_sessions(self, tmp_path, monkeypatch):
+        from tests.test_lmer_cli_slack_target import _make_main_mocks
+        from lmer_cli import cli
+
+        captured_env: dict = {}
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("LMER_PUSH_ALLOW_LIST", raising=False)
+        with patch.dict(
+            os.environ,
+            {
+                "LMER_IMAGE": "lmer-test-image:latest",
+                "LMER_WORK_REPO": "https://github.com/owner/work.git",
+                "LMER_INSTALL_MODE": "installed",
+            },
+        ):
+            with _make_main_mocks(captured_env=captured_env):
+                rc = cli.main(["develop", "https://github.com/owner/repo.git"])
+        assert rc == 0
+        assert captured_env.get("LMER_INSTALL_MODE") is None
+
 
 class TestRepoRootPath:
     """Test repository root path detection"""
@@ -261,8 +305,8 @@ class TestBaseRunArgs:
             lambda: {"cpu", "memory", "pids", "io", "cpuset"},
         )
 
-    def test_base_args_docker(self):
-        """Test base args for Docker"""
+    def test_base_args_podman(self):
+        """Test base args for Podman"""
         # Isolate the resource-limit overrides from the ambient environment
         # (they may be exported from a developer's .env / host into the dev
         # container) so the default assertions below are deterministic. See
@@ -271,13 +315,13 @@ class TestBaseRunArgs:
             os.environ.pop("LMER_PIDS_LIMIT", None)
             os.environ.pop("LMER_CPUS", None)
             os.environ.pop("LMER_MEMORY", None)
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
 
-        assert args[:2] == ["docker", "create"]
+        assert args[:2] == ["podman", "create"]
         # Detached (#444): the follower reads the exit code and removes the
         # container, so --rm would race the code away.
         assert "--rm" not in args
-        # Detach keys belong to the attaching client; docker's create rejects them.
+        # Detach keys belong to the attaching client (`start`/`attach`), not `create`.
         assert "--detach-keys" not in args
         # PID 1 init: reaps zombies now that clone_and_exec.py keeps the
         # runner as a child (session-end backstop) instead of exec'ing it.
@@ -314,17 +358,12 @@ class TestBaseRunArgs:
         for user in ("0:0", "0", "root", "root:root"):
             args = base_run_args("podman", False, user)
             assert "--userns=keep-id" not in args, user
+            assert "--userns=host" in args, user
             assert args[args.index("--user") + 1] == user
-
-    def test_base_args_docker_no_userns(self):
-        """Test Docker args don't include --userns=keep-id"""
-        args = base_run_args("docker", False, "developer")
-
-        assert "--userns=keep-id" not in args
 
     def test_base_args_with_different_user(self):
         """Test base args with custom user"""
-        args = base_run_args("docker", False, "1000:1000")
+        args = base_run_args("podman", False, "1000:1000")
 
         user_idx = args.index("--user")
         assert args[user_idx + 1] == "1000:1000"
@@ -332,55 +371,55 @@ class TestBaseRunArgs:
     def test_base_args_includes_tty_when_stdin_is_tty(self):
         """Test TTY flags included when stdin is TTY"""
         with patch.object(sys.stdin, "isatty", return_value=True):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert "-it" in args
 
     def test_base_args_no_tty_when_stdin_not_tty(self):
         """Test no TTY flags when stdin is not TTY"""
         with patch.object(sys.stdin, "isatty", return_value=False):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert "-it" not in args
 
     def test_base_args_honors_pids_limit_override(self):
         """LMER_PIDS_LIMIT overrides the --pids-limit value in base args."""
         with patch.dict(os.environ, {"LMER_PIDS_LIMIT": "4096"}):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert args[args.index("--pids-limit") + 1] == "4096"
 
     def test_base_args_invalid_pids_limit_falls_back_to_default(self):
         """An invalid LMER_PIDS_LIMIT leaves the default cap in place."""
         with patch.dict(os.environ, {"LMER_PIDS_LIMIT": "0"}):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert args[args.index("--pids-limit") + 1] == DEFAULT_PIDS_LIMIT
 
     def test_base_args_honors_cpus_override(self):
         """LMER_CPUS overrides the --cpus value in base args."""
         with patch.dict(os.environ, {"LMER_CPUS": "8"}):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert args[args.index("--cpus") + 1] == "8"
 
     def test_base_args_invalid_cpus_falls_back_to_default(self):
         """An invalid LMER_CPUS leaves the default CPU bound in place."""
         with patch.dict(os.environ, {"LMER_CPUS": "all"}):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert args[args.index("--cpus") + 1] == DEFAULT_CPUS
 
     def test_base_args_honors_memory_override(self):
         """LMER_MEMORY overrides the --memory value in base args."""
         with patch.dict(os.environ, {"LMER_MEMORY": "8g"}):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert args[args.index("--memory") + 1] == "8g"
 
     def test_base_args_invalid_memory_falls_back_to_default(self):
         """An invalid LMER_MEMORY leaves the default memory bound in place."""
         with patch.dict(os.environ, {"LMER_MEMORY": "lots"}):
-            args = base_run_args("docker", False, "developer")
+            args = base_run_args("podman", False, "developer")
             assert args[args.index("--memory") + 1] == DEFAULT_MEMORY
 
     def test_base_args_use_the_announced_gpu_plan(self):
-        grant = GPUGrant("0", "LMER_GPU", ("--gpus", "device=0"))
-        args = base_run_args("docker", False, "developer", gpu=grant)
-        assert args[args.index("--gpus") + 1] == "device=0"
+        grant = GPUGrant("0", "LMER_GPU", ("--device", "nvidia.com/gpu=0"))
+        args = base_run_args("podman", False, "developer", gpu=grant)
+        assert args[args.index("--device") + 1] == "nvidia.com/gpu=0"
 
 
 class TestResolvePidsLimit:
@@ -705,30 +744,8 @@ class TestGpuGrantPlan:
     def test_disabled_request_never_reads_runtime_metadata(self):
         with patch.dict(os.environ, {}, clear=True):
             with patch("lmer_cli.runtime.subprocess.run") as run:
-                assert gpu_grant_plan("docker") == GPUGrant(None, "default")
+                assert gpu_grant_plan("podman") == GPUGrant(None, "default")
         run.assert_not_called()
-
-    def test_docker_all_uses_the_native_flag(self):
-        info = subprocess.CompletedProcess([], 0, '{"runc": {}, "nvidia": {}}', "")
-        with patch.dict(os.environ, {"LMER_GPU": "all"}, clear=True):
-            with patch("lmer_cli.runtime.subprocess.run", return_value=info) as run:
-                grant = gpu_grant_plan("docker")
-        assert grant == GPUGrant("all", "LMER_GPU", ("--gpus", "all"))
-        run.assert_called_once_with(
-            ["docker", "info", "--format", "{{json .Runtimes}}"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-
-    def test_docker_device_list_survives_csv_decoding(self):
-        info = subprocess.CompletedProcess([], 0, '{"nvidia": {}}', "")
-        with patch.dict(os.environ, {"LMER_GPU": "0,1"}, clear=True):
-            with patch("lmer_cli.runtime.subprocess.run", return_value=info):
-                grant = gpu_grant_plan("docker")
-        options = next(csv.reader([grant.args[1]]))
-        device_option = next(option for option in options if option.startswith("device="))
-        assert device_option.removeprefix("device=").split(",") == ["0", "1"]
 
     def test_podman_uses_one_cdi_selector_per_device(self):
         info = subprocess.CompletedProcess(
@@ -782,24 +799,15 @@ class TestGpuGrantPlan:
         assert grant.value is None
         assert "launching without GPU access" in capsys.readouterr().out
 
-    @pytest.mark.parametrize(
-        ("runtime", "stdout", "expected"),
-        [
-            ("docker", '{"runc": {}}', "nvidia runtime"),
-            ("podman", '{"host":{"discoveredDevices":[]}}', "CDI device"),
-        ],
-    )
-    def test_missing_support_drops_the_grant_with_remediation(
-        self, runtime, stdout, expected, capsys
-    ):
-        info = subprocess.CompletedProcess([], 0, stdout, "")
+    def test_missing_support_drops_the_grant_with_remediation(self, capsys):
+        info = subprocess.CompletedProcess([], 0, '{"host":{"discoveredDevices":[]}}', "")
         with patch.dict(os.environ, {"LMER_GPU": "0"}, clear=True):
             with patch("lmer_cli.runtime.subprocess.run", return_value=info):
-                grant = gpu_grant_plan(runtime)
+                grant = gpu_grant_plan("podman")
         assert grant.value is None and grant.args == ()
         assert grant.source == "LMER_GPU; unsupported"
         out = capsys.readouterr().out
-        assert expected in out
+        assert "CDI device" in out
         assert "launching without GPU access" in out
         assert "NVIDIA" in out
 
@@ -807,9 +815,9 @@ class TestGpuGrantPlan:
         info = subprocess.CompletedProcess([], 1, "", "daemon unavailable")
         with patch.dict(os.environ, {"LMER_GPU": "all"}, clear=True):
             with patch("lmer_cli.runtime.subprocess.run", return_value=info):
-                grant = gpu_grant_plan("docker")
+                grant = gpu_grant_plan("podman")
         assert grant.value is None
-        assert "docker info exited 1" in capsys.readouterr().out
+        assert "podman info exited 1" in capsys.readouterr().out
 
     def test_malformed_metadata_drops_the_grant(self, capsys):
         info = subprocess.CompletedProcess([], 0, "not-json", "")
@@ -818,6 +826,209 @@ class TestGpuGrantPlan:
                 grant = gpu_grant_plan("podman")
         assert grant.value is None
         assert "podman info returned malformed JSON" in capsys.readouterr().out
+
+    # Podman before 6.0 prints no host.discoveredDevices, so lmer reads the
+    # local engine's CDI spec directories itself. The fixtures below use the
+    # real `podman info` shapes: Podman 5.x prints version.Version and
+    # host.serviceIsRemote; Podman 6 omits an empty discoveredDevices
+    # (omitempty) and always prints host.cdiSpecDirs.
+    _VALID_YAML_SPEC = (
+        "cdiVersion: 0.7.0\n"
+        "kind: nvidia.com/gpu\n"
+        "devices:\n"
+        "  - name: '0'\n"
+        "    containerEdits:\n"
+        "      deviceNodes:\n"
+        "        - path: /dev/nvidia0\n"
+        "  - name: all\n"
+        "    containerEdits:\n"
+        "      deviceNodes:\n"
+        "        - path: /dev/nvidia0\n"
+    )
+    _PODMAN_5_LOCAL = '{"host":{"os":"linux","serviceIsRemote":false},"version":{"Version":"5.8.0"}}'
+
+    def _grant(self, tmp_path, info_json, value="all", dirs=None):
+        if dirs is None:
+            dirs = (tmp_path / "cdi",)
+        info = subprocess.CompletedProcess([], 0, info_json, "")
+        with patch.dict(os.environ, {"LMER_GPU": value}, clear=True):
+            with patch("lmer_cli.runtime.subprocess.run", return_value=info):
+                with patch("lmer_cli.runtime.CDI_SPEC_DIRS", dirs):
+                    return gpu_grant_plan("podman")
+
+    def _cdi_dir(self, tmp_path, name="cdi"):
+        directory = tmp_path / name
+        directory.mkdir()
+        return directory
+
+    def test_podman_5x_falls_back_to_yaml_cdi_spec_when_discovered_devices_absent(self, tmp_path):
+        (self._cdi_dir(tmp_path) / "nvidia.yaml").write_text(self._VALID_YAML_SPEC, encoding="utf-8")
+        grant = self._grant(tmp_path, self._PODMAN_5_LOCAL)
+        assert grant.value == "all"
+        assert grant.args == ("--device", "nvidia.com/gpu=all")
+
+    def test_podman_5x_falls_back_to_json_cdi_spec(self, tmp_path):
+        (self._cdi_dir(tmp_path) / "nvidia.json").write_text(
+            '{"cdiVersion":"0.6.0","kind":"nvidia.com/gpu","devices":'
+            '[{"name":"0","containerEdits":{"deviceNodes":[{"path":"/dev/nvidia0"}]}}]}',
+            encoding="utf-8",
+        )
+        grant = self._grant(tmp_path, self._PODMAN_5_LOCAL, value="0")
+        assert grant.value == "0"
+        assert grant.args == ("--device", "nvidia.com/gpu=0")
+
+    def test_podman_5x_finds_a_spec_only_in_the_second_directory(self, tmp_path):
+        first = self._cdi_dir(tmp_path, "etc-cdi")
+        second = self._cdi_dir(tmp_path, "var-run-cdi")
+        (second / "nvidia.yaml").write_text(self._VALID_YAML_SPEC, encoding="utf-8")
+        grant = self._grant(tmp_path, self._PODMAN_5_LOCAL, dirs=(first, second))
+        assert grant.args == ("--device", "nvidia.com/gpu=all")
+
+    def test_podman_5x_warns_naming_the_scanned_directories(self, tmp_path, capsys):
+        cdi_dir = self._cdi_dir(tmp_path)
+        (cdi_dir / "other.yaml").write_text(
+            "cdiVersion: 0.7.0\nkind: vendor.com/other\ndevices:\n"
+            "  - name: '0'\n    containerEdits:\n      env: [A=1]\n",
+            encoding="utf-8",
+        )
+        (cdi_dir / "broken.yaml").write_text(":::bad: [yaml", encoding="utf-8")
+        grant = self._grant(tmp_path, self._PODMAN_5_LOCAL)
+        assert grant.value is None and grant.args == ()
+        out = capsys.readouterr().out
+        assert "launching without GPU access" in out
+        assert "podman before 6.0 does not report CDI devices" in out
+        assert str(cdi_dir) in out
+        # A local engine with no usable spec keeps the default setup advice.
+        assert "   To enable it, install the NVIDIA driver and Container Toolkit" in out
+
+    @pytest.mark.parametrize("name", ["nvidia.yml", "nvidia.YAML", "nvidia.JSON", "nvidia.yaml.bak"])
+    def test_podman_5x_ignores_files_cdi_does_not_load(self, tmp_path, capsys, name):
+        # CDI's scanSpecDirs loads exact, case-sensitive .json/.yaml only.
+        body = self._VALID_YAML_SPEC
+        if name.lower().endswith(".json"):
+            body = json.dumps(yaml.safe_load(body))
+        (self._cdi_dir(tmp_path) / name).write_text(body, encoding="utf-8")
+        grant = self._grant(tmp_path, self._PODMAN_5_LOCAL)
+        assert grant.value is None and grant.args == ()
+        assert "launching without GPU access" in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        "device",
+        [
+            "  - name: '0'\n",
+            "  - name: '0'\n    containerEdits: {}\n",
+            "  - name: '0'\n    containerEdits:\n      env: []\n      deviceNodes: []\n",
+            "  - name: ''\n    containerEdits:\n      env: [A=1]\n",
+            "  - containerEdits:\n      env: [A=1]\n",
+        ],
+        ids=["name-only", "empty-edits", "edits-all-empty", "blank-name", "no-name"],
+    )
+    def test_podman_5x_ignores_devices_cdi_rejects(self, tmp_path, capsys, device):
+        # CDI's Device.validate refuses a device with empty edits.
+        (self._cdi_dir(tmp_path) / "nvidia.yaml").write_text(
+            "cdiVersion: 0.7.0\nkind: nvidia.com/gpu\ncontainerEdits:\n  env: [A=1]\ndevices:\n" + device,
+            encoding="utf-8",
+        )
+        grant = self._grant(tmp_path, self._PODMAN_5_LOCAL)
+        assert grant.value is None and grant.args == ()
+        assert "launching without GPU access" in capsys.readouterr().out
+
+    def test_podman_5x_skips_an_unreadable_directory_and_file(self, tmp_path):
+        # A path that is not a directory fails iterdir(), and a directory
+        # named like a spec fails read_text(); both are OSErrors that must be
+        # skipped, not fatal, while a valid spec later in the scan still counts.
+        not_a_dir = tmp_path / "not-a-dir"
+        not_a_dir.write_text("", encoding="utf-8")
+        missing = tmp_path / "missing"
+        cdi_dir = self._cdi_dir(tmp_path)
+        (cdi_dir / "a-unreadable.yaml").mkdir()
+        (cdi_dir / "b-nvidia.yaml").write_text(self._VALID_YAML_SPEC, encoding="utf-8")
+        grant = self._grant(
+            tmp_path, self._PODMAN_5_LOCAL, dirs=(not_a_dir, missing, cdi_dir)
+        )
+        assert grant.args == ("--device", "nvidia.com/gpu=all")
+
+    def test_podman_5x_with_only_unreadable_entries_drops_the_grant(self, tmp_path, capsys):
+        cdi_dir = self._cdi_dir(tmp_path)
+        (cdi_dir / "nvidia.yaml").mkdir()
+        (cdi_dir / "nvidia.json").write_bytes(b"\xff\xfe not utf-8")
+        grant = self._grant(tmp_path, self._PODMAN_5_LOCAL, dirs=(tmp_path / "missing", cdi_dir))
+        assert grant.value is None and grant.args == ()
+        assert "launching without GPU access" in capsys.readouterr().out
+
+    def test_podman_5x_remote_engine_is_never_scanned(self, tmp_path, capsys):
+        (self._cdi_dir(tmp_path) / "nvidia.yaml").write_text(self._VALID_YAML_SPEC, encoding="utf-8")
+        info = '{"host":{"os":"linux","serviceIsRemote":true},"version":{"Version":"5.8.0"}}'
+        with patch("lmer_cli.runtime._has_nvidia_cdi_spec") as scan:
+            grant = self._grant(tmp_path, info)
+        scan.assert_not_called()
+        assert grant.value is None and grant.args == ()
+        out = capsys.readouterr().out
+        assert "the engine is remote, so its CDI spec directories cannot be checked" in out
+        # Regenerating a spec cannot help an engine whose directories are elsewhere.
+        assert (
+            "   To enable it, upgrade the engine to Podman 6.0 or newer, or run lmer "
+            "on the engine's own host against a local engine"
+        ) in out
+        assert "generate or refresh the NVIDIA CDI specification" not in out
+
+    def test_podman_5x_without_remote_flag_is_not_scanned(self, tmp_path, capsys):
+        (self._cdi_dir(tmp_path) / "nvidia.yaml").write_text(self._VALID_YAML_SPEC, encoding="utf-8")
+        grant = self._grant(tmp_path, '{"host":{"os":"linux"},"version":{"Version":"5.8.0"}}')
+        assert grant.value is None and grant.args == ()
+        out = capsys.readouterr().out
+        assert "does not say whether the engine is local" in out
+        assert "To enable it, upgrade the engine to Podman 6.0 or newer" in out
+        assert "generate or refresh the NVIDIA CDI specification" not in out
+
+    @pytest.mark.parametrize(
+        "info_json",
+        [
+            # Podman 6.0 with zero devices: discoveredDevices is omitted.
+            '{"host":{"os":"linux","serviceIsRemote":false,'
+            '"cdiSpecDirs":["/etc/cdi","/var/run/cdi"]},"version":{"Version":"6.0.0"}}',
+            # version alone says 6+.
+            '{"host":{"os":"linux","serviceIsRemote":false},"version":{"Version":"6.0.0"}}',
+            # cdiSpecDirs alone says 6+.
+            '{"host":{"os":"linux","serviceIsRemote":false,"cdiSpecDirs":["/etc/cdi"]}}',
+        ],
+        ids=["podman-6.0-real-shape", "version-only", "cdi-spec-dirs-only"],
+    )
+    def test_podman_6x_absent_discovered_devices_means_no_devices(self, tmp_path, capsys, info_json):
+        (self._cdi_dir(tmp_path) / "nvidia.yaml").write_text(self._VALID_YAML_SPEC, encoding="utf-8")
+        with patch("lmer_cli.runtime._has_nvidia_cdi_spec") as scan:
+            grant = self._grant(tmp_path, info_json)
+        scan.assert_not_called()
+        assert grant.value is None and grant.args == ()
+        out = capsys.readouterr().out
+        assert "podman info does not report an nvidia.com/gpu CDI device" in out
+        assert "launching without GPU access" in out
+
+    @pytest.mark.parametrize(
+        "info_json",
+        [
+            '{"host":{"os":"linux","serviceIsRemote":false}}',
+            '{"host":{"os":"linux","serviceIsRemote":false},"version":{"Version":"dev"}}',
+            '{"host":{"os":"linux","serviceIsRemote":false},"version":"5.8.0"}',
+        ],
+        ids=["no-version", "unparsable-version", "version-not-a-mapping"],
+    )
+    def test_unknown_podman_version_keeps_the_metadata_only_answer(self, tmp_path, capsys, info_json):
+        (self._cdi_dir(tmp_path) / "nvidia.yaml").write_text(self._VALID_YAML_SPEC, encoding="utf-8")
+        grant = self._grant(tmp_path, info_json)
+        assert grant.value is None and grant.args == ()
+        assert "podman info does not report an nvidia.com/gpu CDI device" in capsys.readouterr().out
+
+    def test_present_discovered_devices_wins_over_an_old_version(self, tmp_path):
+        # When the key is printed, it is authoritative whatever the version says.
+        info_json = (
+            '{"host":{"serviceIsRemote":false,"discoveredDevices":'
+            '[{"source":"cdi","id":"nvidia.com/gpu=all"}]},"version":{"Version":"5.8.0"}}'
+        )
+        with patch("lmer_cli.runtime._has_nvidia_cdi_spec") as scan:
+            grant = self._grant(tmp_path, info_json)
+        scan.assert_not_called()
+        assert grant.args == ("--device", "nvidia.com/gpu=all")
 
 
 class TestResolveLimitEnv:
@@ -1065,17 +1276,6 @@ class TestBaseRunArgsCgroupGating:
         out = capsys.readouterr().out
         assert "not delegated" not in out
 
-    def test_docker_keeps_all_flags_regardless_of_controllers(self, monkeypatch):
-        """Docker uses the root daemon; user-slice cgroup state is irrelevant."""
-        monkeypatch.setattr(
-            "lmer_cli.runtime._available_controllers",
-            lambda: set(),
-        )
-        args = base_run_args("docker", False, "developer")
-        assert "--cpus" in args
-        assert "--memory" in args
-        assert "--pids-limit" in args
-
     def test_podman_gate_not_applicable_keeps_all_flags(self, monkeypatch):
         """_available_controllers() -> None (cgroup v1, unreadable slice)
         means prior behavior: pass every resource flag, no warning."""
@@ -1261,9 +1461,16 @@ class TestScopedResourceVars:
 class TestResourceLimitPlan:
     """One resolution behind the container arguments and the diagnostic."""
 
+    @pytest.fixture(autouse=True)
+    def _all_controllers(self, monkeypatch):
+        monkeypatch.setattr(
+            "lmer_cli.runtime._available_controllers",
+            lambda: {"cpu", "memory", "pids"},
+        )
+
     def test_plan_reports_the_variable_that_answered(self):
         with patch.dict(os.environ, {"LMER_DEVELOP_MEMORY": "8g"}):
-            plan = resource_limit_plan("docker", LaunchScope("develop", None))
+            plan = resource_limit_plan("podman", LaunchScope("develop", None))
         memory = next(limit for limit in plan if limit.flag == "--memory")
         assert (memory.value, memory.source) == ("8g", "LMER_DEVELOP_MEMORY")
 
@@ -1273,13 +1480,13 @@ class TestResourceLimitPlan:
             "LMER_MEMORY": "2g",
             "LMER_DEVELOP__AGENTS_GLOBAL__MEMORY": "8g",
         }):
-            plan = resource_limit_plan("docker", scope, {"--memory": "16g"})
+            plan = resource_limit_plan("podman", scope, {"--memory": "16g"})
         memory = next(limit for limit in plan if limit.flag == "--memory")
         assert (memory.value, memory.source) == ("16g", "--memory")
 
     def test_an_override_of_one_knob_leaves_the_other_on_its_ladder(self):
         with patch.dict(os.environ, {"LMER_DEVELOP_CPUS": "3", "LMER_DEVELOP_MEMORY": "8g"}):
-            plan = resource_limit_plan("docker", LaunchScope("develop", None), {"--cpus": "1"})
+            plan = resource_limit_plan("podman", LaunchScope("develop", None), {"--cpus": "1"})
         by_flag = {limit.flag: (limit.value, limit.source) for limit in plan}
         assert by_flag["--cpus"] == ("1", "--cpus")
         assert by_flag["--memory"] == ("8g", "LMER_DEVELOP_MEMORY")
@@ -1288,8 +1495,8 @@ class TestResourceLimitPlan:
         """The diagnostic and the arguments read one object, so they cannot
         describe different launches."""
         with patch.dict(os.environ, {"LMER_DEVELOP_MEMORY": "8g"}):
-            plan = resource_limit_plan("docker", LaunchScope("develop", None))
-            args = base_run_args("docker", False, "developer", plan)
+            plan = resource_limit_plan("podman", LaunchScope("develop", None))
+            args = base_run_args("podman", False, "developer", plan)
         for limit in plan:
             assert args[args.index(limit.flag) + 1] == limit.value
 
@@ -1373,3 +1580,102 @@ class TestGateCiBaselineLadder:
 
     def test_there_is_no_repo_only_tier(self):
         assert self._resolve({"LMER_AGENTS_GLOBAL_GATE_CI_BASELINE": "1"}) == ("0", "default")
+
+
+class TestTmpfsTmpResolution:
+    """Resolution rules for default /tmp tmpfs sizing and toggle ladder."""
+
+    @pytest.mark.parametrize(
+        "memory_value, expected",
+        [
+            ("2g", "1g"),
+            ("6g", "3g"),
+            ("1g", "512m"),
+            ("3g", "1536m"),
+            ("512m", "256m"),
+            ("6m", "3m"),
+            ("invalid", "1g"),
+        ],
+    )
+    def test_default_tmpfs_size_is_half_of_memory(self, memory_value, expected):
+        assert default_tmpfs_tmp_size(memory_value) == expected
+
+    def test_parse_and_format_helpers(self):
+        assert parse_memory_bytes("2gb") == 2 * 1024**3
+        assert parse_memory_bytes("512m") == 512 * 1024**2
+        assert parse_memory_bytes("2.5g") is None
+        assert format_tmpfs_size(1024**3) == "1g"
+        assert format_tmpfs_size(1536 * 1024**2) == "1536m"
+        assert format_tmpfs_size(512 * 1024) == "512k"
+
+    def _resolve(self, env, scope=LaunchScope("develop", "agents/global"), memory_value=None):
+        with patch.dict(os.environ, env, clear=False):
+            for name in [
+                n for n in os.environ
+                if (n.endswith("TMPFS_TMP") or n.endswith("TMPFS_TMP_SIZE")) and n not in env
+            ]:
+                os.environ.pop(name)
+            return resolve_tmpfs_tmp(scope, memory_value=memory_value)
+
+    def test_enabled_by_default_at_half_memory(self):
+        assert self._resolve({}, memory_value="6g") == TmpfsTmpPlan(True, "3g", "default")
+
+    def test_disable_toggle_skips_size_validation(self, capsys):
+        plan = self._resolve({
+            "LMER_DEVELOP_TMPFS_TMP": "0",
+            "LMER_TMPFS_TMP_SIZE": "not-a-size",
+        })
+        assert plan == TmpfsTmpPlan(False, None, "LMER_DEVELOP_TMPFS_TMP")
+        assert capsys.readouterr().out == ""
+
+    def test_scoped_size_override(self):
+        plan = self._resolve({
+            "LMER_TMPFS_TMP_SIZE": "512m",
+            "LMER_DEVELOP__AGENTS_GLOBAL__TMPFS_TMP_SIZE": "2048m",
+        })
+        assert plan == TmpfsTmpPlan(
+            True, "2g", "LMER_DEVELOP__AGENTS_GLOBAL__TMPFS_TMP_SIZE"
+        )
+
+    def test_invalid_size_warns_and_falls_back_to_half_memory(self, capsys):
+        plan = self._resolve({"LMER_TMPFS_TMP_SIZE": "512k"}, memory_value="4g")
+        assert plan == TmpfsTmpPlan(True, "2g", "default")
+        captured = capsys.readouterr()
+        assert "LMER_TMPFS_TMP_SIZE" in captured.out + captured.err
+
+    def test_skips_by_default_when_memory_not_capped(self):
+        with patch.dict(os.environ, {}, clear=False):
+            for name in [
+                n for n in os.environ
+                if n.endswith("TMPFS_TMP") or n.endswith("TMPFS_TMP_SIZE")
+            ]:
+                os.environ.pop(name)
+            plan = resolve_tmpfs_tmp(
+                LaunchScope("develop", "agents/global"),
+                memory_value="2g",
+                memory_capped=False,
+            )
+        assert plan == TmpfsTmpPlan(
+            False,
+            None,
+            "default",
+            memory_capped=False,
+            skipped_reason="container --memory limit is not active",
+        )
+
+    def test_explicit_toggle_or_size_opts_in_when_uncapped(self):
+        with patch.dict(os.environ, {"LMER_TMPFS_TMP": "1"}, clear=False):
+            os.environ.pop("LMER_TMPFS_TMP_SIZE", None)
+            plan = resolve_tmpfs_tmp(None, memory_value="2g", memory_capped=False)
+        assert plan == TmpfsTmpPlan(True, "1g", "LMER_TMPFS_TMP", memory_capped=False)
+
+        with patch.dict(os.environ, {"LMER_TMPFS_TMP_SIZE": "512m"}, clear=False):
+            os.environ.pop("LMER_TMPFS_TMP", None)
+            plan = resolve_tmpfs_tmp(None, memory_value="2g", memory_capped=False)
+        assert plan == TmpfsTmpPlan(True, "512m", "LMER_TMPFS_TMP_SIZE", memory_capped=False)
+
+    def test_warns_when_explicit_tmpfs_size_exceeds_memory_cap(self, capsys):
+        plan = self._resolve({"LMER_TMPFS_TMP_SIZE": "4g"}, memory_value="2g")
+        assert plan == TmpfsTmpPlan(True, "4g", "LMER_TMPFS_TMP_SIZE", memory_capped=True)
+        out = capsys.readouterr()
+        assert "exceeds container --memory" in out.out + out.err

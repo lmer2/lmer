@@ -13,13 +13,19 @@ import uuid
 from ask_channel import bus
 from slack_chat.client import strip_run_references
 
-from . import thread_access
+from . import thread_access, thread_posts
 from .connector_delivery import RecoveryRequired, checkpoint_path, claim_receipt, digest, marker_path, receipt_path
 from .connector_ownership import Lease, ThreadKey, read_json, sync_directory, write_json
 from .threads import parse_thread
 
 
 AUTOMATIC_RETRY_LIMIT = 1
+
+
+def _posted_text(payload):
+    """The plain text a send of *payload* put in the thread: its text, and the
+    "Sent by" line under it when it has one (#626)."""
+    return thread_posts.signed(payload.get("text", ""), payload.get("footer"))
 
 
 def _slack_text(text):
@@ -196,7 +202,7 @@ class Recovery:
                 if not any(isinstance(item, dict) and item.get("id") == payload["file_id"]
                            for item in message.get("files") or []):
                     raise RecoveryRequired("Slack reference does not share this operation's file")
-            elif _slack_text(message.get("text", "")) != _slack_text(payload.get("text", "")):
+            elif _slack_text(message.get("text", "")) != _slack_text(_posted_text(payload)):
                 raise RecoveryRequired("Slack reference does not match this operation's thread, sender and content")
             return
         event = remote.get_event(self.key.conversation, reference)
@@ -210,7 +216,7 @@ class Recovery:
                 or relation.get("rel_type") != "m.thread" or relation.get("event_id") != self.key.root):
             raise RecoveryRequired("Matrix reference does not match this operation's thread and sender")
         if "text" in payload:
-            if content.get("body") != payload["text"]:
+            if content.get("body") != _posted_text(payload):
                 raise RecoveryRequired("Matrix text does not match the pending operation")
             return
         if content.get("filename", content.get("body")) != payload["name"]:

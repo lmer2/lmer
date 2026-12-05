@@ -56,6 +56,8 @@ On a platform session that directory is the host-side mount, so children's trans
 | codex | Its JSON output (`--json --output-last-message`), parsed as it streams, which gives back the same bytes text mode printed. Without the last-message file the last `agent_message` is the answer. A last line cut off mid-write (a child killed by a timeout) is dropped, so what it had already reported stands. Error events are written to stderr as text mode prints them, so a failure footer still names the cause. The counts are stored in the child's folder. |
 | other harnesses | `not_collected`, never zero. |
 
+The kept transcript is also what `spawn-harness --read` reads a claude or pi child's earlier messages from, text only ([HARNESSES.md](./HARNESSES.md#reading-a-childs-earlier-messages---read)).
+
 The parent's `work usage` counts each child's folder with the same adapters, as rows carrying `agent: <agent name>` and `child_session`. A claude child's own subagents show as `<agent>/<subagent>`. Children are counted only for the session that spawned them.
 
 spawn-harness sets `LMER_USAGE_CHILD`, so a child never writes a record of its own. Children's rows count toward the record's totals and its per-day split: a transcript by its own timestamps, and a codex child, whose rows carry none, on the day its manifest was written (when it finished). The live view does not read children, so for children the record is the authority.

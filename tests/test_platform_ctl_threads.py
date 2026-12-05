@@ -232,6 +232,7 @@ class TestTheThreadVerbs:
         ])
         monkeypatch.setattr(thread_access, "_slack_client", lambda token: slack)
         monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
+        monkeypatch.setenv("LMER_HOST", "box")
 
         code, out = run(platform, capsys, ["thread", "read", SLACK_LINK])
         assert code == 0, out.err
@@ -240,7 +241,7 @@ class TestTheThreadVerbs:
         code, out = run(platform, capsys, ["thread", "post", SLACK_LINK, "merged as 7ce6360"])
         assert code == 0, out.err
         # The operator's credential, not the text, is what the thread is told.
-        assert slack.posted[0][2] == "[operator] merged as 7ce6360"
+        assert slack.posted[0][2] == "merged as 7ce6360\nSent by operator · box"
 
     def test_the_two_routes_are_what_is_spelled(self):
         parser = ctl.create_parser()

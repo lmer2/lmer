@@ -49,6 +49,18 @@ CONFIG = {
 }
 
 
+#: The real process-tree walk, for the tests that assert on it.
+REAL_FANOUT_CHILD_ANCESTOR = spawn_harness.fanout_child_ancestor
+
+
+@pytest.fixture(autouse=True)
+def no_fanout_child_ancestor(monkeypatch):
+    """In-process runs ignore the real process tree, so the suite also passes
+    when it runs inside a fan-out child. Subprocess runs of the wrapper still
+    walk it."""
+    monkeypatch.setattr(spawn_harness, "fanout_child_ancestor", lambda: None)
+
+
 def _config_env(config=CONFIG):
     return {"LMER_SPAWN_AGENTS_CONFIG": json.dumps(config)}
 
@@ -574,6 +586,98 @@ class TestMainEndToEnd:
         assert written["providers"]["fixture-local"]["models"] == [
             {"id": "fixture-model"}
         ]
+
+    def test_agy_child_of_non_agy_parent_seeds_writable_config(self, tmp_path):
+        """An agy child exec'd directly by a non-agy parent must get writable
+        copies of mounted .host files so agy settings save/onboarding never hits
+        EBUSY, plus completed onboarding/pre-trust state and file-token env."""
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        (cli_dir / "settings.host.json").write_text('{"colorScheme":"dark"}\n')
+        (cli_dir / "jetski_state.host.pbtxt").write_text("post_onboarding: true\n")
+        (cli_dir / "onboarding.host.json").write_text(
+            '{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":false,"extra":1}\n'
+        )
+        (cli_dir / "antigravity-oauth-token.host").write_text('{"token":"secret"}\n')
+        (cli_dir / "credential-user-scope.host").write_text("consumer\n")
+
+        config = {"agy-review": {"env": {"LMER_HARNESS": "agy"}}}
+        code, _, env_file = _run_main(
+            tmp_path,
+            ["agy-review", "--prompt", "p"],
+            config=config,
+            extra_env={"LMER_HARNESS": "claude"},
+            stub="agy",
+        )
+        assert code == 0
+        settings = json.loads((cli_dir / "settings.json").read_text())
+        assert settings["colorScheme"] == "dark"
+        assert settings["enableTerminalSandbox"] is False
+        assert settings["allowNonWorkspaceAccess"] is True
+        assert settings["toolPermission"] == "always-proceed"
+        assert os.path.realpath(os.getcwd()) in settings["trustedWorkspaces"]
+        assert stat.S_IMODE((cli_dir / "settings.json").stat().st_mode) == 0o600
+        onboarding = json.loads((cli_dir / "cache" / "onboarding.json").read_text())
+        assert onboarding == {
+            "consumerOnboardingComplete": True,
+            "enterpriseOnboardingComplete": True,
+            "onboardingComplete": True,
+            "extra": 1,
+        }
+        assert stat.S_IMODE((cli_dir / "cache" / "onboarding.json").stat().st_mode) == 0o600
+        assert (cli_dir / "jetski_state.pbtxt").read_text() == "post_onboarding: true\n"
+        oauth = cli_dir / "antigravity-oauth-token"
+        assert oauth.read_text() == '{"token":"secret"}\n'
+        assert stat.S_IMODE(oauth.stat().st_mode) == 0o600
+        assert (tmp_path / ".config" / "antigravity" / "credential-user-scope").read_text() == "consumer\n"
+        env_lines = env_file.read_text().splitlines()
+        assert "AGY_CLI_DISABLE_AUTO_UPDATE=true" in env_lines
+        assert "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1" in env_lines
+
+    def test_prepare_agy_config_creates_defaults_when_host_files_absent(self, tmp_path):
+        spawn_harness.prepare_agy_config("codex", {"HOME": str(tmp_path)})
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        onboarding = json.loads((cli_dir / "cache" / "onboarding.json").read_text())
+        assert onboarding == {
+            "consumerOnboardingComplete": True,
+            "enterpriseOnboardingComplete": True,
+            "onboardingComplete": True,
+        }
+        settings = json.loads((cli_dir / "settings.json").read_text())
+        assert settings["colorScheme"] == "terminal"
+        assert settings["enableTerminalSandbox"] is False
+        assert settings["allowNonWorkspaceAccess"] is True
+        assert settings["toolPermission"] == "always-proceed"
+        assert os.path.realpath(os.getcwd()) in settings["trustedWorkspaces"]
+
+    def test_prepare_agy_config_refreshes_persistent_config_seeds(self, tmp_path):
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        ag_dir = tmp_path / ".config" / "antigravity"
+        ag_dir.mkdir(parents=True)
+        (ag_dir / "credential-user-scope").write_text("first-account\n")
+        (ag_dir / "plugin-secrets.json").write_text('{"k":"old"}\n')
+        (cli_dir / "credential-user-scope.host").write_text("second-account\n")
+        (cli_dir / "plugin-secrets.host.json").write_text('{"k":"rotated"}\n')
+        (cli_dir / "settings.host.json").write_text('{"from":"host"}\n')
+        (cli_dir / "settings.json").write_text('{"from":"session"}\n')
+
+        spawn_harness.prepare_agy_config("codex", {"HOME": str(tmp_path)})
+
+        assert (ag_dir / "credential-user-scope").read_text() == "second-account\n"
+        assert (ag_dir / "plugin-secrets.json").read_text() == '{"k":"rotated"}\n'
+        assert stat.S_IMODE((ag_dir / "plugin-secrets.json").stat().st_mode) == 0o600
+        assert not list(ag_dir.glob(".tmp.*"))
+        # Per-container ~/.gemini seeds stay seed-once.
+        settings = json.loads((cli_dir / "settings.json").read_text())
+        assert settings["from"] == "session"
+
+    def test_prepare_agy_config_noop_when_parent_is_agy(self, tmp_path):
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        (cli_dir / "settings.host.json").write_text('{"from":"host"}\n')
+        spawn_harness.prepare_agy_config("agy", {"HOME": str(tmp_path)})
+        assert not (cli_dir / "settings.json").exists()
 
     def test_child_stdin_is_devnull(self, tmp_path, monkeypatch):
         real_popen = spawn_harness.subprocess.Popen
@@ -1407,6 +1511,132 @@ class TestBinWrapper:
         )
         assert result.returncode == 0
         assert "opus-review" in result.stdout
+
+
+class TestNestedFanout:
+    """A fan-out child cannot run children of its own."""
+
+    def test_the_marker_refuses_even_with_agents_configured(self, tmp_path, capsys):
+        code, argv_file, _ = _run_main(
+            tmp_path, ["opus-review", "--prompt", "p"], extra_env={"LMER_FANOUT_CHILD": "1"},
+        )
+        assert code == 2
+        err = capsys.readouterr().err
+        assert "nested fan-out is disabled" in err and "LMER_FANOUT_CHILD is set" in err
+        assert "No agents configured" not in err
+        assert not argv_file.exists(), "a child ran"
+
+    def test_a_falsy_marker_alone_does_not_refuse(self, tmp_path):
+        code, argv_file, _ = _run_main(
+            tmp_path, ["opus-review", "--prompt", "p"], extra_env={"LMER_FANOUT_CHILD": "0"},
+        )
+        assert code == 0 and argv_file.exists()
+
+    def test_a_child_that_clears_the_marker_is_refused_by_its_ancestry(self, tmp_path):
+        # The real door: the wrapper runs a stub child, which unsets the
+        # marker, re-adds a config and runs the wrapper again.
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        inner = tmp_path / "inner.txt"
+        stub = fake_bin / "claude"
+        config = shlex.quote(json.dumps(CONFIG))
+        stub.write_text(
+            "#!/bin/bash\n"
+            f"env -u LMER_FANOUT_CHILD LMER_SPAWN_AGENTS_CONFIG={config} "
+            f"{shlex.quote(str(BIN_WRAPPER))} opus-review --prompt q "
+            f"> /dev/null 2> {shlex.quote(str(inner))}\n"
+            f'echo "inner exit $?" >> {shlex.quote(str(inner))}\n'
+            "echo outer answer, long enough\n"
+        )
+        stub.chmod(stub.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+        result = subprocess.run(
+            [str(BIN_WRAPPER), "opus-review", "--prompt", "p"],
+            capture_output=True, text=True, timeout=120,
+            env={
+                "PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path),
+                "LMER_PYTHON": sys.executable, "CLAUDE_CODE_OAUTH_TOKEN": FAKE_OAUTH_TOKEN,
+                **_config_env(),
+            },
+        )
+        assert result.returncode == 0, result.stderr
+        text = inner.read_text()
+        assert "inner exit 2" in text, text
+        assert "nested fan-out is disabled" in text, text
+        assert "above it was started with LMER_FANOUT_CHILD set" in text, text
+        assert "No agents configured" not in text
+
+    @pytest.mark.parametrize("launch", [
+        # A shell whose command text names spawn-harness and its module, as an
+        # orchestrator's Bash tool call does.
+        lambda wrapper: ["bash", "-c", f"{wrapper} opus-review --prompt p  "
+                         "# python3 -m lmer_cli.container.spawn_harness; spawn-harness"],
+        # A wrapper that forks spawn-harness as its first argument.
+        lambda wrapper: ["bash", "-c", f"echo opus-review | xargs -I@ {wrapper} @ --prompt p"],
+    ], ids=["shell-text-names-the-module", "forking-wrapper"])
+    def test_a_first_level_launch_is_never_refused(self, tmp_path, launch):
+        # The real door, from a top-level session: no ancestor carries the
+        # marker, however the commands above spawn-harness are phrased.
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        stub = fake_bin / "claude"
+        stub.write_text("#!/bin/bash\necho first-level answer, long enough\n")
+        stub.chmod(stub.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+        env = {
+            "PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path),
+            "LMER_PYTHON": sys.executable, "CLAUDE_CODE_OAUTH_TOKEN": FAKE_OAUTH_TOKEN,
+            **_config_env(),
+        }
+        result = subprocess.run(launch(shlex.quote(str(BIN_WRAPPER))), capture_output=True,
+                                text=True, timeout=120, env=env)
+        assert "nested fan-out is disabled" not in result.stderr, result.stderr
+        assert result.returncode == 0, result.stderr
+        assert "first-level answer" in result.stdout
+
+    def test_outside_a_child_there_is_no_fanout_child_ancestor(self):
+        assert REAL_FANOUT_CHILD_ANCESTOR() is None
+
+    @staticmethod
+    def _tree(marker):
+        """A marked (or unmarked) process whose own child clears the marker,
+        and that grandchild's pid."""
+        env = {"PATH": "/usr/bin:/bin"}
+        if marker is not None:
+            env["LMER_FANOUT_CHILD"] = marker
+        process = subprocess.Popen(
+            # The grandchild prints its pid only once it runs without the marker.
+            ["bash", "-c", "env -u LMER_FANOUT_CHILD bash -c 'echo $$; exec sleep 30' & wait"],
+            env=env, stdout=subprocess.PIPE, text=True,
+        )
+        return process, int(process.stdout.readline())
+
+    @pytest.mark.parametrize("marker, marked", [("1", True), ("true", True), ("0", False), (None, False)])
+    def test_the_walk_finds_the_ancestor_started_with_the_marker(self, marker, marked):
+        process, grandchild = self._tree(marker)
+        try:
+            found = REAL_FANOUT_CHILD_ANCESTOR(grandchild)
+            assert found == (process.pid if marked else None)
+        finally:
+            os.kill(grandchild, signal.SIGKILL)
+            process.wait(timeout=15)
+
+    def test_an_ancestor_environment_this_process_cannot_read_counts_as_unmarked(self, monkeypatch):
+        """Another user's process, or one that set PR_SET_DUMPABLE to 0, denies
+        its ``/proc/<pid>/environ``; the walk passes it rather than failing."""
+        process, grandchild = self._tree("1")
+        unreadable = f"/proc/{process.pid}/environ"
+        read_bytes = Path.read_bytes
+
+        def denied(path):
+            if str(path) == unreadable:
+                raise PermissionError(13, "Permission denied", unreadable)
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", denied)
+        try:
+            assert REAL_FANOUT_CHILD_ANCESTOR(grandchild) is None
+        finally:
+            os.kill(grandchild, signal.SIGKILL)
+            process.wait(timeout=15)
 
 
 class TestStdoutTally:

@@ -22,6 +22,51 @@ if [ -f /Agents/global/Ctl/container/setup-mount-links.sh ]; then
     bash /Agents/global/Ctl/container/setup-mount-links.sh || true
 fi
 
+# ── runtime addon overlays ──
+# Read-only OCI addon images are mounted at /opt/addons/<name>. Prepend their
+# bin/ directories to PATH (after /Agents/global/bin) and source optional env.sh
+# hooks. Also seed writable symlinks for preinstalled Claude plugins when the
+# claude addon is mounted so masterplan/plugin commands work without duplicating
+# the plugin cache into the writable layer.
+ADDON_BINS=""
+if [ -d /opt/addons ]; then
+    for addon_dir in /opt/addons/*; do
+        [ -d "$addon_dir" ] || continue
+        if [ -d "$addon_dir/bin" ]; then
+            ADDON_BINS="${ADDON_BINS:+$ADDON_BINS:}$addon_dir/bin"
+        fi
+        if [ -f "$addon_dir/env.sh" ]; then
+            # shellcheck disable=SC1091
+            . "$addon_dir/env.sh" || true
+        fi
+    done
+fi
+if [ -d /opt/addons/claude/plugins ]; then
+    _claude_plugins="${HOME:-/home/developer}/.claude/plugins"
+    mkdir -p "$_claude_plugins/cache" "$_claude_plugins/marketplaces" 2>/dev/null || true
+    for _meta in installed_plugins.json known_marketplaces.json; do
+        if [ -f "/opt/addons/claude/plugins/$_meta" ] && [ ! -e "$_claude_plugins/$_meta" ]; then
+            cp "/opt/addons/claude/plugins/$_meta" "$_claude_plugins/$_meta" 2>/dev/null || true
+        fi
+    done
+    for _sub in cache marketplaces; do
+        if [ -d "/opt/addons/claude/plugins/$_sub" ]; then
+            for _entry in "/opt/addons/claude/plugins/$_sub"/*; do
+                [ -e "$_entry" ] || continue
+                _name="$(basename "$_entry")"
+                if [ ! -e "$_claude_plugins/$_sub/$_name" ]; then
+                    ln -sfn "$_entry" "$_claude_plugins/$_sub/$_name" 2>/dev/null || true
+                fi
+            done
+        fi
+    done
+    unset _claude_plugins _meta _sub _entry _name
+fi
+if [ -n "$ADDON_BINS" ]; then
+    export PATH="/Agents/global/bin:$ADDON_BINS:$PATH"
+fi
+# ── end runtime addon overlays ──
+
 # Verify FIPS mode is enabled
 echo "🔒 Checking FIPS mode status..."
 if [ -f /proc/sys/crypto/fips_enabled ]; then
@@ -41,48 +86,39 @@ echo ""
 echo "🔐 Checking OpenSSL FIPS configuration..."
 openssl version -a | grep -i fips || echo "⚠️  OpenSSL FIPS information not found"
 
-# Add Claude, uv, and global bin to PATH
-export PATH="/Agents/global/bin:/home/developer/.npm-global/bin:/home/developer/.local/bin:/home/developer/.local/share/mise/shims:${PATH}"
-
-# ── mise node pin migration ──
-# The persistent ~/.config/mise/config.toml is mounted over the image's copy
-# and only seeded when missing, so container-homes seeded before node was
-# pinned still say node = "lts" — which a current mise resolves to node 26,
-# not installable on this image. Rewrite exactly that line, leave every other
-# line (an operator's own `mise use -g` entries) alone. Idempotent, a no-op
-# without the file or the line, and never fatal under `set -e`.
-mise_global_config="${HOME:-/home/developer}/.config/mise/config.toml"
-if [ -f "$mise_global_config" ] && grep -qx 'node = "lts"' "$mise_global_config"; then
-    sed -i 's/^node = "lts"$/node = "24"/' "$mise_global_config" || true
-fi
-# ── end mise node pin migration ──
-
-# Ensure mise tools are available (bind mounts override build-time installs)
-if [ -f /Agents/global/.mise.toml ] && command -v mise >/dev/null 2>&1; then
-    mkdir -p /home/developer/.config/mise
-    if [ ! -f /home/developer/.config/mise/config.toml ]; then
-        cp /Agents/global/.mise.toml /home/developer/.config/mise/config.toml
-        mise trust /home/developer/.config/mise/config.toml >/dev/null 2>&1
-    fi
-    if ! command -v claude-powerline >/dev/null 2>&1; then
-        echo "🔧 Installing mise tools..."
-        mise install --yes >/dev/null 2>&1
-        mise reshim >/dev/null 2>&1
-        echo "✅ Mise tools installed"
-    fi
-fi
+# Add Claude, uv, addon overlays, and global bin to PATH without duplicating /Agents/global/bin or addons
+case ":$PATH:" in
+    *":/Agents/global/bin:"*) ;;
+    *) PATH="/Agents/global/bin:${PATH}" ;;
+esac
+for _extra_bin in /home/developer/.local/bin; do
+    case ":$PATH:" in
+        *":$_extra_bin:"*) ;;
+        *) PATH="$PATH:$_extra_bin" ;;
+    esac
+done
+unset _extra_bin
+export PATH
 
 # Set up Python environment
 echo ""
 echo "🐍 Activating container Python virtual environment..."
 
-# The container has its own venv at /Agents/global/.venv built during image creation
-# This venv is NOT mounted from the host - it uses the container's Python version
+# Venv activation goes through venv-guard.sh, which ~/.bashrc sources too, so
+# a host-built venv refused here stays refused in every later shell (#655).
+# shellcheck source=Ctl/container/venv-guard.sh
+. /home/developer/venv-guard.sh
+
+# The image builds its own venv at /Agents/global/.venv. Normal launches never
+# mount over it (mounts.build_global_mount leaves .venv out), but a --mount-dir
+# of a host checkout can, so probe it rather than trust it. The python3
+# fallback is a PATH lookup, which skips the refused venv's dangling python3.
+lmer_python="/Agents/global/.venv/bin/python3"
 if [ -f /Agents/global/.venv/bin/activate ]; then
-    source /Agents/global/.venv/bin/activate
-    echo "✅ Activated /Agents/global/.venv"
+    lmer_activate_venv /Agents/global/.venv || lmer_python="python3"
 else
     echo "⚠️  Container venv not found at /Agents/global/.venv"
+    lmer_python="python3"
 fi
 
 # Also add mounted src to PYTHONPATH for latest code from host
@@ -92,16 +128,10 @@ export PYTHONPATH="/Agents/global/src:${PYTHONPATH}"
 # are not affected by the workspace-venv activation that may follow. A project's
 # /workspace/.venv typically lacks lmer's deps like jinja2 and would otherwise
 # shadow `python3` via PATH for every infra invocation.
-export LMER_PYTHON="/Agents/global/.venv/bin/python3"
+export LMER_PYTHON="$lmer_python"
 
 # Check for workspace venv (project-specific)
-if [ -f /workspace/.venv/bin/activate ]; then
-    echo "✅ Found workspace virtual environment"
-    source /workspace/.venv/bin/activate
-elif [ -f /workspace/venv/bin/activate ]; then
-    echo "✅ Found workspace venv directory"
-    source /workspace/venv/bin/activate
-fi
+lmer_activate_workspace_venv || true
 
 # Verify Python can use FIPS-compliant crypto
 echo ""

@@ -25,8 +25,9 @@ disabled. Children run with their harness's permission checks bypassed
 Child environment: parent env, overlaid with the agent's preset ``env``,
 overlaid with ``--env KEY=VAL`` pairs (last wins). Both fan-out pairs — the
 scoped ``LMER_SPAWN_AGENTS`` / ``LMER_SPAWN_AGENTS_CONFIG`` and the host-input
-``LMER_AGENTS`` / ``LMER_AGENTS_CONFIG`` — are stripped from the child so
-children cannot fan out further (no grandchildren, structurally), and
+``LMER_AGENTS`` / ``LMER_AGENTS_CONFIG`` — are stripped from the child, and
+spawn-harness started from a child refuses to run
+(:func:`refuse_nested_fanout`), and
 ``LMER_NONINTERACTIVE=1`` is set on every child. The rule the marker stands
 for is delivered in-band, at the head of the child's prompt
 (:data:`NONINTERACTIVE_NOTICE`), so a child reports a gate-worthy problem
@@ -107,6 +108,7 @@ from lmer_cli.presets import (
 from lmer_cli.model_aliases import expand_model_alias, load_model_aliases
 from lmer_cli.mounts import CONTAINER_HOME
 from lmer_cli.user_harnesses import CONTAINER_HARNESS_CACHE_DIR
+from lmer_cli.util import get_bool_env
 from lmer_usage import children as child_usage
 
 #: Exit code for a child killed by ``--timeout`` (the coreutils convention).
@@ -114,6 +116,9 @@ TIMEOUT_EXIT_CODE = 124
 
 #: Default seconds between "still running" heartbeat lines on stderr.
 DEFAULT_HEARTBEAT_SECONDS = 60.0
+
+#: How many of a child's messages ``--read`` prints unless told otherwise.
+DEFAULT_READ_MESSAGES = 3
 
 #: How many trailing stderr lines the failure footer preserves.
 STDERR_TAIL_LINES = 40
@@ -488,6 +493,197 @@ def prepare_pi_registry(parent_harness: str, child_env: Dict[str, str]) -> None:
         raise _fail(f"pi model registry could not be prepared: {exc}") from None
 
 
+_AGY_HOST_SEEDS = (
+    (
+        ".gemini/antigravity-cli/antigravity-oauth-token.host",
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        0o600,
+    ),
+    (
+        ".gemini/antigravity-cli/settings.host.json",
+        ".gemini/antigravity-cli/settings.json",
+        0o600,
+    ),
+    (
+        ".gemini/antigravity-cli/jetski_state.host.pbtxt",
+        ".gemini/antigravity-cli/jetski_state.pbtxt",
+        0o600,
+    ),
+    (
+        ".gemini/antigravity-cli/onboarding.host.json",
+        ".gemini/antigravity-cli/cache/onboarding.json",
+        0o600,
+    ),
+    (
+        ".gemini/antigravity-cli/installation_id.host",
+        ".gemini/antigravity-cli/installation_id",
+        0o644,
+    ),
+    (
+        ".gemini/config/config.host.json",
+        ".gemini/config/config.json",
+        0o600,
+    ),
+    (
+        ".gemini/config/mcp_config.host.json",
+        ".gemini/config/mcp_config.json",
+        0o644,
+    ),
+)
+
+# Host-owned files whose writable copy lives in ``~/.config`` — the persistent
+# ``container-home/.config`` bind shared by every session on the host. A
+# seed-once copy there would freeze the first session's value for all later
+# ones, so these are overwritten from the ``.host`` mount on every launch
+# (mirrors ``_refresh_agy_host_file`` in ``agy-runner.sh``).
+_AGY_HOST_REFRESHES = (
+    (
+        ".gemini/antigravity-cli/credential-user-scope.host",
+        ".config/antigravity/credential-user-scope",
+        0o600,
+    ),
+    (
+        ".gemini/antigravity-cli/plugin-secrets.host.json",
+        ".config/antigravity/plugin-secrets.json",
+        0o600,
+    ),
+)
+
+
+def _update_agy_json_file(
+    path: Path, updater, label: str
+) -> None:
+    """Read, merge, and atomically rewrite a writable ``agy`` JSON config file."""
+    data: dict = {}
+    if path.is_file() or path.is_symlink():
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"⚠️  spawn-harness: failed to read {label} at {path}: {exc}", file=sys.stderr)
+            return
+        if raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except ValueError as exc:
+                print(
+                    f"⚠️  spawn-harness: invalid JSON in {label} at {path} ({exc}) — leaving untouched",
+                    file=sys.stderr,
+                )
+                return
+            if not isinstance(parsed, dict):
+                print(
+                    f"⚠️  spawn-harness: expected JSON object in {label} at {path} — leaving untouched",
+                    file=sys.stderr,
+                )
+                return
+            data = parsed
+    updated = updater(dict(data))
+    if updated == data and path.is_file():
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp.", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(updated, handle, indent=2)
+                handle.write("\n")
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    except OSError as exc:
+        print(f"⚠️  spawn-harness: failed to update {label} at {path}: {exc}", file=sys.stderr)
+
+
+def prepare_agy_config(parent_harness: str, child_env: Dict[str, str]) -> None:
+    """Seed writable ``agy`` config/state/token files for non-``agy`` parents.
+
+    Host files are mounted read-only at ``.host`` side paths because ``agy``
+    saves settings via write-temp + atomic ``rename()`` (which raises EBUSY on
+    single-file bind mounts). When the session parent is not ``agy``,
+    ``agy-runner.sh`` never ran, so fan-out children need these writable copies
+    created (plus onboarding/pre-trust state completed) before ``execv``.
+    """
+    if parent_harness.strip().lower() == "agy":
+        return
+    home = Path(
+        child_env.get("HOME") or os.environ.get("HOME") or str(Path.home())
+    )
+    for src_rel, dst_rel, mode in _AGY_HOST_SEEDS:
+        src = home / src_rel
+        dst = home / dst_rel
+        if not src.is_file() or dst.exists() or dst.is_symlink():
+            continue
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+            os.chmod(dst, mode)
+        except OSError as exc:
+            print(
+                f"⚠️  spawn-harness: failed to seed {dst} from {src}: {exc}",
+                file=sys.stderr,
+            )
+    for src_rel, dst_rel, mode in _AGY_HOST_REFRESHES:
+        src = home / src_rel
+        dst = home / dst_rel
+        if not src.is_file():
+            continue
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".tmp.", dir=str(dst.parent))
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                shutil.copyfile(src, tmp_path)
+                os.chmod(tmp_path, mode)
+                os.replace(tmp_path, dst)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        except OSError as exc:
+            print(
+                f"⚠️  spawn-harness: failed to refresh {dst} from {src}: {exc}",
+                file=sys.stderr,
+            )
+
+    def _complete_onboarding(data: dict) -> dict:
+        data["consumerOnboardingComplete"] = True
+        data["enterpriseOnboardingComplete"] = True
+        data["onboardingComplete"] = True
+        return data
+
+    workspace = os.path.realpath(os.getcwd())
+
+    def _prepare_settings(data: dict) -> dict:
+        raw_trusted = data.get("trustedWorkspaces")
+        trusted = list(raw_trusted) if isinstance(raw_trusted, list) else []
+        if workspace not in trusted:
+            trusted.append(workspace)
+        data["trustedWorkspaces"] = trusted
+        data["enableTerminalSandbox"] = False
+        # Unconditional, unlike agy-runner.sh (which sets these only when unset
+        # or under LMER_DANGER_ZONE=1): a fan-out child is always unattended and
+        # always gets --dangerously-skip-permissions via
+        # build_exec_argv(unattended=True), so nobody is there to answer a prompt.
+        data["allowNonWorkspaceAccess"] = True
+        data["toolPermission"] = "always-proceed"
+        data.setdefault("colorScheme", "terminal")
+        return data
+
+    _update_agy_json_file(
+        home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json",
+        _complete_onboarding,
+        "agy onboarding state",
+    )
+    _update_agy_json_file(
+        home / ".gemini" / "antigravity-cli" / "settings.json",
+        _prepare_settings,
+        "agy settings",
+    )
+
+
 def warn_missing_credentials(
     agent_name: str, harness: Harness, parent_env: Dict[str, str]
 ) -> None:
@@ -822,7 +1018,19 @@ def _degenerate_footer(handle, reason: str) -> None:
     handle.write("the child exited 0, so this is a dropped result, not a failure\n")
 
 
-def warn_degenerate_output(agent_name: str, output: str) -> Optional[str]:
+def _recovery(reader: Optional[str]) -> str:
+    """What the parent can do about a missing result: the child's
+    earlier messages may hold it, so reading them comes before a re-run."""
+    if reader:
+        return (f"its earlier messages may hold the findings: read them with "
+                f"`{reader}` before you re-run the agent or drop it from the "
+                "consolidation explicitly")
+    return "re-run the agent or drop it from the consolidation explicitly"
+
+
+def warn_degenerate_output(
+    agent_name: str, output: str, reader: Optional[str] = None,
+) -> Optional[str]:
     """Warn when a successfully exited child's ``output`` file is degenerate.
 
     Reads the captured file back, classifies it, and — on a hit — prints a
@@ -855,8 +1063,7 @@ def warn_degenerate_output(agent_name: str, output: str) -> Optional[str]:
     print(
         f"⚠️  spawn-harness: agent {agent_name!r} exited 0 but produced no "
         f"usable output — {reason} ({output}); the result is missing, not empty "
-        "by choice — re-run the agent or drop it from the consolidation "
-        "explicitly",
+        f"by choice — {_recovery(reader)}",
         file=sys.stderr,
     )
     # Guarded rather than left to propagate: the child has already exited 0 and
@@ -876,7 +1083,9 @@ def warn_degenerate_output(agent_name: str, output: str) -> Optional[str]:
     return reason
 
 
-def warn_degenerate_stream(agent_name: str, tally: "_StdoutTally") -> Optional[str]:
+def warn_degenerate_stream(
+    agent_name: str, tally: "_StdoutTally", reader: Optional[str] = None,
+) -> Optional[str]:
     """Warn when an *uncaptured* child exited 0 having streamed nothing usable.
 
     No footer, for want of a file to put one in; the warning says so. The exit
@@ -898,8 +1107,7 @@ def warn_degenerate_stream(agent_name: str, tally: "_StdoutTally") -> Optional[s
     print(
         f"⚠️  spawn-harness: agent {agent_name!r} exited 0 but produced no "
         f"usable output — {reason}; the result is missing, not empty by choice "
-        "— re-run the agent or drop it from the consolidation explicitly "
-        "(no --output was given, so there is no file to mark)",
+        f"— {_recovery(reader)} (no --output was given, so there is no file to mark)",
         file=sys.stderr,
     )
     return reason
@@ -1115,6 +1323,13 @@ def _finish_child_record(usage: ChildUsage, parent_session: Optional[str]) -> No
         print(f"⚠️  spawn-harness: cannot record the child's usage: {exc}", file=sys.stderr)
 
 
+def _reader_for(usage: Optional[ChildUsage]) -> Optional[str]:
+    """The ``--read`` command for a child whose transcript is kept, else ``None``."""
+    if usage is None or not usage.keeps_transcript or usage.harness not in child_usage.READABLE:
+        return None
+    return read_command(usage.child_session)
+
+
 def run_child(
     argv: list,
     child_env: Dict[str, str],
@@ -1185,6 +1400,7 @@ def run_child(
         argv = [sys.executable, "-m", "lmer_cli.container.harness_session", "exec", *argv]
     child_session = usage.child_session if usage else uuid.uuid4().hex
     capturing = usage is not None and usage.capturing
+    reader = _reader_for(usage)
     proc = None
     try:
         stdout = open(output, "w") if output else None
@@ -1305,12 +1521,12 @@ def run_child(
                 # file is a trap not worth leaving open.
                 _close_output(stdout, output)
                 stdout = None
-                warn_degenerate_output(agent_name, output)
+                warn_degenerate_output(agent_name, output, reader)
         elif tally is not None and code == 0:
             # Same check on the streamed answer. Only for a clean exit: a
             # non-zero code already announced the failure, and a killed child's
             # silence is explained by the kill.
-            warn_degenerate_stream(agent_name, tally)
+            warn_degenerate_stream(agent_name, tally, reader)
         return code
     finally:
         if stdout:
@@ -1328,6 +1544,137 @@ def run_child(
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 print(f"⚠️  child session-end failed: {exc}", file=sys.stderr)
+
+
+def _parent_pid(pid: int) -> Optional[int]:
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _started_as_fanout_child(pid: int) -> bool:
+    """Whether *pid* was started with the fan-out marker set.
+
+    ``/proc/<pid>/environ`` is the environment the process was exec'd with,
+    which no other process can rewrite, so a grandchild that clears the marker
+    in its own environment cannot clear it from the child above it. An
+    environment this process may not read (another user's process) counts as
+    unmarked.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return False
+    prefix = FANOUT_CHILD_ENV.encode() + b"="
+    for entry in raw.split(b"\0"):
+        if entry.startswith(prefix):
+            value = entry[len(prefix):].decode(errors="replace")
+            return get_bool_env(FANOUT_CHILD_ENV, env={FANOUT_CHILD_ENV: value})
+    return False
+
+
+def fanout_child_ancestor(pid: Optional[int] = None) -> Optional[int]:
+    """The pid of the nearest process at or above *pid* (default: this
+    process's parent) that spawn-harness started as a fan-out child, or ``None``.
+
+    The test is the marker :func:`build_child_env` puts in the environment
+    each child is exec'd with, read from the ancestor's own ``/proc`` entry;
+    nothing about how a process's command line is phrased counts. A fan-out
+    child stays above everything it starts directly. Two things escape: a
+    process the child detaches first (double fork, ``setsid -f``) is
+    reparented away from it, and a child that replaces itself (``exec``) with
+    a process that lacks the marker no longer carries it.
+    """
+    current = os.getppid() if pid is None else pid
+    seen = set()
+    while current and current > 1 and current not in seen:
+        seen.add(current)
+        if _started_as_fanout_child(current):
+            return current
+        current = _parent_pid(current)
+    return None
+
+
+def refuse_nested_fanout(environ: Dict[str, str]) -> None:
+    """Fail when this spawn-harness runs inside a fan-out child.
+
+    A child's usage is counted only for the session that spawned it, so a
+    grandchild would go uncounted; the operator wants nested fan-out off.
+    The env strip in :func:`build_child_env` already leaves a child no agents
+    to run, but only by accident of configuration, and a child can set an env
+    var back. The marker is checked in this process's environment first,
+    then in its ancestors' (:func:`fanout_child_ancestor`), which catches a
+    child that clears the marker and runs spawn-harness itself.
+    """
+    if get_bool_env(FANOUT_CHILD_ENV, env=environ):
+        why = f"{FANOUT_CHILD_ENV} is set"
+    else:
+        ancestor = fanout_child_ancestor()
+        if ancestor is None:
+            return
+        why = f"process {ancestor} above it was started with {FANOUT_CHILD_ENV} set"
+    raise _fail(
+        f"nested fan-out is disabled: this spawn-harness runs inside a fan-out "
+        f"child ({why}). Only the session that was launched with --agents "
+        "can start children; report what you would have delegated instead."
+    )
+
+
+def read_command(child_session: str) -> str:
+    """The command that reads *child_session*'s messages."""
+    return f"spawn-harness --read {child_session}"
+
+
+def _children_roots() -> list:
+    roots = []
+    for harness in known_harnesses().values():
+        root = child_usage.children_root(harness_session_dir(harness)) if harness.session_dir else None
+        if root is not None and root not in roots:
+            roots.append(root)
+    roots.append(child_usage.children_root(None))
+    return roots
+
+
+def read_child(target: str, count: Optional[int]) -> int:
+    """Print the text of a child's last *count* messages (``None``: all).
+
+    For a parent whose child's result file is not its findings: a reply to an
+    outside Stop hook, or a short closing line after the real answer.
+    Only the child's own words leave the transcript, never its tool calls,
+    tool results or the files it read, so the parent's context grows by what
+    it asked for and no more.
+    """
+    directory, manifest = child_usage.find_child(
+        _children_roots(), target, parent_session=os.environ.get("LMER_SESSION_ID"),
+    )
+    if directory is None:
+        raise _fail(
+            f"no fan-out child {target!r}: name a child id from spawn-harness's "
+            "start line, or an agent this session has run"
+        )
+    harness, child = manifest.get("harness") or "unknown", directory.name
+    if harness not in child_usage.READABLE or not manifest.get("transcript"):
+        print(
+            f"❌ child {child} (agent {manifest.get('agent')!r}) ran on {harness}, "
+            "which keeps no transcript to read: its final message, in its "
+            "--output file or the stdout you captured, is all there is",
+            file=sys.stderr,
+        )
+        return 1
+    texts, total = child_usage.messages(harness, directory, limit=count)
+    if not texts:
+        print(f"⚠️  child {child} (agent {manifest.get('agent')!r}) has written no "
+              "message yet", file=sys.stderr)
+        return 1
+    shown = len(texts)
+    print(f"[spawn-harness] child {child} (agent {manifest.get('agent')!r}): last "
+          f"{shown} of {total} message(s)" + (
+              "; --messages N shows more, --messages 0 all" if shown < total else ""))
+    for index, text in enumerate(texts, start=total - shown + 1):
+        print(f"\n--- message {index} of {total} ---\n{text.rstrip()}")
+    return 0
 
 
 def _list_agents(config: Dict[str, dict]) -> None:
@@ -1387,8 +1734,26 @@ def main(argv: Optional[list] = None) -> None:
     parser.add_argument(
         "--list", action="store_true", help="List the configured agents and exit"
     )
+    parser.add_argument(
+        "--read", metavar="CHILD",
+        help=(
+            "Print the text of a finished, failed or still-running child's last "
+            "messages and exit: CHILD is the id on its start line, or an agent "
+            "name for that agent's latest child (claude and pi only)"
+        ),
+    )
+    parser.add_argument(
+        "--messages", type=int, default=DEFAULT_READ_MESSAGES, metavar="N",
+        help=f"With --read: how many messages (default {DEFAULT_READ_MESSAGES}; 0 for all)",
+    )
     ns = parser.parse_args(argv)
 
+    if ns.read is not None:
+        if ns.messages < 0:
+            raise _fail("--messages must be 0 (all) or more")
+        raise SystemExit(read_child(ns.read, ns.messages or None))
+
+    refuse_nested_fanout(dict(os.environ))
     config = load_agents_config(os.environ)
 
     if ns.list:
@@ -1415,6 +1780,10 @@ def main(argv: Optional[list] = None) -> None:
     prepend_user_harness_path(child_env, harness)
     if harness.name == "pi":
         prepare_pi_registry(
+            (os.environ.get(HARNESS_ENV) or ""), child_env
+        )
+    if harness.name == "agy":
+        prepare_agy_config(
             (os.environ.get(HARNESS_ENV) or ""), child_env
         )
 
@@ -1451,8 +1820,11 @@ def main(argv: Optional[list] = None) -> None:
             print(f"⚠️  {warning}", file=sys.stderr)
 
         # The prompt is elided — it can be huge and is the caller's own text.
+        reader = _reader_for(usage)
         print(
-            f"🚀 spawn-harness {ns.agent}: {' '.join(child_argv[:-1])} <prompt>",
+            f"🚀 spawn-harness {ns.agent}: {' '.join(child_argv[:-1])} <prompt>"
+            + (f" (child {usage.child_session}; `{reader}` prints its last messages)"
+               if reader else ""),
             file=sys.stderr,
         )
         raise SystemExit(

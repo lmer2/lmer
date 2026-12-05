@@ -125,8 +125,12 @@ def reclaim_orphan(key: ThreadKey, *, session: str | None, canonical: str) -> bo
         pid = entry.get("child_pid")
         if not isinstance(pid, int) or not same_process(pid, entry.get("child_start")):
             raise OwnershipBusy("live lease has no verifiable connector child identity")
+        pidfd_open = getattr(os, "pidfd_open", None)
+        pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+        if pidfd_open is None or pidfd_send_signal is None:
+            raise OwnershipBusy("pidfd signaling unavailable; waiting for the orphan to drain itself")
         try:
-            descriptor = os.pidfd_open(pid)
+            descriptor = pidfd_open(pid)
         except OSError as exc:
             if exc.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES):
                 raise OwnershipBusy("pidfd signaling unavailable; waiting for the orphan to drain itself") from exc
@@ -146,7 +150,7 @@ def reclaim_orphan(key: ThreadKey, *, session: str | None, canonical: str) -> bo
                 entry["stop_requested_at"] = time.time()
                 write_json(key.owner_path, entry)
             sig = signal.SIGKILL if stopped is not None and time.time() - stopped >= DRAIN_SECONDS + 2 else signal.SIGTERM
-            signal.pidfd_send_signal(descriptor, sig)
+            pidfd_send_signal(descriptor, sig)
             return True
         finally:
             os.close(descriptor)

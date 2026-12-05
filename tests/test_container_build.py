@@ -19,13 +19,13 @@ BUILD_TAG = "lmer:test-build"
 
 @pytest.fixture(scope="module")
 def container_runtime():
-    """Detect available container runtime (docker or podman)."""
-    for cmd in ("docker", "podman"):
+    """Detect Podman container runtime."""
+    for cmd in ("podman",):
         if subprocess.run(
             ["which", cmd], capture_output=True
         ).returncode == 0:
             return cmd
-    pytest.skip("No container runtime (docker/podman) available")
+    pytest.skip("No container runtime (podman) available")
 
 
 @pytest.fixture(scope="module")
@@ -106,19 +106,19 @@ class TestContainerBuild:
             f"uv not available:\n{result.stderr}"
         )
 
-    def test_mise_available(self, build_result, container_runtime):
-        """mise tool manager must be on PATH."""
+    def test_gh_and_glab_available(self, build_result, container_runtime):
+        """gh and glab forge CLIs must be on PATH in the base image."""
         if build_result.returncode != 0:
             pytest.skip("Build failed")
         result = subprocess.run(
             [container_runtime, "run", "--rm", BUILD_TAG,
-             "bash", "-c", "mise --version"],
+             "bash", "-c", "gh --version && glab --version"],
             capture_output=True,
             text=True,
             timeout=30,
         )
         assert result.returncode == 0, (
-            f"mise not available:\n{result.stderr}"
+            f"gh/glab not available:\n{result.stderr}"
         )
 
     def test_pyyaml_available(self, build_result, container_runtime):
@@ -151,9 +151,9 @@ class TestContainerBuild:
     def test_doctor_runs_clean(self, build_result, container_runtime):
         """bin/doctor must run to completion inside the container.
 
-        A bare `docker run` without bind mounts, credentials, or full
+        A bare `podman run` without bind mounts, credentials, or full
         shell init will legitimately report some errors (missing
-        .credentials.json, node needing mise activation, etc.).  There
+        .credentials.json, etc.).  There
         is also no /work mount, so no sources.yaml exists — the
         Declared Sources checks must degrade gracefully rather than
         crash or block.  We verify the script itself doesn't crash

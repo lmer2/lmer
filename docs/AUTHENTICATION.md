@@ -353,8 +353,8 @@ Any other host: no token, plus a one-time stderr notice.
 A 404 error often indicates an authentication issue rather than a missing resource:
 
 ```bash
-# Check which tokens are set
-env | grep -E 'GITLAB_TOKEN|GH_TOKEN|GITHUB_TOKEN|LMER_WORK_REPO_TOKEN'
+# Check which tokens are set: names only, never values (never `env | grep`)
+compgen -e | grep -E 'GITLAB_TOKEN|GH_TOKEN|GITHUB_TOKEN|LMER_WORK_REPO_TOKEN'
 
 # Verify a GitLab token works (replace with your host and variable)
 curl -H "PRIVATE-TOKEN: $GITLAB_TOKEN_git_example_com" https://git.example.com/api/v4/user
@@ -400,39 +400,29 @@ Claude can authenticate using two methods: a credentials file (mounted from the 
 
 ### Method 1: API Key via Environment Variable
 
-The simplest method uses the `CLAUDE_API_KEY` environment variable.
+The simplest method uses the `ANTHROPIC_API_KEY` environment variable.
 
 #### Setup
 
-**On Host**:
+Put `ANTHROPIC_API_KEY=<your key>` in `~/.lmer/.env`; lmer forwards variables
+from that file into the container:
+
 ```bash
-# Set in your shell
-export CLAUDE_API_KEY=your-api-key-here
-
-# Or add to ~/.bashrc or ~/.zshrc
-echo 'export CLAUDE_API_KEY=your-api-key-here' >> ~/.bashrc
+# ~/.lmer/.env
+ANTHROPIC_API_KEY=<your key>
 ```
 
-**In Docker Compose**:
-```yaml
-environment:
-  - CLAUDE_API_KEY=${CLAUDE_API_KEY}  # Passed from host environment
-```
-
-**In LMER**:
-```bash
-# API key is automatically passed from host environment
-lmer --no-task --exec -- bash
-
-# Verify inside container
-echo $CLAUDE_API_KEY
-```
+An `export ANTHROPIC_API_KEY=...` in your host shell (or `~/.bashrc`) does
+**not** reach the container: only variables from `.env` files (or a preset's
+`env`), plus the explicit passthrough list in the CLI, are forwarded.
 
 #### Verification
 
 ```bash
-# Inside container
-echo $CLAUDE_API_KEY  # Should show your key
+lmer --no-task --exec -- bash
+
+# Inside container: check the key is set without printing it
+test -n "$ANTHROPIC_API_KEY" && echo set
 
 # Test Claude CLI
 claude --version
@@ -529,7 +519,7 @@ Or in `.claude.json`:
 ### Priority Order
 
 Claude checks authentication in this order:
-1. **Environment variable** `CLAUDE_API_KEY` (highest priority)
+1. **Environment variable** `ANTHROPIC_API_KEY` (highest priority)
 2. **Credentials file** `~/.claude/.credentials.json`
 3. **Config file** `~/.claude.json`
 
@@ -633,12 +623,12 @@ Host github.com
 
 **Solution**:
 ```bash
-# Verify key is set
-echo $CLAUDE_API_KEY  # Should show your key
+# Verify the key is in ~/.lmer/.env (a host-shell export does not reach the container)
+grep -c '^ANTHROPIC_API_KEY=' ~/.lmer/.env  # Should print 1
 
-# Check in container
+# Check in container, without printing the key
 lmer --no-task --exec -- bash
-echo $CLAUDE_API_KEY  # Should show your key
+test -n "$ANTHROPIC_API_KEY" && echo set
 
 # Test Claude CLI
 claude --version
@@ -737,7 +727,7 @@ mount | grep ssh
 
 **For Claude**:
 1. If you have a Claude.ai subscription: run `/login` once on the host inside `claude` to populate `~/.claude/.credentials.json`; LMER mounts it automatically — no API key needed.
-2. Otherwise, set `CLAUDE_API_KEY` (e.g. in `~/.lmer/.env` or your shell environment).
+2. Otherwise, set `ANTHROPIC_API_KEY` in `~/.lmer/.env` (a host-shell export does not reach the container).
 3. Ensure proper file permissions on credential files.
 
 **For Both**:

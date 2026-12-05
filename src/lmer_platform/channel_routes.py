@@ -96,13 +96,13 @@ def listing(workspace_id=None):
     if not projects.enabled():
         return []
     names = {project["id"]: project for project in projects.listing()}
-    with projects.database() as db:
+    with projects.reader() as db:
         rows = db.execute("SELECT * FROM channel_routes ORDER BY rowid").fetchall()
     return [_row(row, names) for row in rows if workspace_id is None or row["project_id"] == workspace_id]
 
 
 def project_for(transport, conversation):
-    with projects.database() as db:
+    with projects.reader() as db:
         row = db.execute("SELECT project_id FROM channel_routes WHERE transport=? AND conversation=?",
                          (transport, conversation)).fetchone()
     return row[0] if row else None
@@ -117,11 +117,17 @@ def _known(spec, workspace_id=None):
     """
     if not isinstance(spec, str):
         return None
-    with projects.database() as db:
+    with projects.reader() as db:
         rows = db.execute("SELECT * FROM channel_routes WHERE label=? OR conversation=?",
                           (spec.strip(), spec.strip())).fetchall()
     rows = [row for row in rows if workspace_id is None or row["project_id"] == workspace_id]
     return (rows[0]["transport"], rows[0]["conversation"], rows[0]["label"]) if len(rows) == 1 else None
+
+
+def lookup(spec, env=None):
+    """``(transport, conversation, label)`` for *spec*: a stored route's own
+    identity when one matches, else a fresh :func:`resolve`."""
+    return _known(spec) or resolve(spec, env)
 
 
 def replace(workspace_id, specs, env=None):

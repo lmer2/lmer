@@ -63,6 +63,12 @@ IDLE_SECONDS = 60.0
 #: The retry delay after a failed drain, doubled per consecutive failure.
 BACKOFF_SECONDS = 5.0
 MAX_BACKOFF_SECONDS = 300.0
+#: Git ranks these above every config source, so a call that makes a commit
+#: sets them to the writer's identity: an inherited value (lmer containers
+#: export them when ``LMER_GIT_USER_NAME``/``_EMAIL`` is set), a global
+#: ``author.*``/``committer.*`` or a ``-c user.name`` would otherwise win over
+#: the clone's ``user.*``. Every other call drops the inherited ones.
+_IDENTITY_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
 #: One drain at a time per process, whichever writer runs it. The clone and the
 #: outbox are shared, and a writer stopped while a push hangs (its thread outlives
 #: :meth:`TimesheetWriter.stop`'s join) must not drain beside its successor.
@@ -98,14 +104,20 @@ def clone_path() -> Path:
 
 
 def _git(args: list, *, cwd: Optional[Path] = None, binary: bool = False,
-         stdin: Optional[bytes] = None) -> tuple:
+         stdin: Optional[bytes] = None, identity: Optional[tuple] = None) -> tuple:
     """Run git and return ``(ok, output)``, never raising for a git failure.
 
     Text output is stdout and stderr together, credentials scrubbed; *binary*
     returns stdout's raw bytes. No prompt can block the daemon: there is no
-    terminal and stdin is never the daemon's.
+    terminal and stdin is never the daemon's. *identity*, a ``(name, email)``
+    pair, authors and commits whatever the call creates.
     """
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_REFLOG_ACTION": "lmer-timesheet"}
+    env = {key: value for key, value in os.environ.items() if key not in _IDENTITY_ENV}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_REFLOG_ACTION="lmer-timesheet")
+    if identity is not None:
+        name, email = identity
+        env.update(GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
+                   GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
     try:
         result = subprocess.run(
             ["git", *args], cwd=str(cwd) if cwd else None, env=env,
@@ -359,12 +371,16 @@ class TimesheetWriter:
         if not ok:
             raise _Refused(f"git add failed: {output}")
         message = f"timesheet: {entry.person} {entry.project} {format_timestamp(entry.start)}"
-        ok, output = _git(["commit", "-q", "--no-verify", "-m", message, "--", row.path], cwd=clone)
+        ok, output = _git(["commit", "-q", "--no-verify", "-m", message, "--", row.path], cwd=clone,
+                          identity=self._identity())
         if not ok:
             raise _Refused(f"commit failed: {output}")
         self._push(clone, branch, url)
         timesheet_store.mark_delivered(row.seq)
         logger.info("platform_timesheet_delivered seq=%s path=%s", row.seq, row.path)
+
+    def _identity(self) -> tuple:
+        return self.config.time_writer_name, self.config.time_writer_email
 
     def _push(self, clone: Path, branch: str, url: str) -> None:
         """Push HEAD, rebasing onto a moved upstream between bounded attempts."""
@@ -372,7 +388,8 @@ class TimesheetWriter:
         for attempt in range(PUSH_ATTEMPTS):
             if attempt:
                 self._fetch(clone, branch, url)
-                ok, rebase_output = _git(["rebase", "-q", f"refs/remotes/origin/{branch}"], cwd=clone)
+                ok, rebase_output = _git(["rebase", "-q", f"refs/remotes/origin/{branch}"], cwd=clone,
+                                         identity=self._identity())
                 if not ok:
                     _git(["rebase", "--abort"], cwd=clone)
                     raise _Refused(f"rebase onto the work repo failed: {rebase_output}")

@@ -4,6 +4,8 @@ import contextlib
 import errno
 import inspect
 import os
+import re
+import shutil
 import subprocess
 import textwrap
 import time
@@ -11,7 +13,9 @@ from pathlib import Path
 from unittest import mock
 import pytest
 
-from lmer_cli import connector_lifecycle, gate_lock, precommit_cache, runtime, user_harnesses
+from lmer_cli import (
+    connector_lifecycle, gate_lock, precommit_cache, push_result, runtime, user_harnesses,
+)
 from lmer_cli.container import spawn_harness
 
 # Read-only toolchain lookup still uses the installed runtime root after the
@@ -85,6 +89,7 @@ _HARNESS_ENV = frozenset({
     WAIT_SCALE_ENV,
     gate_lock.LOCK_DIR_ENV,
     precommit_cache.CACHE_DIR_ENV,
+    push_result.RESULTS_DIR_ENV,
 })
 
 
@@ -126,9 +131,9 @@ def routing_call(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def untagged_speaker(monkeypatch):
-    """Connectors post without a speaker tag unless a test asks for one, so what
-    a record or notice says does not depend on platform state; the tag has its
-    own tests (tests/test_thread_speaker.py)."""
+    """Connectors post without a "Sent by" line unless a test asks for one, so
+    what a record or notice says does not depend on platform state; the line has
+    its own tests (tests/test_thread_speaker.py)."""
     monkeypatch.setattr(connector_lifecycle, "resolve_speaker", lambda session, **kwargs: None)
 
 
@@ -223,9 +228,10 @@ def node_binary():
     function's.
 
     Calls :func:`tests.webdeps.ensure_web_deps` first, for the reason that module
-    documents: Node's presence and ``web/node_modules``' presence are independent,
-    and every session container has the former while a fresh checkout never has
-    the latter. Each per-module copy of this resolver used to make the call; the
+    documents: Node's presence and ``web/node_modules``' presence are independent.
+    A session container has Node only with ``--addon node`` or the platform's
+    pinned toolchain (the ``base`` image has none), and a fresh checkout never
+    has ``web/node_modules``. Each per-module copy of this resolver used to make the call; the
     chokepoint moved here with the resolver, so it is still the one place a
     node-using test passes through.
     """
@@ -272,6 +278,27 @@ def ast_body_lines(fn):
         if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant))
     ]
     return [ast.unparse(node) for node in non_doc]
+
+
+# The atomic-write temp names of the run-record writers that run while a suite
+# does (`work log`, `work state set`): `.{name}.{pid}.{thread}.tmp` beside
+# log.yaml, state.yaml or ledger.yaml (work_repo.loggers, work_repo.run_state).
+# One alive at the start snapshot is replaced by the time teardown looks, which
+# read as a "vanished" entry. Untracked lines only, so nothing tracked is hidden.
+_ATOMIC_WRITE_TEMP_RE = re.compile(r"\.(log|state|ledger)\.yaml\.\d+\.\d+\.tmp")
+
+
+def _is_atomic_write_temp(line, root):
+    """Whether a porcelain line is an untracked run-record writer's temp file:
+    the writers' name, beside the record it replaces."""
+    if not line.startswith("?? "):
+        return False
+    path = porcelain_entry_path(line)
+    if path is None:
+        return False
+    parent, _, name = path.rpartition("/")
+    match = _ATOMIC_WRITE_TEMP_RE.fullmatch(name)
+    return bool(match) and (Path(root) / parent / f"{match.group(1)}.yaml").exists()
 
 
 def _work_repo_status_lines(work_repo_path):
@@ -330,7 +357,9 @@ def _work_repo_status_lines(work_repo_path):
     except Exception:
         return None
     return frozenset(
-        line for line in result.stdout.splitlines() if line.strip()
+        line
+        for line in result.stdout.splitlines()
+        if line.strip() and not _is_atomic_write_temp(line, work_repo_path)
     )
 
 
@@ -716,6 +745,28 @@ def _isolate_precommit_cache(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _isolate_gate_push_results(tmp_path_factory):
+    """Keep gate-push result records out of the live session's file (#706).
+
+    The session's stop hook reads that file, so a test push recorded there
+    would be reported to the agent running the suite as a real push.
+    """
+    directory = str(tmp_path_factory.mktemp("gate-push-results"))
+    original_default = push_result.DEFAULT_RESULTS_DIR
+    original_env = os.environ.get(push_result.RESULTS_DIR_ENV)
+    push_result.DEFAULT_RESULTS_DIR = directory
+    os.environ[push_result.RESULTS_DIR_ENV] = directory
+    try:
+        yield directory
+    finally:
+        push_result.DEFAULT_RESULTS_DIR = original_default
+        if original_env is None:
+            os.environ.pop(push_result.RESULTS_DIR_ENV, None)
+        else:
+            os.environ[push_result.RESULTS_DIR_ENV] = original_env
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _work_repo_leak_guard(_isolate_gate_lock_dir):
     """Fail the suite if tests leak run-state into the real work repo.
 
@@ -836,6 +887,16 @@ def isolate_runtime_state(tmp_path_factory):
         runtime._LMER_STATE_DIR = original
 
 
+@pytest.fixture(autouse=True)
+def _reset_forge_host_env_fallback():
+    """A forge CLI ``main()`` opts its process into the host ``.env`` fallback
+    (D5); undo it so the opt-in never leaks into a later test."""
+    yield
+    from lmer_cli import tokens
+
+    tokens.disable_host_env_fallback()
+
+
 #: Read at import, before any test moves LMER_WORK_REPO_PATH.
 OPERATIONAL_WORK_REPO = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work")).resolve()
 
@@ -910,6 +971,45 @@ def _isolate_dm_registry(tmp_path_factory):
     dm_parents.REGISTRY_DIR = str(tmp_path_factory.mktemp("dm-registry"))
     yield
     dm_parents.REGISTRY_DIR = original
+
+
+@pytest.fixture(autouse=True)
+def _isolate_slack_replies_budget():
+    """Each test starts with no conversations.replies calls on record (#687).
+
+    The record lives in the session-wide state directory, so without this one
+    test's calls would slow or refuse the calls of the tests after it.
+    """
+    from slack_chat import budget
+
+    shutil.rmtree(budget.directory(), ignore_errors=True)
+    budget._unusable = False
+    yield
+    shutil.rmtree(budget.directory(), ignore_errors=True)
+    budget._unusable = False
+
+
+@pytest.fixture(autouse=True)
+def _restore_git_config_env():
+    """Undo process-scoped ``GIT_CONFIG_*`` entries a test leaves behind.
+
+    ``clone_and_exec.main()`` exports session-wide fallback credential helpers
+    as ``GIT_CONFIG_COUNT/KEY_n/VALUE_n`` for every forge token in the
+    environment (issue #568). Several suites run ``main()`` to completion, so in
+    a container with ``GITLAB_TOKEN_*`` set those entries would otherwise reach
+    later tests that assert on the exact ``GIT_CONFIG_*`` a subprocess sees.
+
+    Restored by hand, not through ``monkeypatch``, for the same teardown-order
+    reason as ``_contain_container_removals`` below.
+    """
+    before = {k: v for k, v in os.environ.items() if k.startswith("GIT_CONFIG")}
+    try:
+        yield
+    finally:
+        for key in [k for k in os.environ if k.startswith("GIT_CONFIG")]:
+            if key not in before:
+                os.environ.pop(key, None)
+        os.environ.update(before)
 
 
 @pytest.fixture(autouse=True)
@@ -1183,19 +1283,20 @@ SLOT_GROUP_MEMBERS = {
 
 @pytest.fixture
 def slot_host(tmp_path, monkeypatch):
-    """A host that knows :data:`SLOT_PRESETS`, with every service resolving.
+    """A host that knows :data:`SLOT_PRESETS`, with every service running.
 
-    Yields the list of ``(runtime, service_name, announce)`` the probe was asked
-    for, so a test can assert what was queried and what was not.
-
-    The fake's signature is a deliberate copy of the real
-    :func:`lmer_cli.service.resolve_container` — ``announce`` keyword-only. A
-    laxer fake (one that also accepts it positionally) passes a caller that
-    would fail against the real function, which is precisely the regression a
-    fake is supposed to catch.
+    Yields the list of ``runtime`` strings queried via
+    :func:`lmer_cli.service.list_running_containers`, so a test can assert when
+    a snapshot probe ran and when the cache answered without one.
     """
     import json as _json
 
+    from lmer_cli.presets import load_presets
+    from lmer_cli.service import (
+        COMPOSE_PROJECT_LABEL,
+        COMPOSE_SERVICE_LABEL,
+        RunningContainer,
+    )
     from lmer_platform import slots as slots_mod
 
     path = tmp_path / "slot-presets.json"
@@ -1204,27 +1305,31 @@ def slot_host(tmp_path, monkeypatch):
 
     calls = []
 
-    def _resolve(runtime, service_name, *, announce=True):
-        calls.append((runtime, service_name, announce))
-        return "container-id"
+    def _list_running_containers(runtime):
+        calls.append(runtime)
+        containers = []
+        group_services = set()
+        container_names = set()
+        for project, members in SLOT_GROUP_MEMBERS.items():
+            for name in members:
+                cname = f"{project}-{name}-1"
+                containers.append(
+                    RunningContainer(
+                        f"container-{project}-{name}",
+                        cname,
+                        {COMPOSE_PROJECT_LABEL: project, COMPOSE_SERVICE_LABEL: name},
+                    )
+                )
+                group_services.add(name)
+                container_names.add(cname)
+        for preset in load_presets().values():
+            svc = getattr(preset, "service", None)
+            if svc and svc not in group_services and svc not in container_names:
+                containers.append(RunningContainer(f"container-{svc}", svc, {}))
+                container_names.add(svc)
+        return containers
 
-    def _resolve_group(runtime, project, *, announce=True):
-        """The group half of the same fake, with the real signature (#312)."""
-        from lmer_cli.service import ServiceError, ServiceMember
-
-        calls.append((runtime, project, announce))
-        members = SLOT_GROUP_MEMBERS.get(project)
-        if not members:
-            raise ServiceError(
-                f"No running containers in compose project {project!r}"
-            )
-        return [
-            ServiceMember(name, f"container-{name}", f"{project}-{name}-1", "/")
-            for name in members
-        ]
-
-    monkeypatch.setattr(slots_mod, "resolve_container", _resolve)
-    monkeypatch.setattr(slots_mod, "resolve_group", _resolve_group)
+    monkeypatch.setattr(slots_mod, "list_running_containers", _list_running_containers)
     monkeypatch.setattr(slots_mod, "_detected_runtime", lambda: "a-runtime")
     # Module-level memos (probe answers, collision-warning dedup): no test may
     # inherit another's.
@@ -1270,3 +1375,38 @@ def _reset_thread_connectors():
     thread_connectors.register_connectors(None)
     if component is not None:
         component.stop()
+
+
+_FORGE_TOKEN_NAMES = ("GITLAB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+
+
+def _is_hermetic_git_env(key):
+    return (
+        key.startswith("GIT_CONFIG_")
+        or key.startswith("GITLAB_TOKEN_")
+        or key in _FORGE_TOKEN_NAMES
+    )
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_git_credential_env():
+    """Keep the session's forge tokens and ``GIT_CONFIG_*`` out of each test.
+
+    ``clone_and_exec.main()`` runs ``_configure_host_git_credentials()``, which
+    turns ambient ``GITLAB_TOKEN*``/``GH_TOKEN``/``GITHUB_TOKEN`` into host
+    helpers appended to ``GIT_CONFIG_COUNT``/``KEY_n``/``VALUE_n`` straight in
+    ``os.environ`` (#568). Inside an lmer session those tokens are set, so a
+    test that runs ``main()`` both writes real tokens to session files and
+    shifts the ``GIT_CONFIG_*`` numbering every later test sees (CI has no
+    tokens, so it never showed there). Each test starts without them; a test
+    that needs one sets it with ``monkeypatch``. Everything is put back
+    afterwards. Patched by hand for the same ordering reason as
+    ``_contain_container_removals``.
+    """
+    before = {k: v for k, v in os.environ.items() if _is_hermetic_git_env(k)}
+    for key in before:
+        del os.environ[key]
+    yield
+    for key in [k for k in os.environ if _is_hermetic_git_env(k)]:
+        del os.environ[key]
+    os.environ.update(before)

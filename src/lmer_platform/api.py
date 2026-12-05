@@ -54,11 +54,13 @@ import base64
 import binascii
 import concurrent.futures
 import contextlib
+import functools
 import importlib.metadata
 import json
 import logging
 import math
 import os
+import re
 import secrets as secrets_mod
 import sqlite3
 import time
@@ -101,11 +103,13 @@ from . import authority
 from . import checkin
 from . import comms
 from . import connectors
+from . import harness_auth
 from . import lifecycle
 from . import load
 from . import state_flight
 from lmer_cli import comms as bus_comms
 from lmer_cli import pi_providers
+from lmer_cli import supervisor_scopes
 from lmer_cli import routing_receipts
 from lmer_cli import thread_access
 from lmer_cli import thread_posts
@@ -117,6 +121,7 @@ from . import meta
 from . import mention_routing
 from . import mr_activity
 from . import mute
+from . import operator_tasks
 from .ingress import Ingress
 from . import references
 from . import reattach
@@ -128,7 +133,8 @@ from . import session_io
 from . import session_threads
 from . import statusline
 from . import transcripts
-from . import uploads, usage_api, usage_live, usage_rollup
+from . import documents, uploads, usage_api, usage_live, usage_rollup
+from . import grants, host_unlock, open_threads, people_lookup, run_limits, totp
 from .answer import AnswerError, AnswerRequest, answer_run
 from .ask import AskChannelError
 from .uploads import UploadError
@@ -169,15 +175,16 @@ from .config import (
 from .inventory import StallPolicy, build_inventory
 from .lifecycle import LifecycleError
 from .meta import MetaError
-from .registry import ASSISTANT_KIND, list_sessions, prune_dead, read_session
+from .registry import ASSISTANT_KIND, RegistryError, list_sessions, prune_dead, read_session
 from .relations import RelationError
 from .resume import ResumeError, ResumeRequest, resume_run
 from .runs import (
-    UID_RE, RunIndexError, TrackedRun, filter_forgotten, forget, get_tracked, key_parts,
+    UID_RE, RunIndexError, TrackedRun, filter_forgotten, forget, forget_session, get_tracked,
+    key_parts,
     key_parts_lenient, keys as tracked_keys_of, list_tracked, load_index, run_for_session,
-    run_of_session, run_key, track,
+    run_key_of_entry, run_of_session, run_key, track,
 )
-from .session_io import ControlPlaneError, SessionIOError
+from .session_io import ControlPlaneError, SessionIOError, SessionNotFound
 # ``_repo_urls`` and ``derive_run_identity`` are the pair that predicts a run's
 # host and project, and the work-repo project taskdef tier is filed under exactly
 # that pair (T73). Private and reused deliberately, the same trade this module
@@ -198,6 +205,7 @@ from .slots import (
 from .spawn import (
     CapacityError,
     RunAlreadyLive,
+    RunLimitReached,
     SlotOccupied,
     SpawnError,
     SpawnRequest,
@@ -222,8 +230,8 @@ from .workrepo import (
     run_dirs,
 )
 from . import channel_routes, projects, project_context as project_scope, project_requests, project_threads
-from . import timesheet_handlers, timetrack, timetrack_activity, timetrack_entries, timetrack_live
-from .people import CREDENTIAL_CONNECTOR, CREDENTIAL_OPERATOR, META_CREDENTIAL, Registry
+from . import timesheet_handlers, timetrack, timetrack_activity, timetrack_entries, timetrack_live, timetrack_runs
+from .people import CREDENTIAL_CONNECTOR, CREDENTIAL_OPERATOR, META_CREDENTIAL, Registry, parse_registry
 from .people import identity_of as people_identity
 from . import time_settings
 
@@ -274,6 +282,99 @@ STATE_RETRY_AFTER_SECONDS = "5"
 THREAD_CHECK_RATE_LIMITED = "thread_check_rate_limited"
 
 
+
+#: Routes whose success is the operator's work (issue #753, D29):
+#: ``(method, path) -> (action kind, may start a timer)``. A route that needs
+#: more than the request's binding calls :func:`_count_action` itself.
+_ACTION_ROUTES = {
+    ("POST", "/api/sessions/{session_id}/wind-down"): ("run_wind_down", True),
+    **{(method, path): ("housekeeping", False) for method, path in (
+        ("POST", "/api/sessions/{session_id}/exit"),
+        ("POST", "/api/runs/forget"),
+        ("POST", "/api/sessions/{session_id}/forget"),
+        ("POST", "/api/runs/adopt"),
+        ("POST", "/api/runs/move"),
+        ("POST", "/api/runs/mute"),
+        ("POST", "/api/runs/unmute"),
+        ("POST", "/api/sessions/{session_id}/mute"),
+        ("POST", "/api/sessions/{session_id}/unmute"),
+        ("POST", "/api/runs/relate"),
+        ("POST", "/api/runs/unrelate"),
+        ("POST", "/api/runs/meta"),
+        ("POST", "/api/sessions/{session_id}/threads"),
+        ("DELETE", "/api/sessions/{session_id}/threads/{thread_id}"),
+        ("POST", "/api/sessions/{session_id}/threads/{thread_id}/recover"),
+        ("POST", "/api/sessions/{session_id}/references"),
+        ("DELETE", "/api/sessions/{session_id}/references/{reference_id}"),
+        ("POST", "/api/sessions/{session_id}/documents/{name}/marks"),
+        ("PATCH", "/api/projects/{workspace_id}"),
+        ("POST", "/api/projects/{workspace_id}/restore"),
+        ("PUT", "/api/projects/{workspace_id}/channel-routes"),
+        ("POST", "/api/assistant/start"),
+        ("POST", "/api/assistant/stop"),
+        ("POST", "/api/assistant/rotate"),
+        ("POST", "/api/assistant/requests/{request_id}/park"),
+        ("POST", "/api/assistant/requests/{request_id}/release"),
+        ("POST", "/api/threads/release"),
+        ("POST", "/api/assistant/instructions"),
+        ("POST", "/api/assistant/handoff"),
+    )},
+}
+#: A terminal escape sequence: what a focus report, an arrow key or a reply to
+#: a terminal query is made of. Input that is only these is not typing.
+_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]P^_X][^\x07\x1b]*(?:\x07|\x1b\\)|O.|[@-Z\\-_])")
+
+
+def _acts_as_person(caller) -> bool:
+    """*caller* is ``default_person`` acting (#753, D29): the operator credential,
+    with no other principal named."""
+    return getattr(caller, "kind", None) == CALLER_OPERATOR and not getattr(caller, "principal", None)
+
+
+def _count_action(caller, kind: str, *, may_start: bool, workspace_id: Optional[str] = None,
+                  session: Optional[str] = None, run: Optional[str] = None) -> None:
+    """The operator credential's *kind* action as time activity (issue #753, D29).
+
+    Any other credential is an agent's or a connector's, never a person's, and
+    an operator-credential call naming another principal (the Matrix bridge)
+    is that principal's, not ``default_person``'s. Only queues: the consumer's thread decides, so this never blocks or fails
+    the route.
+    """
+    if not _acts_as_person(caller):
+        return
+    activity = timetrack_activity.get_activity()
+    if activity is not None:
+        activity.note_action(kind, may_start=may_start, workspace_id=workspace_id, session=session,
+                             run=run)
+
+
+def _is_typing(data: object) -> bool:
+    """*data* holds a keystroke that is not part of an escape sequence."""
+    return isinstance(data, str) and bool(_ESCAPE_RE.sub("", data))
+
+
+def _count_typing(caller, session_id: str, data: object, append_newline: object) -> None:
+    """Input written to a session's terminal: typing, unless it is only escapes."""
+    if _is_typing(data) or append_newline:
+        _count_action(caller, timetrack_activity.ACTION_TERMINAL, may_start=True, session=session_id)
+
+
+def _count_route_action(request, caller) -> None:
+    """:data:`_ACTION_ROUTES`' entry for this request, once its handler succeeded."""
+    try:
+        route = request.scope.get("route")
+        spec = _ACTION_ROUTES.get((request.method, getattr(route, "path", None)))
+        if spec is None:
+            return
+        kind, may_start = spec
+        binding = getattr(request.state, "project_binding", None) or {}
+        _count_action(caller, kind, may_start=may_start, workspace_id=binding.get("workspace_id"),
+                      session=binding.get("session") or request.path_params.get("session_id"),
+                      run=binding.get("key"))
+    except Exception as exc:  # a response is never lost to time tracking
+        logger.warning("platform_time_route_action_failed path=%s error=%s", request.url.path, exc)
+
 def _busy_detail(reason: str, *, retryable: bool, advice: str) -> dict:
     """The body of a 503 for state contention: the cause, then what to do.
 
@@ -297,6 +398,8 @@ _CLOSED_ON_FILE = object()
 #: The commands the assistant may send a worker above ``none`` (#594): lmer's
 #: own, never a name a harness could pass to its model as an untagged turn.
 _DELEGATED_COMMANDS = frozenset({"/followup"})
+#: How often lapsed host unlocks are ended and announced (#754).
+HOST_SWEEP_SECONDS = 60
 
 #: The integer settings' keys in a config request body (issues #244, #317), spelled
 #: as their config fields rather than the launch settings' short names. **Derived**
@@ -443,6 +546,7 @@ def _config_summary(config: PlatformConfig, mirror: dict) -> dict:
         "version": _LMER_VERSION,
         "autonomous_default": config.autonomous_default,
         "park_idle_side": config.park_idle_side,
+        "time_tracking_running": timetrack.get_tracker() is not None,
         **fleet_group_settings(),
     }
 
@@ -2316,6 +2420,9 @@ class Caller:
     name: Optional[str] = None
     channel: Optional[str] = None
     session_id: Optional[str] = None
+    #: ``X-Lmer-Principal`` on an operator-credential call: someone else, such as
+    #: a Matrix sender the bridge acts for, is acting with the shared secret (#753).
+    principal: Optional[str] = None
 
     @property
     def is_assistant(self) -> bool:
@@ -2353,12 +2460,27 @@ def _author_of(caller: "Caller", requested: object) -> Optional[str]:
     return "operator" if caller.kind == CALLER_OPERATOR else None
 
 
-def _authority_of(caller: "Caller", session_id: str, kind: str) -> Optional[str]:
-    """The delegated level stamped on the assistant's message or answer (#594):
-    from the credential and the platform's settings, never from the body."""
-    if not caller.is_assistant or kind not in (comms.KIND_MESSAGE, comms.KIND_ANSWER):
-        return None
-    return authority.for_session(session_id)
+def _stamp_fields(caller: "Caller", session_id: str, kind: str, declared: tuple = ()) -> dict:
+    """What the daemon sends the bus to stamp the assistant's message or answer
+    (#594, scopes since #603): from the credential, the settings and the scopes
+    the caller declared, never from the body's text or meta.
+
+    ``grant`` and ``scope`` are for an image that knows scopes; ``authority`` is
+    the #594 level the grant covers, for one that does not. A message that
+    declares nothing is ``none`` to both. A close carries the grant alone: the
+    bus lets it through only where the assistant could have answered.
+    """
+    if not caller.is_assistant or kind not in (comms.KIND_MESSAGE, comms.KIND_ANSWER, bus_comms.KIND_CLOSE):
+        return {}
+    grant = authority.for_session(session_id)
+    if kind == bus_comms.KIND_CLOSE:
+        return {"grant": grant}
+    informational = kind == comms.KIND_MESSAGE and not declared
+    return {
+        "grant": grant,
+        "scope": declared if kind == comms.KIND_MESSAGE else None,
+        "authority": bus_comms.AUTHORITY_NONE if informational else supervisor_scopes.legacy_level(grant),
+    }
 
 
 def _caller_meta(meta: object, kind: str) -> Optional[dict]:
@@ -2370,7 +2492,8 @@ def _caller_meta(meta: object, kind: str) -> Optional[dict]:
     if not isinstance(meta, dict):
         return None
     kept = {key: value for key, value in meta.items()
-            if key not in (bus_comms.META_AUTHORITY, META_CREDENTIAL)}
+            if key not in (bus_comms.META_AUTHORITY, META_CREDENTIAL, bus_comms.META_QUESTION_SCOPE,
+                           bus_comms.META_PERSON, bus_comms.META_PERSON_AUTHORITY)}
     if kind != bus_comms.KIND_QUESTION:
         kept.pop(bus_comms.META_OPERATOR_ONLY, None)
     return kept
@@ -2502,6 +2625,14 @@ def _session_events(hub: "comms.CommsHub", session_id: str):
         yield from events
 
 
+def not_tracked(registry: Registry, key: str) -> TimeRefusal:
+    """The refusal for a listed person the operator keeps out of time tracking (#777)."""
+    person = registry.untracked_person(key)
+    return TimeRefusal(403, "time_not_tracked",
+                       f"The operator has turned time tracking off for {person.name if person else key} "
+                       "on this platform.", person=key)
+
+
 def _record_person(registry: Registry, message: dict) -> str:
     """The person *message* speaks for, or the refusal saying why it speaks for nobody."""
     record = message.get("id")
@@ -2511,6 +2642,9 @@ def _record_person(registry: Registry, message: dict) -> str:
     person = registry.person_for(message)
     if person is not None:
         return person
+    untracked = registry.untracked_for(message)
+    if untracked is not None:
+        raise not_tracked(registry, untracked)
     identity = registry.unmapped(message)
     if identity is not None:
         raise TimeRefusal(403, "time_identity_unmapped",
@@ -2548,7 +2682,9 @@ def time_actor(caller: "Caller", registry: Registry, *, hub: "comms.CommsHub",
     - a connector credential acts for nobody.
 
     An author the registry does not map is refused, not passed over for an
-    earlier one: the latest human is who asked. Raises :class:`TimeRefusal`.
+    earlier one: the latest human is who asked. So is a listed person the
+    operator keeps out of time tracking (``time_not_tracked``, #777). Raises
+    :class:`TimeRefusal`.
     """
     acting = {"person": None, "name": None, "via": None, "record": None, "request_id": None}
     if caller.kind == CALLER_OPERATOR:
@@ -2556,6 +2692,11 @@ def time_actor(caller: "Caller", registry: Registry, *, hub: "comms.CommsHub",
             raise TimeRefusal(400, "time_record_not_operator",
                               "record names who asked on an assistant's session; the operator "
                               "credential always acts for default_person.")
+        if not registry.default_person and registry.untracked_default:
+            raise TimeRefusal(409, "time_no_default_person",
+                              f"default_person {registry.untracked_default!r} is not tracked, so the "
+                              "operator credential acts for nobody. Turn time tracking on for them in "
+                              "Platform settings → People and access, or name another default_person.")
         if not registry.default_person:
             raise TimeRefusal(409, "time_no_default_person",
                               "No default_person is set in the platform config, so the operator "
@@ -2577,6 +2718,9 @@ def time_actor(caller: "Caller", registry: Registry, *, hub: "comms.CommsHub",
     elif request_id and _handling(request_id, caller.session_id):
         row = project_requests.get(request_id)
         person = registry.person_for_sender(row["transport"], row["sender"])
+        untracked = registry.untracked_sender(row["transport"], row["sender"])
+        if untracked is not None:
+            raise not_tracked(registry, untracked)
         if person is None:
             raise TimeRefusal(403, "time_identity_unmapped",
                               f"The conversation request's sender {row['transport']}:{row['sender']} "
@@ -2587,7 +2731,8 @@ def time_actor(caller: "Caller", registry: Registry, *, hub: "comms.CommsHub",
         for event in _session_events(hub, caller.session_id):
             message = event.message
             if message.get("kind") in _HUMAN_KINDS and (
-                    registry.person_for(message) or registry.unmapped(message)):
+                    registry.person_for(message) or registry.untracked_for(message)
+                    or registry.unmapped(message)):
                 latest = message
         if latest is None:
             raise TimeRefusal(422, "time_no_record",
@@ -2692,12 +2837,26 @@ def _presented_secret(authorization: Optional[str]) -> Optional[str]:
     return None
 
 
+def _with_assistant_activity(body: dict) -> dict:
+    """*body* with ``activity`` read for the session it names, ``None`` when not running.
+
+    Read on this poll only, and never cached on :class:`assistant.AssistantStatus`:
+    that is built on the daemon's tick paths, where a container round trip per
+    call would cost every tick a second, and a value carried across calls is how
+    a rotated assistant would inherit its predecessor's "Working".
+    """
+    session_id = body.get("session_id")
+    live = body.get("running") is True and isinstance(session_id, str) and session_id
+    return {**body, "activity": session_io.session_activity(session_id) if live else None}
+
+
 def create_app(
     config: PlatformConfig,
     secret: str,
     *,
     state_builder: Optional[Callable[..., dict]] = None,
     ingress: Optional[Ingress] = None,
+    harness_auth_manager: Optional[harness_auth.HarnessAuthManager] = None,
 ):
     """Build the FastAPI app.
 
@@ -2708,7 +2867,7 @@ def create_app(
     import anyio
     from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
     from fastapi.responses import (
-        FileResponse, JSONResponse, PlainTextResponse, StreamingResponse,
+        FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse,
     )
     from starlette.websockets import WebSocketDisconnect
     from starlette.requests import Request
@@ -2735,6 +2894,7 @@ def create_app(
     in_flight = load.InFlight()
     monitor = load.LoopMonitor(in_flight)
     flights = state_flight.StateFlights()
+    auth_manager = harness_auth_manager or harness_auth.HarnessAuthManager()
 
     if builder is build_state:
         # Pulled per request by the route, never inside a shared build: the
@@ -2757,11 +2917,21 @@ def create_app(
         def _shared_build(_status):
             return lambda: (builder(config), None)
 
+    async def _host_sweeper():
+        """End and announce lapsed host unlocks (#754, spec section 9)."""
+        while True:
+            await asyncio.sleep(HOST_SWEEP_SECONDS)
+            try:
+                await asyncio.to_thread(host_unlock.sweep)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("host_unlock_sweep_failed error=%s", type(exc).__name__)
+
     @contextlib.asynccontextmanager
     async def lifespan(app_):
         # The monitor runs on the loop it measures; it needs no pool thread, so
         # it still reports when the pool is full.
         task = asyncio.create_task(monitor.run(), name="platform-loop-monitor")
+        sweeper = asyncio.create_task(_host_sweeper(), name="platform-host-sweeper")
         try:
             if ingress:
                 async with ingress.lifespan(app_):
@@ -2769,15 +2939,25 @@ def create_app(
             else:
                 yield
         finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            auth_manager.shutdown()
+            for running in (task, sweeper):
+                running.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await running
 
     app = FastAPI(title="lmer platform", version=str(SCHEMA_VERSION), lifespan=lifespan)
     app.router.route_class = project_api.WorkspaceRoute
 
     @app.exception_handler(projects.ProjectError)
-    async def project_error(_request, exc):
+    async def project_error(request, exc):
+        if isinstance(exc, projects.OperationBusy):
+            logger.warning("platform_operation_busy method=%s path=%s retryable=%s",
+                           request.method, request.url.path, exc.retryable)
+            return JSONResponse(
+                status_code=exc.status,
+                content={"detail": {"code": exc.code, "message": str(exc), "retryable": exc.retryable}},
+                headers={"Retry-After": str(projects.BUSY_RETRY_AFTER_SECONDS)} if exc.retryable else None,
+            )
         return JSONResponse(status_code=exc.status, content={"detail": {"code": exc.code, "message": str(exc)}})
 
     @app.exception_handler(sqlite3.OperationalError)
@@ -2789,7 +2969,13 @@ def create_app(
         # to have applied nothing; past it, a spawn or a create may have.
         code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
         if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            raise exc
+            if not request.url.path.startswith("/api/time/"):
+                raise exc
+            # The time bar shows detail.message; a bare 500 left it "HTTP 500".
+            logger.error("platform_time_store_error path=%s", request.url.path, exc_info=exc)
+            return JSONResponse(status_code=500, content={"detail": {
+                "code": "time_store_error",
+                "message": f"The time-tracking store failed: {exc}"}})
         state = request.state
         unapplied = getattr(state, "binding_entered", False) and not getattr(
             state, "binding_done", False)
@@ -2812,6 +2998,13 @@ def create_app(
     @app.exception_handler(TimeRefusal)
     async def time_refusal(_request, exc):
         return JSONResponse(status_code=exc.status, content={"detail": exc.detail})
+
+    @app.exception_handler(harness_auth.HarnessAuthError)
+    async def harness_auth_error(_request, exc):
+        return JSONResponse(
+            status_code=exc.status,
+            content={"detail": {"code": exc.code, "message": str(exc)}},
+        )
     mention_settings = ingress.settings if ingress else MentionSettings.from_env()
     ingress_status = ingress or Ingress(mention_settings)
 
@@ -2828,6 +3021,7 @@ def create_app(
     from starlette.middleware.gzip import GZipMiddleware
 
     app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.add_middleware(documents.ProtectiveHeaders)
     # Outside compression: a request counts as waiting from the moment it
     # reaches the app until its response starts, compression included.
     app.add_middleware(load.RequestTracker, ledger=in_flight)
@@ -2851,10 +3045,15 @@ def create_app(
     health_threads = anyio.CapacityLimiter(HEALTH_THREADS)
 
     async def authenticate(
-        authorization: Optional[str] = Header(default=None)
+        authorization: Optional[str] = Header(default=None),
+        principal: Optional[str] = Header(default=None, alias="X-Lmer-Principal"),
     ) -> Caller:
         """Authenticate on the control limiter; see :func:`_authenticate`."""
-        return await anyio.to_thread.run_sync(_authenticate, authorization, limiter=control)
+        caller = await anyio.to_thread.run_sync(_authenticate, authorization, limiter=control)
+        # Called directly (a test), the parameter is still Header's FieldInfo.
+        if isinstance(principal, str) and principal and caller.kind == CALLER_OPERATOR:
+            caller = replace(caller, principal=principal)
+        return caller
 
     async def authenticate_for_health(
         authorization: Optional[str] = Header(default=None)
@@ -2950,11 +3149,14 @@ def create_app(
         )
         with project_api.applied(binding):
             request.state.binding_done = True
+            request.state.project_binding = binding
             yield
 
     async def require_secret(request: Request, caller: Caller = Depends(authenticate)):
         async with _bound(request, caller, control):
             yield caller
+        # Reached only when the handler returned: a refusal raises through the yield.
+        _count_route_action(request, caller)
 
     async def require_secret_for_health(request: Request, caller: Caller = Depends(authenticate_for_health)):
         """:func:`require_secret` — the same checks and refusals — on health's own limiter."""
@@ -3031,7 +3233,11 @@ def create_app(
             "                              and a 201 says so in warning if it\n"
             "                              could not be. A target thread another\n"
             "                              live run holds is 409 and starts\n"
-            "                              nothing\n"
+            "                              nothing. supervisor_scopes? (a list,\n"
+            "                              or the older supervisor_authority\n"
+            "                              level) narrows what the assistant may\n"
+            "                              approve; from the assistant, wider than\n"
+            "                              the project's grant is 400\n"
             "  GET  /api/spawn-options     taskdefs and preset names this host\n"
             "                              can see — suggestions, not a\n"
             "                              vocabulary: any taskdef may be named;\n"
@@ -3049,7 +3255,9 @@ def create_app(
             "  POST /api/runs/adopt        track an existing run {host,project,slug}\n"
             "                              or {host,project,uid}; a uid also binds\n"
             "                              a row marked \"re-adopt by uid\"\n"
-            "  POST /api/runs/forget       stop tracking a run\n"
+            "  POST /api/runs/forget       stop tracking a run and hide its dead\n"
+            "                              sessions' cards; {forgotten: was it\n"
+            "                              tracked, dismissed: cards hidden}\n"
             "                              Every run-keyed route below, and both\n"
             "                              above, take uid beside slug (body or\n"
             "                              ?uid=) and address the record by it\n"
@@ -3163,6 +3371,10 @@ def create_app(
             "  POST /api/sessions/{id}/private      Send Privately {text}; 0400\n"
             "                                       file, reply's `reference` only\n"
             "  DELETE /api/sessions/{id}/private/{name}  withdraw an undelivered one\n\n"
+            "Documents a session offers (lmer-signal offer):\n"
+            "  GET  /api/sessions/{id}/documents     the run's strip, with seen/hidden\n"
+            "  GET  /api/sessions/{id}/documents/{name}  one document, as text/plain\n"
+            "  POST /api/sessions/{id}/documents/{name}/marks  {seen|hidden|cleared: version}\n\n"
             "Stored host-side and bind-mounted into the container, because the\n"
             "input route types bytes at a PTY and has nowhere for a file. A\n"
             "session started before this existed has no store and is told so.\n\n"
@@ -3180,6 +3392,10 @@ def create_app(
             "  POST /api/sessions/{id}/mute    mute its run when this orchestrator\n"
             "                                  tracks it, else the session itself\n"
             "  POST /api/sessions/{id}/unmute  undo it\n\n"
+            "Forgetting by session (POST /api/runs/forget's session form):\n"
+            "  POST /api/sessions/{id}/forget  forget its run when it names one,\n"
+            "                                  else dismiss the session's own\n"
+            "                                  card; the entry stays on disk\n\n"
             "The orchestrating assistant — the one session this platform runs for\n"
             "itself, and the thing the operator chats with:\n"
             "  GET  /api/assistant          whether one is running, which session,\n"
@@ -3254,6 +3470,9 @@ def create_app(
             "  GET  /api/assistant/peers/{peer_id}/instructions  explicit purpose, offset, limit (max 4000)\n"
             "  GET  /api/assistant/peers/receipts/{ref}  this project's retained peer-send receipt\n"
             "  POST /api/sessions/{id}/comms  peer UL message: {kind:message,text,ref,generation?}; no controls\n"
+            "                              the assistant's message: {kind,text,scope?} — scope lists what it\n"
+            "                              asks the worker to accept; none declared stamps authority=none,\n"
+            "                              and a scope the session does not grant is 403\n"
             "  POST /api/projects          create {name}, queue its assistant\n"
             "  PATCH /api/projects/{workspace_id}  change name, color, repositories, settings\n"
             "  POST /api/projects/{workspace_id}/archive  archive eligible project\n"
@@ -3262,6 +3481,12 @@ def create_app(
             "  PUT  /api/projects/{workspace_id}/channel-routes  replace its {channels}\n"
             "  DELETE /api/channel-routes?channel=  drop one route, archived holders included\n"
             "  GET|POST /api/settings      fleet assistant capacity\n"
+            "  GET  /api/harness-auth      per-harness login status (no tokens)\n"
+            "  POST /api/harness-auth/{harness}/start  begin interactive login flow\n"
+            "  GET  /api/harness-auth/{harness}/flows/{flow_id}  poll login flow state\n"
+            "  POST /api/harness-auth/{harness}/flows/{flow_id}/code  submit OOB code\n"
+            "  DELETE /api/harness-auth/{harness}/flows/{flow_id}  cancel login flow\n"
+            "  POST /api/harness-auth/{harness}/logout  clear platform-managed login\n"
             "  POST /api/runs/move         inactive run: assign/transfer to destination_id,\n"
             "                               with workspace_id and home_revision\n"
             "  GET  /api/project-context   explicit source_workspace_id excerpt\n"
@@ -3272,6 +3497,12 @@ def create_app(
             "  POST /api/assistant/requests/{request_id}/release  operator releases a blocked request with known effects\n"
             "  POST /api/threads/release  give up this project's thread claim, optionally to another project\n"
             "  POST /api/assistant/requests  admit a host listener mention or DM reply\n"
+            "  GET  /api/assistant/tasks  the operator task list, merge-ready first\n"
+            "  POST /api/assistant/tasks  assistant files a task {title, description?, kind?, state?}\n"
+            "  PATCH /api/assistant/tasks/{task_id}  assistant updates a task\n"
+            "  DELETE /api/assistant/tasks/{task_id}  assistant withdraws a task it filed\n"
+            "  POST /api/assistant/tasks/{task_id}/clear  operator clears a task {note?}; spools a digest\n"
+            "  POST /api/assistant/tasks/{task_id}/note  operator sends a note on a task {note}; spools a digest\n"
             "  POST /api/assistant/pending  take the digests the daemon spooled and\n"
             "                               clear them. DESTRUCTIVE, hence not a\n"
             "                               GET; the status carries the count, so\n"
@@ -3301,6 +3532,10 @@ def create_app(
             "  POST /api/time/stop         stop by hand {record?,project?}; a\n"
             "                              pause follows only when\n"
             "                              time_pause_hours is set\n"
+            "  POST /api/time/away         hold the running entry while away\n"
+            "                              {note,minutes,project?,client?,title?,\n"
+            "                              fields?,record?}; minutes 15/30/60/120\n"
+            "  DELETE /api/time/away       back: end the hold {project?,record?}\n"
             "  PATCH /api/time/current     edit the running timer {client?,title?,\n"
             "                              fields?,record?,base?}; \"\" clears a\n"
             "                              value; a change after time accrued\n"
@@ -3320,6 +3555,14 @@ def create_app(
             "  PATCH /api/time/people/{key} edit one {name?,slack?,matrix?,add?}\n"
             "                              (operator)\n"
             "  DELETE /api/time/people/{key} remove one (operator)\n"
+            "  GET  /api/access            people, grants and what the host allow\n"
+            "                              lists still decide (read only)\n"
+            "  POST /api/people/lookup     confirm an account {transport,query}\n"
+            "  POST|PATCH|DELETE /api/people[/{key}]  the registry (operator)\n"
+            "  PUT  /api/people/{key}/limits {per_channel,total} live runs;\n"
+            "                              null is no limit (operator)\n"
+            "  POST|PATCH|DELETE /api/grants[/{id}]   {person,place,scopes,channel?}\n"
+            "                              (operator; never through chat)\n"
             "  PATCH /api/time/defaults    {tracking?,default_person?,<setting>?};\n"
             "                              null clears (operator)\n"
             "  POST /api/time/me           list or rename the person an assistant\n"
@@ -3461,14 +3704,29 @@ def create_app(
         return value
 
     def _time_acting(tracker: "timetrack.Tracker", caller: Caller, record: Optional[str]) -> dict:
+        return _time_actor_for(Registry.from_config(tracker.config), caller, record)
+
+    def _time_actor_for(registry: Registry, caller: Caller, record: Optional[str]) -> dict:
         request_id = None
         if caller.is_assistant and record is None:
             binding = project_api.capture()
             request_id = binding.get("request_id")
             if not request_id and binding.get("workspace_id"):
                 request_id = project_requests.bound(binding["workspace_id"])
-        return time_actor(caller, Registry.from_config(tracker.config), hub=_require_hub(),
-                          record=record, request_id=request_id)
+        return time_actor(caller, registry, hub=_require_hub(), record=record, request_id=request_id)
+
+    def _refuse_untracked_asker(caller: Caller, record: Optional[str]) -> None:
+        """Refuse an assistant's time-settings write for a person the operator keeps
+        out of time tracking (#777). An asker it cannot name is let through, as
+        before the flag: that is not a person known to be kept out."""
+        if not caller.is_assistant:
+            return
+        try:
+            _time_actor_for(Registry.not_tracked(load_config()), caller, record)
+        except TimeRefusal as exc:
+            if exc.detail.get("code") == "time_not_tracked":
+                project_requests.refused_before_effect()
+                raise
 
     def _time_scope(caller: Caller, workspace_id: Optional[str]) -> Optional[str]:
         """*workspace_id*, or for an assistant its own project, refusing any other."""
@@ -3625,6 +3883,43 @@ def create_app(
         result = tracker.stop(acting["person"], workspace_id, at=tracker.now(), trigger="manual")
         return _time_result(result, acting, caller)
 
+    @app.post("/api/time/away", dependencies=guard)
+    def time_away(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """Hold the acting person's running entry while they work away from lmer (#753, D31).
+
+        With nothing running it starts one on ``project``, held from its start,
+        with ``client``, ``title`` and ``fields`` checked as a manual start's.
+        """
+        project_requests.preflight()
+        body = body or {}
+        tracker = _time_tracker(caller)
+        acting = _time_acting(tracker, caller, _time_text(body, "record"))
+        minutes = body.get("minutes")
+        if isinstance(minutes, bool) or not isinstance(minutes, int):
+            raise TimeRefusal(400, "time_invalid",
+                              f"minutes must be one of {', '.join(map(str, timetrack.HOLD_MINUTES))}.")
+        note = body.get("note")
+        if not isinstance(note, str):
+            raise TimeRefusal(400, "time_invalid", "note must be text: what you are doing away.")
+        workspace_id = _time_scope(caller, _time_text(body, "project"))
+        values = _time_values(body)
+        project_requests.effect()
+        result = tracker.hold(acting["person"], workspace_id, note=note, minutes=minutes,
+                              at=tracker.now(), **values)
+        return _time_result(result, acting, caller)
+
+    @app.delete("/api/time/away", dependencies=guard)
+    def time_back(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """End the acting person's hold now: the entry carries on (#753, D31)."""
+        project_requests.preflight()
+        body = body or {}
+        tracker = _time_tracker(caller)
+        acting = _time_acting(tracker, caller, _time_text(body, "record"))
+        workspace_id = _time_scope(caller, _time_text(body, "project"))
+        project_requests.effect()
+        result = tracker.release_hold(acting["person"], workspace_id, at=tracker.now())
+        return _time_result(result, acting, caller)
+
     @app.patch("/api/time/current", dependencies=guard)
     def time_update(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
         """Edit the running timer's client, title or handler fields (D8)."""
@@ -3644,7 +3939,10 @@ def create_app(
             if running is not None:
                 _time_scope(caller, running["workspace_id"])
         project_requests.effect()
-        result = tracker.update_running(acting["person"], base=base, **values)
+        result = tracker.update_running(acting["person"], base=base, by_person=_acts_as_person(caller),
+                                        **values)
+        if result.ok and result.timer is not None:
+            _count_action(caller, "time_edit", may_start=False, workspace_id=result.timer.workspace_id)
         return _time_result(result, acting, caller)
 
     @app.put("/api/time/auto", dependencies=guard)
@@ -3760,10 +4058,22 @@ def create_app(
         """The registry, the switch and the platform-wide time defaults, with where each came from."""
         return _time_settings_reply(caller)
 
+    enrollments = totp.Enrollments()
+
+    def _forget_person(key: str) -> None:
+        """What a removed person, or a reused key, leaves behind (#754): grants, a
+        pending or saved one-time code, an open host unlock, and run limits (#764)."""
+        grants.remove_person(key)
+        run_limits.remove_person(key)
+        enrollments.cancel(key)
+        with contextlib.suppress(totp.TotpError):  # not a person key: nothing was saved under it
+            totp.remove(key)
+        host_unlock.forget(key)
+
     @app.post("/api/time/people", dependencies=guard)
     def time_person_add(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
         _time_operator_only(caller, "Adding a person")
-        return _time_store(lambda current: time_settings.add_person(current, body), caller)
+        return _time_store(_adding(body), caller)
 
     @app.patch("/api/time/people/{key}", dependencies=guard)
     def time_person_edit(key: str, body: Optional[dict] = None,
@@ -3774,7 +4084,237 @@ def create_app(
     @app.delete("/api/time/people/{key}", dependencies=guard)
     def time_person_remove(key: str, caller: Caller = Depends(require_secret)) -> dict:
         _time_operator_only(caller, "Removing a person")
-        return _time_store(lambda current: time_settings.remove_person(current, key), caller)
+        reply = _time_store(lambda current: time_settings.remove_person(current, key), caller)
+        _forget_person(key)
+        return reply
+
+    # --- people and grants (issue #754, docs/PEOPLE-AND-GRANTS.md) ---
+    #
+    # Read by the operator and by Ratchet, which explains them; written by the
+    # operator credential only, whatever scopes a chat request carries (G7).
+
+    def _access_operator_only(caller: Caller, what: str) -> None:
+        if caller.kind != CALLER_OPERATOR:
+            raise TimeRefusal(403, "access_operator_only",
+                              f"{what} is for the operator: Platform settings → People and access. "
+                              "People and grants never change through chat.")
+
+    def _adding(body: Optional[dict]) -> Callable[[dict], dict]:
+        """The add's ``config.json`` compute. Once :func:`time_settings.add_person`
+        has passed its duplicate check against the stored list, the key is nobody's,
+        so any grants under it were left by an earlier person (a hand edit leaves
+        them) and go before the person is written: a later failure leaves no new
+        identity holding them, and a listed key never reaches the drop."""
+        def compute(current: dict) -> dict:
+            changes = time_settings.add_person(current, body)
+            key = (body or {}).get("key")
+            if isinstance(key, str) and key.strip():
+                _forget_person(key.strip())
+            return changes
+        return compute
+
+    def _access_reply(home: Optional[str] = None, *, everything: bool = True) -> dict:
+        """The access view; for an assistant (*everything* false), only the grants
+        that reach its own project *home*, and nobody's transport ids."""
+        config = load_config()
+        registry = Registry.for_access(config)
+        listed = grants.listing()
+        stopped = set(host_unlock.stopped_people()) if projects.enabled() else set()
+        limits, live_runs = run_limits.all_limits(), run_limits.live_counts() if everything else {}
+        people_rows = [{"key": person.key, "name": person.name, "slack": list(person.slack),
+                        "matrix": list(person.matrix), "track_time": person.track_time,
+                        "totp": totp.enrolled(person.key),
+                        "host_stopped": person.key in stopped,
+                        "limits": limits.get(person.key) or {"per_channel": None, "total": None},
+                        "live_runs": live_runs.get(person.key, 0)}
+                       for person in registry.persons]
+        problems = list(registry.problems)
+        if not everything:
+            listed = [grant for grant in listed if grant["place"] == grants.PLACE_ANY or grant["project_id"] == home]
+            keys = {grant["person"] for grant in listed}
+            people_rows = [{**row, "slack": [], "matrix": [], "totp": False, "host_stopped": False, "live_runs": None}
+                           for row in people_rows if row["key"] in keys]
+            problems = ["the people list in config.json has a problem; the operator sees it"] if problems else []
+        return {
+            "projects_mode": projects.enabled(),
+            "grants_active": grants.active(),
+            # Whom the operator credential acts for; their tracking cannot be turned off (#777).
+            "default_person": parse_registry(config.people, config.default_person)[1]
+            if everything and not problems else None,
+            "people": people_rows,
+            "people_problems": problems,
+            "grants": listed,
+            # A people list with a problem lists nobody; its grants are not orphans.
+            "orphaned_grants": [grant["id"] for grant in listed
+                                if grant["person"] not in {row["key"] for row in people_rows}]
+            if everything and not problems else [],
+            "env_lists": grants.env_lists(),
+        }
+
+    @app.post("/api/access/poster", dependencies=guard)
+    def access_poster(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """Who a human post in a connected thread is, and what it carries (#754 slice 3).
+
+        For the connectors: ``active`` is whether grants decide; ``person`` the
+        registry key behind *sender*; ``scopes`` what their grants give in the
+        run's own project from this conversation; ``open`` whether the
+        connection relays people without a grant. Without a *session* (a run
+        launched from a shell) grants do not decide.
+        """
+        if caller.kind != CALLER_OPERATOR:
+            # The connectors ask with the host's secret; nobody else learns who holds grants.
+            raise TimeRefusal(403, "access_operator_only", "Only this host's connectors ask who a thread's poster is.")
+        body = body or {}
+        transport, sender = body.get("transport"), body.get("sender")
+        conversation, root, session = body.get("conversation"), body.get("root"), body.get("session")
+        if not all(isinstance(value, str) and value for value in (transport, sender, conversation, root)):
+            raise TimeRefusal(400, "access_poster_invalid", "transport, sender, conversation and root are needed.")
+        if not isinstance(session, str) or not session or not grants.active():
+            # No platform session is a shell-launched run: grants do not apply to it (#754).
+            return {"active": False, "person": None, "scopes": [], "open": False}
+        try:
+            home = projects.session_home(session)
+            known = home is not None or read_session(session) is not None
+        except RegistryError:
+            known = False
+        if not known:
+            # Not 404, which a connector reads as a daemon from before grants. A
+            # guess at the run's project could hand out another project's grants.
+            raise TimeRefusal(409, "access_poster_session_unknown",
+                              "This daemon has no session by that id; the post waits.")
+        person = Registry.for_access(load_config()).person_for_sender(transport, sender)
+        home = home or projects.GENERAL
+        held = grants.scopes_in_thread(person, transport, conversation, home) if person else ()
+        return {"active": True, "person": person, "scopes": list(held),
+                "open": open_threads.is_open(session, open_threads.thread_key(transport, conversation, root))}
+
+    @app.get("/api/access", dependencies=guard)
+    def access_read(caller: Caller = Depends(require_secret)) -> dict:
+        """People, grants, and what the host allow lists still decide."""
+        if caller.kind == CALLER_OPERATOR:
+            return _access_reply()
+        if caller.is_assistant:
+            return _access_reply(projects.session_home(caller.session_id), everything=False)
+        raise TimeRefusal(403, "access_operator_only", "People and grants are read by the operator and the assistant.")
+
+    @app.post("/api/people/lookup", dependencies=guard)
+    def people_lookup_route(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """The account a Slack handle or id, or an MXID, names, as the transport confirms it."""
+        _access_operator_only(caller, "Looking up an account")
+        body = body or {}
+        try:
+            return {"account": people_lookup.lookup(body.get("transport"), body.get("query")).to_dict()}
+        except people_lookup.LookupRefused as exc:
+            raise TimeRefusal(exc.status, f"lookup_{exc.code}", str(exc)) from exc
+        except ThreadError as exc:
+            raise TimeRefusal(exc.status, "lookup_unavailable", str(exc)) from exc
+
+    @app.post("/api/people", dependencies=guard)
+    def people_add(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        _access_operator_only(caller, "Adding a person")
+        _time_write(_adding(body), caller)
+        _time_apply()
+        return _access_reply()
+
+    @app.patch("/api/people/{key}", dependencies=guard)
+    def people_edit(key: str, body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        _access_operator_only(caller, "Editing a person")
+        _time_write(lambda current: time_settings.edit_person(current, key, body or {}), caller)
+        _time_apply()
+        return _access_reply()
+
+    @app.delete("/api/people/{key}", dependencies=guard)
+    def people_remove(key: str, caller: Caller = Depends(require_secret)) -> dict:
+        _access_operator_only(caller, "Removing a person")
+        _time_write(lambda current: time_settings.remove_person(current, key), caller)
+        _time_apply()
+        _forget_person(key)
+        return _access_reply()
+
+    @app.get("/api/access/audit", dependencies=guard)
+    def access_audit(caller: Caller = Depends(require_secret)) -> dict:
+        """Unlocks, locks, lapses, wrong codes and stops of ``host``, newest first (#754 slice 4)."""
+        _access_operator_only(caller, "Reading the host audit")
+        return {"rows": host_unlock.audit_rows() if projects.enabled() else []}
+
+    def _enrolling(key: str, caller: Caller):
+        """The registered person *key* is, for the operator's TOTP enrollment."""
+        _access_operator_only(caller, "Enrolling a one-time code")
+        person = next((person for person in Registry.for_access(load_config()).persons if person.key == key), None)
+        if person is None:
+            raise TimeRefusal(404, "totp_person_unknown", f"{key!r} is not in the people list.")
+        return person
+
+    @app.post("/api/people/{key}/totp", dependencies=guard)
+    def people_totp(key: str, body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """Enroll *key* for the ``host`` unlock (#754 slice 4): an empty body
+        begins with a fresh secret, ``{"code": …}`` confirms and saves it."""
+        _enrolling(key, caller)
+        body = body or {}
+        try:
+            if "code" not in body:
+                return {"enrollment": enrollments.begin(key, f"{key}@lmer")}
+            replacing = totp.enrolled(key)
+            enrollments.confirm(key, body.get("code"))
+        except totp.TotpError as exc:
+            raise TimeRefusal(exc.status, exc.code, str(exc)) from exc
+        if replacing:
+            host_unlock.end(key, "ended_code_replaced")
+        return _access_reply()
+
+    @app.delete("/api/people/{key}/totp", dependencies=guard)
+    def people_totp_remove(key: str, caller: Caller = Depends(require_secret)) -> dict:
+        _enrolling(key, caller)
+        enrollments.cancel(key)
+        totp.remove(key)
+        host_unlock.end(key, "ended_code_removed")
+        return _access_reply()
+
+    @app.delete("/api/people/{key}/host-stop", dependencies=guard)
+    def people_host_stop_clear(key: str, caller: Caller = Depends(require_secret)) -> dict:
+        """The operator clears a wrong-code stop on *key*'s host codes (#754, spec section 9)."""
+        _access_operator_only(caller, "Clearing a host code stop")
+        if not projects.enabled() or not host_unlock.clear_stop(key):
+            raise TimeRefusal(404, "host_stop_none", f"{key!r} has no host code stop to clear.")
+        return _access_reply()
+
+    @app.put("/api/people/{key}/limits", dependencies=guard)
+    def people_limits(key: str, body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """Set *key*'s run limits (#764): ``{per_channel, total}``, each a whole
+        number or ``null`` for no limit; both ``null`` clears them."""
+        _access_operator_only(caller, "Setting run limits")
+        known = [person.key for person in Registry.for_access(load_config()).persons]
+        run_limits.set_limits(key, body or {}, known=known)
+        return _access_reply()
+
+    @app.post("/api/grants", dependencies=guard)
+    def grant_add(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        _access_operator_only(caller, "Granting access")
+        body = body or {}
+        known = [person.key for person in Registry.for_access(load_config()).persons]
+        try:
+            grants.add(body.get("person"), body.get("place"), body.get("scopes"),
+                       channel=body.get("channel"), known=known)
+        except ThreadError as exc:
+            raise TimeRefusal(exc.status, "grant_channel_unresolved", str(exc)) from exc
+        return _access_reply()
+
+    @app.patch("/api/grants/{grant_id}", dependencies=guard)
+    def grant_edit(grant_id: int, body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        _access_operator_only(caller, "Changing a grant")
+        _host_left(grants.update(grant_id, (body or {}).get("scopes"))["person"])
+        return _access_reply()
+
+    @app.delete("/api/grants/{grant_id}", dependencies=guard)
+    def grant_remove(grant_id: int, caller: Caller = Depends(require_secret)) -> dict:
+        _access_operator_only(caller, "Removing a grant")
+        _host_left(grants.remove(grant_id))
+        return _access_reply()
+
+    def _host_left(person: str) -> None:
+        """A grant change that leaves *person* without ``host`` ends their unlock."""
+        if not grants.holds(person, host_unlock.SCOPE_HOST):
+            host_unlock.end(person, "ended_no_host")
 
     @app.patch("/api/time/defaults", dependencies=guard)
     def time_defaults(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
@@ -3853,6 +4393,18 @@ def create_app(
             key, name = _time_text(body, "key"), _time_text(body, "name")
             identity = _asker_identity(caller, _time_text(body, "record"),
                                        writing=key is not None or name is not None)
+            time_registry = Registry.not_tracked(load_config())
+            untracked = time_registry.untracked_sender(*identity)
+            if untracked is not None:
+                raise not_tracked(time_registry, untracked)
+            if (key is not None or name is not None) and grants.active():
+                # Who an id belongs to decides whose grants it carries (#754):
+                # past renaming the asker's own entry, that is the operator's.
+                held = Registry.for_access(load_config()).person_for_sender(*identity)
+                if held is None or key not in (None, held):
+                    raise TimeRefusal(403, "access_operator_only",
+                                      "Once grants are active, only the operator maps a Slack or Matrix id to a "
+                                      "person: Platform settings → People and access.")
             _time_write(compute, caller)
         except TimeRefusal:
             project_requests.refused_before_effect()
@@ -3879,6 +4431,7 @@ def create_app(
         workspace_id = _time_scope(caller, _time_text(body, "project"))
         if not workspace_id:
             raise TimeRefusal(400, "time_project_required", "Name the project: project is its workspace id.")
+        _refuse_untracked_asker(caller, _time_text(body, "record"))
         changes = {named[key]: (None if value == "" else value)
                    for key, value in body.items() if key in named}
         if not changes:
@@ -3899,6 +4452,7 @@ def create_app(
             raise TimeRefusal(getattr(exc, "status", 400) or 400,
                               getattr(exc, "code", None) or "time_invalid", str(exc)) from exc
         settings = row["settings"]
+        _count_action(caller, "housekeeping", may_start=False, workspace_id=workspace_id)
         return {"workspace_id": workspace_id, "project_key": projects.project_key(workspace_id),
                 **{key: settings.get(field) for key, field in named.items() if key != "project_key"}}
 
@@ -3937,6 +4491,73 @@ def create_app(
             _write_assistant_settings({key: value for key, value in body.items() if key != "fleet_groups"}, changes)
             return platform_settings()
 
+    def _harness_auth_operator_only(caller: Caller) -> None:
+        # In the handler, not only in project_api.resolve_binding: that refusal
+        # runs only in projects mode, and a login saved here becomes the
+        # credential every session on the host runs under — so an assistant
+        # (prompt-injectable) or connector credential must never reach it.
+        if caller.kind != CALLER_OPERATOR:
+            raise harness_auth.HarnessAuthError(
+                403,
+                "operator_only",
+                "Managing harness accounts is for the operator; this credential cannot use it.",
+            )
+
+    @app.get("/api/harness-auth", dependencies=guard)
+    def list_harness_auth(caller: Caller = Depends(require_secret)) -> dict:
+        _harness_auth_operator_only(caller)
+        return {"harnesses": auth_manager.list_statuses()}
+
+    @app.post("/api/harness-auth/{harness}/start", dependencies=guard)
+    def start_harness_auth(
+        harness: str,
+        body: Optional[dict] = Body(default=None),
+        caller: Caller = Depends(require_secret),
+    ) -> dict:
+        _harness_auth_operator_only(caller)
+        payload = body if isinstance(body, dict) else {}
+        mode = payload.get("mode", "auto")
+        if not isinstance(mode, str):
+            raise harness_auth.HarnessAuthError(
+                400, "invalid_mode", "mode must be a string."
+            )
+        return auth_manager.start_flow(harness, mode=mode)
+
+    @app.get("/api/harness-auth/{harness}/flows/{flow_id}", dependencies=guard)
+    def get_harness_auth_flow(
+        harness: str, flow_id: str, caller: Caller = Depends(require_secret)
+    ) -> dict:
+        _harness_auth_operator_only(caller)
+        return auth_manager.get_flow(harness, flow_id)
+
+    @app.post("/api/harness-auth/{harness}/flows/{flow_id}/code", dependencies=guard)
+    def submit_harness_auth_code(
+        harness: str,
+        flow_id: str,
+        body: dict = Body(...),
+        caller: Caller = Depends(require_secret),
+    ) -> dict:
+        _harness_auth_operator_only(caller)
+        if not isinstance(body, dict):
+            raise harness_auth.HarnessAuthError(
+                400, "invalid_code", "Request body must be a JSON object."
+            )
+        return auth_manager.submit_code(harness, flow_id, body.get("code"))
+
+    @app.delete("/api/harness-auth/{harness}/flows/{flow_id}", dependencies=guard)
+    def cancel_harness_auth_flow(
+        harness: str, flow_id: str, caller: Caller = Depends(require_secret)
+    ) -> dict:
+        _harness_auth_operator_only(caller)
+        return auth_manager.cancel_flow(harness, flow_id)
+
+    @app.post("/api/harness-auth/{harness}/logout", dependencies=guard)
+    def logout_harness_auth(
+        harness: str, caller: Caller = Depends(require_secret)
+    ) -> dict:
+        _harness_auth_operator_only(caller)
+        return auth_manager.logout(harness)
+
     async def _request_state(request: Request):
         # async so it costs no pool thread: /api/health must not need one.
         return request.state
@@ -3944,6 +4565,27 @@ def create_app(
     # The same late binding as require_secret: Request is imported in this
     # function, so the string annotation would not resolve.
     _request_state.__annotations__["request"] = Request
+
+    def _health_access() -> dict:
+        """Health's small share of the access view (#754): whether grants decide,
+        and once they do, the set lists left deciding DMs only. The full view is
+        ``GET /api/access``; liveness must not fail on the projects database."""
+        try:
+            active = grants.active()
+        except (sqlite3.Error, OSError, projects.ProjectError) as exc:
+            logger.warning("platform_health_access_unreadable error=%s", exc)
+            return {"grants_active": "unknown"}
+        if not active:
+            return {"grants_active": False}
+        try:
+            stopped = host_unlock.stopped_people()
+        except (sqlite3.Error, OSError, projects.ProjectError) as exc:
+            logger.warning("platform_health_host_stops_unreadable error=%s", exc)
+            stopped = []
+        return {"grants_active": True, "dm_only": [row["name"] for row in grants.env_lists(on=True)
+                                                   if row["set"] and row["status"] == grants.ENV_DM_ONLY],
+                # People whose host codes are stopped until the operator clears it (#754).
+                "host_stopped": stopped}
 
     def _health_body() -> dict:
         nonlocal started_ui
@@ -3957,6 +4599,7 @@ def create_app(
             "at": utc_now_iso(),
             "bind": config.base_url,
             "ingress": ingress_status.snapshot(),
+            "access": _health_access(),
             "ui": {"stale": bool(started_ui and serving_ui and serving_ui != started_ui)},
             "mirror": {
                 "present": status.present,
@@ -4105,6 +4748,11 @@ def create_app(
                 session_metadata=body.get("session_metadata"),
                 source_session_id=body.get("source_session_id"),
                 allow_unsigned_source=body.get("allow_unsigned_source"),
+                # Typed for the same reason as the fields above:
+                # --allow-unlisted-push is reserved in extra_args, and the
+                # platform's own allow-list check reads this field (#196).
+                # Not coerced: a non-boolean is refused, never truthy-read.
+                allow_unlisted_push=body.get("allow_unlisted_push", False),
                 # Not a launch flag like the ones above it: the slot resolves
                 # against ``config.slots`` and supplies the preset, which is why
                 # naming both is refused rather than ordered (issue #245).
@@ -4119,10 +4767,17 @@ def create_app(
                 # it afterwards go through one validation and one file.
                 title=body.get("title"),
                 description=body.get("description"),
-                supervisor_authority=body.get("supervisor_authority"),
+                # `supervisor_scopes` since #603; the #594 name stays an alias.
+                supervisor_authority=(
+                    body["supervisor_scopes"] if body.get("supervisor_scopes") is not None
+                    else body.get("supervisor_authority")
+                ),
                 supervisor_authority_capped=caller.kind != CALLER_OPERATOR,
             )
             result = spawn_session(config, request)
+        # Before CapacityError, which it subclasses: the structured refusal names the runs (#764).
+        except RunLimitReached as exc:
+            raise HTTPException(status_code=429, detail=exc.refusal)
         except CapacityError as exc:
             raise HTTPException(status_code=429, detail=str(exc))
         # 409, and before SpawnError, which this subclasses: the request is well
@@ -4159,6 +4814,8 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc))
         except SpawnError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        _count_action(caller, "run_spawn", may_start=True, workspace_id=project_scope.current(),
+                      session=result.session_id)
         return result.to_dict()
 
     # --- one session's terminal (spec D16, T16) ------------------------------
@@ -4243,8 +4900,8 @@ def create_app(
         entry = read_session(session_id) or {}
         if entry.get("kind") == ASSISTANT_KIND:
             return None
-        level = authority.for_session(session_id)
-        return None if level == bus_comms.AUTHORITY_NONE else level
+        grant = authority.for_session(session_id)
+        return supervisor_scopes.stamp(grant) if grant else None
 
     def _refuse_command_arguments(caller: Caller, session_id: str, kind: str, text: str) -> None:
         """A command is typed untagged, and its arguments are free words: above
@@ -4260,6 +4917,37 @@ def create_app(
                     f"command is a bare {' or '.join(sorted(_DELEGATED_COMMANDS))}: send the words as a message"
                 ),
             )
+
+    def _declared_scope(caller: Caller, session_id: str, kind: str, value: object) -> tuple:
+        """The scopes a comms post declares (``lmer-ctl send --scope``, #603).
+
+        Only the assistant's messages declare one, and every scope declared must
+        be granted: a refusal names it rather than stamping the message lower.
+        """
+        if value is None:
+            return ()
+        if not caller.is_assistant:
+            raise HTTPException(status_code=400, detail="only the assistant's messages declare a scope")
+        if kind != comms.KIND_MESSAGE:
+            raise HTTPException(
+                status_code=400, detail="only a message declares a scope; an answer takes its question's",
+            )
+        try:
+            declared = supervisor_scopes.parse(value)
+        except supervisor_scopes.ScopeError as exc:
+            raise HTTPException(status_code=400, detail=f"scope: {exc}") from exc
+        grant = authority.for_session(session_id)
+        missing = [name for name in declared if name not in grant]
+        if missing:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"session {session_id} does not grant the assistant {', '.join(missing)} "
+                    f"(it grants {supervisor_scopes.stamp(grant)}): only the operator can widen that, "
+                    "so take this decision to them"
+                ),
+            )
+        return declared
 
     @app.post("/api/sessions/{session_id}/input", dependencies=guard)
     def session_input(
@@ -4299,7 +4987,7 @@ def create_app(
                     channel=caller.source_channel,
                     author=_author_of(caller, body.get("author")),
                     meta=_credential_meta(caller),
-                    authority=_authority_of(caller, session_id, kind),
+                    **_stamp_fields(caller, session_id, kind),
                 )
             except SessionIOError as exc:
                 raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
@@ -4348,6 +5036,8 @@ def create_app(
             )
         except SessionIOError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        # Typing into the session: no bus message carries it (issue #753).
+        _count_typing(caller, session_id, data, body.get("append_newline"))
         answer = {"session": session_id, "bytes_written": reply.get("bytes_written")}
         # Only when Enter was asked for, and only from the control plane's own
         # answer: the supervisor writes the CR and cannot observe whether the TUI
@@ -4493,6 +5183,22 @@ def create_app(
             mirrored=ask.entry_is_the_bus_projection(session_id, question_id),
         )
 
+    def _refuse_kindless_answer_without_grant(session_id: str, question_id: str) -> None:
+        """Refuse the assistant's filed answer to a question asked without a kind
+        unless the session grants both scopes such an answer needs. Run by
+        :func:`ask.answer_question` once the question is known to be open."""
+        granted = authority.for_session(session_id)
+        missing = [name for name in supervisor_scopes.KINDLESS_ANSWER if name not in granted]
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"question {question_id} was asked without a kind, so it needs answer and "
+                    f"confirm, and this session does not grant the assistant {', '.join(missing)}, "
+                    "so it may not answer it: relay it to the operator"
+                ),
+            )
+
     @app.post(
         "/api/sessions/{session_id}/ask/{question_id}/answer", dependencies=guard
     )
@@ -4534,7 +5240,29 @@ def create_app(
         # arbitrates first-answer-wins and every channel sees who answered. The
         # reply keeps this route's shape; a late answer keeps its 409.
         hub = comms.ensure_hub()
-        on_bus = hub is not None and hub.supports(session_id)
+        bus_state = hub.bus_state(session_id) if hub is not None else None
+        on_bus = bus_state is True
+        if bus_state is None and caller.is_assistant:
+            # A filed answer from the assistant reaches the bus without a grant and
+            # is refused there, after this route had said yes: the file route is
+            # the assistant's only for a session known to keep no bus (#603).
+            # Only a reachable control plane that did not answer is worth a retry.
+            try:
+                session_io.control_endpoint(session_id)
+            except SessionNotFound as exc:
+                raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+            except SessionIOError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{exc}. The assistant cannot answer it here: relay it to the operator",
+                ) from exc
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"cannot tell yet whether session {session_id} keeps a bus; "
+                    "retry in a moment, or answer it on the bus by its id"
+                ),
+            )
         target = _answer_target(hub, session_id, question_id) if on_bus else None
         closed = target is _CLOSED_ON_FILE
         if closed:
@@ -4550,6 +5278,11 @@ def create_app(
                     "retry in a moment, or answer it on the bus by its id"
                 ),
             )
+        authorize = None
+        if bus_state is False and caller.is_assistant:
+            # No bus checks a filed answer here: its worker reads the file. Such a
+            # question has no kind, so it needs answer and confirm (#603 spec §5.4).
+            authorize = functools.partial(_refuse_kindless_answer_without_grant, session_id, question_id)
         if target is not None:
             try:
                 session_io.require_session(session_id)
@@ -4559,7 +5292,7 @@ def create_app(
                     channel=caller.source_channel,
                     author=_author_of(caller, body.get("author")),
                     meta=_credential_meta(caller),
-                    authority=_authority_of(caller, session_id, comms.KIND_ANSWER),
+                    **_stamp_fields(caller, session_id, comms.KIND_ANSWER),
                 )
             except SessionIOError as exc:
                 raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
@@ -4585,11 +5318,16 @@ def create_app(
                 # Kept through the lift onto the bus, so an operator-only
                 # question refuses it there as it would on the bus route (#594).
                 source=comms.CHANNEL_UBER if caller.is_assistant else "operator",
+                authorize=authorize,
             )
         except SessionIOError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
         except AskChannelError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        # A filed answer writes no bus record to count it (issue #753); one that
+        # names its author is that author's, not default_person's.
+        if not body.get("author"):
+            _count_action(caller, "question_answer", may_start=True, session=session_id)
         _note_check(caller, session_id=session_id)
         return {
             "session": session_id,
@@ -4676,6 +5414,7 @@ def create_app(
                 detail="only the operator and the assistant may run a harness command",
             )
         _refuse_command_arguments(caller, session_id, kind, text)
+        declared = _declared_scope(caller, session_id, kind, body.get("scope"))
         options = body.get("options") or []
         attachments = body.get("attachments") or []
         if not isinstance(options, list) or not isinstance(attachments, list):
@@ -4694,7 +5433,7 @@ def create_app(
                 options=[str(item) for item in options],
                 attachments=[item for item in attachments if isinstance(item, dict)],
                 meta=_credential_meta(caller, _caller_meta(body.get("meta"), kind)),
-                authority=_authority_of(caller, session_id, kind),
+                **_stamp_fields(caller, session_id, kind, declared),
             )
         except comms.NoBus:
             if option is not None and kind == comms.KIND_ANSWER:
@@ -4860,6 +5599,11 @@ def create_app(
         """
         channel, permalink = body.get("channel"), body.get("permalink")
         by = _author_of(caller, None) or caller.source_channel
+        # Relays posts from people without a grant too, stamped none (#754).
+        wants_open = body.get("open") is True
+        if wants_open and caller.kind != CALLER_OPERATOR:
+            # Opening a thread to people without a grant is access policy, as grants are (#754).
+            raise HTTPException(status_code=403, detail="only the operator opens a thread to people without a grant")
         try:
             if channel and permalink:
                 raise connectors.ThreadError(
@@ -4868,7 +5612,7 @@ def create_app(
                 )
             if channel:
                 record = session_threads.open_for(
-                    session_id, channel, title=body.get("title"), by=by,
+                    session_id, channel, title=body.get("title"), by=by, open_=wants_open,
                     # A root the *platform* posted, and stamped as such (#427):
                     # nobody's session wrote it, and the run this thread is being
                     # opened for should read it as the operator addressing it
@@ -4876,7 +5620,7 @@ def create_app(
                     poster=thread_posts.Poster.for_platform(_thread_label(caller, config)),
                 )
             else:
-                record = session_threads.connect(session_id, permalink, by=by)
+                record = session_threads.connect(session_id, permalink, by=by, open_=wants_open)
         except connectors.ThreadError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
         _note_check(caller, session_id=session_id)
@@ -5051,7 +5795,8 @@ def create_app(
                 ref, client, _ = thread_access.resolve_thread(body.get("permalink"))
                 private = assistant_conversation.private_thread(ref, client)
             result = thread_access.post_thread(
-                body.get("permalink"), body.get("text") or "", label=label,
+                body.get("permalink"), body.get("text") or "",
+                label=session_threads.on_this_host(label),
                 ref=ref, client=client,
                 # Stamped like a run's own post (#427), so a connector watching
                 # that thread relays this instead of taking it for its own echo.
@@ -5195,6 +5940,59 @@ def create_app(
             },
         )
 
+    # Documents a session offers (issue #702): docs/RUN-DOCUMENTS.md. Same guard
+    # as the upload read route; the files are worker-written, so text is only
+    # ever served as text/plain and nothing is rendered by the browser itself.
+    @app.get("/api/sessions/{session_id}/documents", dependencies=guard)
+    def session_documents(session_id: str):
+        try:
+            session_io.require_session(session_id)
+            return documents.listing(session_id)
+        except SessionIOError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except documents.DocumentError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/documents/{name}", dependencies=guard)
+    def session_document(session_id: str, name: str):
+        try:
+            session_io.require_session(session_id)
+            raw, content_type, inline = documents.read(session_id, name)
+        except SessionIOError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except documents.DocumentError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        return Response(
+            content=raw,
+            media_type=content_type,
+            headers={
+                **documents.PROTECTIVE_HEADERS,
+                # The name matched the listing rule, so it needs no quoting beyond this.
+                "Content-Disposition": f'{"inline" if inline else "attachment"}; filename="{name}"',
+            },
+        )
+
+    @app.post("/api/sessions/{session_id}/documents/{name}/marks", dependencies=guard)
+    def session_document_marks(session_id: str, name: str, body: object = Body(default=None)):
+        if not isinstance(body, dict) or not ({"seen", "hidden", "cleared"} & set(body)):
+            raise HTTPException(
+                status_code=400, detail="send {seen: version}, {hidden: version | null} or {cleared: version}",
+            )
+        if "cleared" in body and body["cleared"] is None:
+            raise HTTPException(status_code=400, detail="a clear names the version it clears")
+        hidden = body.get("hidden")
+        try:
+            session_io.require_session(session_id)
+            entry = documents.mark(
+                session_id, name, seen=body.get("seen"), hidden=hidden, cleared=body.get("cleared"),
+                clear_hidden="hidden" in body and hidden is None,
+            )
+        except SessionIOError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except documents.DocumentError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        return {"name": name, "marks": entry}
+
     # Send Privately (issue #510): the operator's text becomes a 0400 file in the
     # session's own store and the reply carries only a reference line, which the
     # client sends like an attachment's. ``body`` is typed ``object`` so a
@@ -5290,7 +6088,7 @@ def create_app(
         it was told should not be something only the source knows.
         """
         note = (body or {}).get("note")
-        added_by = "The operator"
+        added_by = lifecycle.OPERATOR
         if caller.is_assistant:
             # The note is typed untagged, like raw input; the fixed prompt is not.
             if note:
@@ -5416,6 +6214,8 @@ def create_app(
                 raise WebSocketDisconnect(code=WS_POLICY_VIOLATION) from exc
             except (SessionIOError, projects.ProjectError) as exc:
                 await send_status(websocket, "input_failed", str(exc))
+            else:
+                _count_typing(caller, session_id, data, frame.get("append_newline"))
             return
 
         if kind == "resize":
@@ -5630,20 +6430,51 @@ def create_app(
 
     @app.post("/api/runs/forget", dependencies=guard)
     def forget_run(body: dict) -> dict:
-        """Stop tracking a run. Its work-repo state is untouched."""
+        """Stop tracking a run. Its work-repo state is untouched.
+
+        ``forgotten`` says whether it had been tracked; ``dismissed`` how many
+        dead registry sessions' cards it now hides, which is the whole effect
+        on a run this orchestrator never tracked (#631)."""
         try:
             parts = _run_parts(body)
-            removed = forget(*parts)
+            result = forget(*parts)
         except RunIndexError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        if removed:
+        except StoreError as exc:
+            # Nothing was recorded: the index lock could not be taken.
+            raise HTTPException(status_code=503, detail=str(exc))
+        if result.tracked or result.dismissed:
             # Its chat-thread connections go with it (issue #412): a crashed
             # session's registry entry is kept on purpose as the crash signal, so
             # the reconcile's prune would leave the records of a run this
             # orchestrator has been told to forget. By key segment, because that
             # is what ``runs.run_for_session`` names each session's run with.
             _require_connectors().drop_run(parts)
-        return {"forgotten": removed}
+        return {"forgotten": result.tracked, "dismissed": result.dismissed}
+
+    @app.post("/api/sessions/{session_id}/forget", dependencies=guard)
+    def forget_by_session(session_id: str) -> dict:
+        """Forget by session: its run when the entry names one, otherwise the
+        session's own card, for the row no run key reaches (#631). Same reply
+        as :func:`forget_run`. The registry entry, its log and its transcript
+        all stay."""
+        try:
+            parts = run_key_of_entry(read_session(session_id))
+            result = forget_session(session_id)
+        except RegistryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except StoreError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"no session {session_id}")
+        if result.tracked or result.dismissed:
+            # The same #412 drop :func:`forget_run` makes, by whichever key the
+            # session's records are filed under.
+            if parts:
+                _require_connectors().drop_run(parts)
+            else:
+                _require_connectors().drop_session(session_id)
+        return {"forgotten": result.tracked, "dismissed": result.dismissed}
 
     # --- what a run is about (T52) -------------------------------------------
     #
@@ -6120,6 +6951,7 @@ def create_app(
                 # rather than being reported as an empty one.
                 answer=body.get("answer") or "",
                 allow_unsigned_source=body.get("allow_unsigned_source"),
+                allow_unlisted_push=body.get("allow_unlisted_push", False),
             )
             result = answer_run(config, request)
         except AnswerError as exc:
@@ -6134,11 +6966,16 @@ def create_app(
         # catches a live session the recorded slug did not lead to.
         except RunAlreadyLive as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except RunLimitReached as exc:
+            raise HTTPException(status_code=429, detail=exc.refusal) from exc
         except CapacityError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except SpawnError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         _note_check_started(caller, result, body)
+        # The execution this started, which on a schema-2 run is a new row (#753).
+        _count_action(caller, "run_continue", may_start=True, workspace_id=project_scope.current(),
+                      session=getattr(getattr(result, "session", None), "session_id", None))
         return result.to_dict()
 
     @app.post("/api/runs/resume", dependencies=guard, status_code=202)
@@ -6200,6 +7037,7 @@ def create_app(
                 # Resume validates it against the record it resolved before a
                 # child process is started.
                 allow_unsigned_source=body.get("allow_unsigned_source"),
+                allow_unlisted_push=body.get("allow_unlisted_push", False),
             )
             result = resume_run(config, request)
         except ResumeError as exc:
@@ -6211,6 +7049,8 @@ def create_app(
         # (no code) rather than as a request for another field, which is right.
         except RunAlreadyLive as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except RunLimitReached as exc:
+            raise HTTPException(status_code=429, detail=exc.refusal) from exc
         # Before SpawnError, which CapacityError subclasses: the cap is a 429 with
         # the numbers in it, and continuing a run is not a reason to exceed it.
         except CapacityError as exc:
@@ -6218,6 +7058,9 @@ def create_app(
         except SpawnError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         _note_check_started(caller, result, body)
+        # The execution this started, which on a schema-2 run is a new row (#753).
+        _count_action(caller, "run_continue", may_start=True, workspace_id=project_scope.current(),
+                      session=getattr(getattr(result, "session", None), "session_id", None))
         return result.to_dict()
 
     # --- the orchestrating assistant (spec §8, T60) ---------------------------
@@ -6264,8 +7107,10 @@ def create_app(
         shape however it arrived at it.
         """
         if projects.enabled():
-            return projects.status(project_scope.current())
-        return assistant.status().to_dict()
+            body = projects.status(project_scope.current())
+        else:
+            body = assistant.status().to_dict()
+        return _with_assistant_activity(body)
 
     @app.get("/api/assistant/history/{session_id}", dependencies=guard)
     def assistant_history_page(
@@ -6529,8 +7374,9 @@ def create_app(
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 
     @app.get("/api/assistant/requests", dependencies=guard)
-    def conversation_requests() -> dict:
-        return {"requests": project_requests.listing(project_scope.current())}
+    def conversation_requests(caller: Caller = Depends(require_secret)) -> dict:
+        return {"requests": project_requests.listing(project_scope.current(),
+                                                     include_refused=caller.kind == CALLER_OPERATOR)}
 
     @app.post("/api/assistant/requests/{request_id}/reply", dependencies=guard)
     def conversation_reply(request_id: str, body: dict, caller: Caller = Depends(require_secret)) -> dict:
@@ -6600,6 +7446,103 @@ def create_app(
         """
         notes = assistant.take_pending()
         return {"pending": notes, "count": len(notes)}
+
+    # The operator task list. Only the assistant files, edits and
+    # withdraws; only the operator clears or notes, and those two spool a digest
+    # to the assistant. Connectors are refused throughout.
+    def _task_caller(caller: Caller, *, writer: str) -> None:
+        if writer == "assistant" and not caller.is_assistant:
+            raise HTTPException(status_code=403, detail="only the project's assistant may file or change tasks")
+        if writer == "operator" and caller.kind != CALLER_OPERATOR:
+            raise HTTPException(status_code=403, detail="only the operator may clear a task or send a note on it")
+
+    def _task_call(action):
+        try:
+            return action()
+        except operator_tasks.TaskError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except AssistantError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except StoreError as exc:
+            raise HTTPException(status_code=503, detail=f"The task list is unavailable: {exc}") from exc
+
+    def _task_run(body: dict) -> dict:
+        """*body* with its ``run`` as the canonical key of a run tracked in this
+        project; a run that is not refuses the filing, so the filer finds out (#753)."""
+        if not isinstance(body, dict) or body.get("run") is None:
+            return body
+        key = operator_tasks.run_key(body["run"])
+        if key is None or not projects.enabled():
+            return {**body, "run": key}
+        canonical = timetrack_runs.resolve_key(key)
+        if canonical is None and len(timetrack_runs.slug_matches(key)) > 1:
+            raise operator_tasks.TaskError(
+                f"run {key} is ambiguous: more than one execution has that slug; name the uid")
+        home = projects.run_home(canonical) if canonical else None
+        if not home or home["project_id"] != project_scope.current():
+            raise operator_tasks.TaskError(f"run {key} is not tracked in this project")
+        return {**body, "run": canonical}
+
+    def _task_effect(_task: dict) -> None:
+        project_requests.effect()
+
+    def _count_task(caller: Caller, task, *, kind: str = "task_clear") -> None:
+        """Part 1 of #753 (D30): the task's project, and the run it was filed for."""
+        run = task.get("run") if isinstance(task, dict) else None
+        _count_action(caller, kind, may_start=True, workspace_id=project_scope.current(), run=run or None)
+
+    def _spooler(note: Optional[str], *, cleared: bool, sent: dict):
+        def spool(task: dict) -> None:
+            project_requests.effect()
+            text, kind, data = operator_tasks.digest(task, note, cleared=cleared, workspace_id=project_scope.current())
+            sent["assistant_live"] = assistant.notify(text, kind=kind, data=data, required=True)
+        return spool
+
+    @app.get("/api/assistant/tasks", dependencies=guard)
+    def operator_task_list(caller: Caller = Depends(require_secret)) -> dict:
+        if caller.kind not in (CALLER_OPERATOR, CALLER_ASSISTANT):
+            raise HTTPException(status_code=403, detail="the task list is for the operator and the assistant")
+        return {"tasks": _task_call(operator_tasks.listing)}
+
+    @app.post("/api/assistant/tasks", dependencies=guard, status_code=201)
+    def operator_task_add(body: dict, caller: Caller = Depends(require_secret)) -> dict:
+        project_requests.preflight()
+        _task_caller(caller, writer="assistant")
+        return _task_call(lambda: operator_tasks.add(_task_run(body), commit=_task_effect))
+
+    @app.patch("/api/assistant/tasks/{task_id}", dependencies=guard)
+    def operator_task_update(task_id: str, body: dict, caller: Caller = Depends(require_secret)) -> dict:
+        project_requests.preflight()
+        _task_caller(caller, writer="assistant")
+        return _task_call(lambda: operator_tasks.update(task_id, _task_run(body), commit=_task_effect))
+
+    @app.delete("/api/assistant/tasks/{task_id}", dependencies=guard)
+    def operator_task_withdraw(task_id: str, caller: Caller = Depends(require_secret)) -> dict:
+        project_requests.preflight()
+        _task_caller(caller, writer="assistant")
+        return {"task": _task_call(lambda: operator_tasks.remove(task_id, by="assistant", commit=_task_effect))}
+
+    @app.post("/api/assistant/tasks/{task_id}/clear", dependencies=guard)
+    def operator_task_clear(task_id: str, body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        project_requests.preflight()
+        _task_caller(caller, writer="operator")
+        note = _task_call(lambda: operator_tasks.note_text((body or {}).get("note"), required=False))
+        sent = {}
+        task = _task_call(lambda: operator_tasks.remove(
+            task_id, by="operator", commit=_spooler(note, cleared=True, sent=sent)))
+        _count_task(caller, task)
+        return {"task": task, "note": note, **sent}
+
+    @app.post("/api/assistant/tasks/{task_id}/note", dependencies=guard)
+    def operator_task_note(task_id: str, body: dict, caller: Caller = Depends(require_secret)) -> dict:
+        project_requests.preflight()
+        _task_caller(caller, writer="operator")
+        note = _task_call(lambda: operator_tasks.note_text(body.get("note"), required=True))
+        task = _task_call(lambda: operator_tasks.get(task_id))
+        sent = {}
+        _task_call(lambda: _spooler(note, cleared=False, sent=sent)(task))
+        _count_task(caller, task, kind="task_note")
+        return {"task": task, "note": note, **sent}
 
     @app.get("/api/assistant/config", dependencies=guard)
     def assistant_config() -> dict:

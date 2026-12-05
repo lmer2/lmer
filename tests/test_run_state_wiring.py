@@ -335,23 +335,28 @@ class TestGateReceiptStubs:
         accepted = set(inspect.signature(emit_gate_event).parameters)
         assert {"exit_code", "duration_s", "summary", "argv", "commit_sha",
                 "test_scope", "test_targets", "test_cache_verdict",
-                "test_cache_reason", "ci_baseline"} <= accepted
+                "test_cache_reason", "ci_baseline", "push"} <= accepted
 
     def test_bins_pass_receipt_fields(self):
+        gate_cli = (REPO_ROOT / "src" / "lmer_cli" / "gate_cli.py").read_text()
+        for field in ("exit_code=", "duration_s=", "summary=", "argv="):
+            assert field in gate_cli, f"gate_cli: receipt field {field} dropped"
+        assert "commit_sha=" in gate_cli
         for name in self.GATE_BINS:
             text = (REPO_ROOT / "bin" / name).read_text()
-            for field in ("exit_code=", "duration_s=", "summary=", "argv="):
-                assert field in text, f"{name}: receipt field {field} dropped"
-        assert "commit_sha=" in (REPO_ROOT / "bin" / "gate-commit").read_text()
+            assert "emit_gate_event_fn=emit_gate_event" in text, \
+                f"{name}: emit_gate_event forwarding dropped"
 
     def test_bins_pass_the_test_scope_through(self):
         """A subset or cache-served run passes with exit code 0 like a full
-        one, so every bin has to hand the scope to the receipt (#269) — and
-        via the one shared helper, not three local reimplementations."""
+        one, so gate_cli hands the scope to every gate receipt (#269)."""
+        gate_cli = (REPO_ROOT / "src" / "lmer_cli" / "gate_cli.py").read_text()
+        for gate_name in self.GATE_BINS:
+            assert f'"{gate_name}"' in gate_cli
+        assert "receipt_test_fields()" in gate_cli
         for name in self.GATE_BINS:
             text = (REPO_ROOT / "bin" / name).read_text()
-            assert "receipt_test_fields()" in text, \
-                f"{name}: test scope never reaches the receipt"
+            assert "_gate_cli." in text, f"{name}: must delegate to lmer_cli.gate_cli"
 
     def test_the_shared_helper_names_the_receipt_fields(self):
         """The helper's keys ARE the emit_gate_event kwargs — the bins splat

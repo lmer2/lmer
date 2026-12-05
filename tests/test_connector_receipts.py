@@ -235,6 +235,35 @@ def test_pre_e2ee_matrix_checkpoints_still_restore(tmp_path):
         rig.log.close()
 
 
+@pytest.mark.parametrize("transport, field", [
+    ("slack", "_answer_refusals"), ("matrix", "_answer_refusals"), ("matrix", "_held_events"),
+])
+def test_checkpoints_from_before_grants_still_restore(tmp_path, transport, field):
+    """Fields #754 added to the snapshot: a checkpoint written by older code
+    restores with their defaults instead of asking for recovery."""
+    rig = (SlackRig if transport == "slack" else MatrixRig)(tmp_path)
+    rig.connector._bus_poll_seconds = 0
+    rig.connector._inbound_once()
+    old = rig.connector
+    path = checkpoint_path(old._lease.key, old._state.session)
+    assert old.stop(timeout=30, announce=False)
+    saved = json.loads(path.read_text())
+    saved["transport"].pop(field)
+    path.write_text(json.dumps(saved))
+    if transport == "slack":
+        rig.connector = type(old)(old.config, slack=rig.slack, bus_client=rig.bus)
+    else:
+        rig.connector = type(old)(old.config, bus_client=rig.bus, matrix=rig.matrix)
+    try:
+        rig.connector._ensure_ready()
+        assert rig.connector._state.session == old._state.session
+        assert not getattr(rig.connector, field)
+    finally:
+        assert rig.connector.stop(timeout=30, announce=False)
+        rig.bus._session._http.close()
+        rig.log.close()
+
+
 def test_reaction_failure_does_not_block_delivery_or_post_a_bubble(receipts, monkeypatch, caplog):
     channel, rig = receipts
     receive(channel, rig)

@@ -32,6 +32,7 @@ from lmer_cli.mounts import (
     build_lmer_docs_mount,
     build_host_repo_ro_mount,
     build_host_uv_cache_mount,
+    build_tmpfs_tmp_mount,
     build_user_mounts,
     build_checkout_mount,
     build_dir_mounts,
@@ -200,16 +201,9 @@ class TestBuildWorkspaceMount:
         with patch("lmer_cli.mounts._is_selinux_enforcing", return_value=False):
             _is_selinux_enforcing.cache_clear()
             bind_path = Path("/tmp/workspace")
-            args = build_workspace_mount("docker", "my-workspace", bind_path)
+            args = build_workspace_mount("podman", "my-workspace", bind_path)
             assert f"{bind_path}:/workspace:rw" in args[1]
             assert "my-workspace" not in args[1]
-
-    def test_workspace_tmpfs_fallback_docker(self):
-        """Test tmpfs fallback for Docker when no mount specified"""
-        args = build_workspace_mount("docker", None, None)
-
-        assert "--mount" in args
-        assert "type=tmpfs,destination=/workspace" in args
 
     def test_workspace_tmpfs_fallback_podman(self):
         """Test tmpfs fallback for Podman when no mount specified"""
@@ -632,6 +626,37 @@ class TestStagedCredentialMounts:
         assert "🔑 User harness acme: mounting ~/.acme/auth.json (rw)" in out
         assert CONTAINER_MOUNT_STAGING_DIR not in out
 
+    def test_built_in_platform_auth_takes_precedence_and_falls_back(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        host_token = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        host_token.parent.mkdir(parents=True)
+        host_token.write_text('{"token":"host"}')
+        platform_token = (
+            home / ".lmer" / "harness-auth" / "agy" / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        )
+        platform_token.parent.mkdir(parents=True)
+        platform_token.write_text('{"token":"platform"}')
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+        to_mount, skipped = plan_credential_mounts(HARNESSES["agy"])
+        assert skipped == []
+        matched = [
+            m for m in to_mount if m.host_path == ".gemini/antigravity-cli/antigravity-oauth-token"
+        ]
+        assert len(matched) == 1
+        assert matched[0].host_file == platform_token
+        assert matched[0].container_path == "/home/developer/.gemini/antigravity-cli/antigravity-oauth-token.host"
+
+        platform_token.unlink()
+        to_mount_fallback, _ = plan_credential_mounts(HARNESSES["agy"])
+        matched_fallback = [
+            m
+            for m in to_mount_fallback
+            if m.host_path == ".gemini/antigravity-cli/antigravity-oauth-token"
+        ]
+        assert len(matched_fallback) == 1
+        assert matched_fallback[0].host_file == host_token
+
 
 class TestMountLinkFormatting:
     """The LMER_MOUNT_LINKS value: what the entrypoint linker parses."""
@@ -664,14 +689,14 @@ class TestBuildCheckoutMount:
     def test_mounts_checkout_as_workspace(self):
         with patch("lmer_cli.mounts._is_selinux_enforcing", return_value=False):
             _is_selinux_enforcing.cache_clear()
-            args = build_checkout_mount("docker", Path("/home/user/myproject"))
+            args = build_checkout_mount("podman", Path("/home/user/myproject"))
         assert args == ["-v", "/home/user/myproject:/workspace:rw"]
 
-    def test_does_not_mount_docker_socket(self):
+    def test_does_not_mount_podman_socket(self):
         with patch("lmer_cli.mounts._is_selinux_enforcing", return_value=False):
             _is_selinux_enforcing.cache_clear()
-            args = build_checkout_mount("docker", Path("/home/user/myproject"))
-        assert not any("docker.sock" in a for a in args)
+            args = build_checkout_mount("podman", Path("/home/user/myproject"))
+        assert not any("podman.sock" in a for a in args)
         assert not any("--group-add" in a for a in args)
 
 
@@ -684,10 +709,10 @@ class TestBuildServiceModeMounts:
         with patch("lmer_cli.mounts._is_selinux_enforcing", return_value=False):
             _is_selinux_enforcing.cache_clear()
             with patch("lmer_cli.mounts._find_container_socket", return_value=mock_sock):
-                args = build_service_mode_mounts("docker", Path("/home/user/myproject"))
+                args = build_service_mode_mounts("podman", Path("/home/user/myproject"))
         assert "-v" in args
         assert "/home/user/myproject:/workspace:rw" in args
-        assert any("docker.sock" in str(a) for a in args)
+        assert any("/run/podman/podman.sock:rw" in str(a) for a in args)
         assert "--group-add" in args
         assert "999" in args
 
@@ -695,9 +720,9 @@ class TestBuildServiceModeMounts:
         with patch("lmer_cli.mounts._is_selinux_enforcing", return_value=False):
             _is_selinux_enforcing.cache_clear()
             with patch("lmer_cli.mounts._find_container_socket", return_value=None):
-                args = build_service_mode_mounts("docker", Path("/home/user/myproject"))
+                args = build_service_mode_mounts("podman", Path("/home/user/myproject"))
         assert "/home/user/myproject:/workspace:rw" in args
-        assert not any("docker.sock" in str(a) for a in args)
+        assert not any("podman.sock" in str(a) for a in args)
 
 
 class TestResolveHostUvCacheDir:
@@ -1176,3 +1201,103 @@ class TestConflictingMountDestinations:
 
     def test_empty_inputs_never_clash(self):
         assert conflicting_mount_destinations([], []) == []
+
+
+class TestBuildTmpfsTmpMount:
+    """Default RAM-backed /tmp mount arguments."""
+
+    def test_mounts_executable_sticky_tmpfs(self):
+        args = build_tmpfs_tmp_mount("1g")
+        assert args == ["--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=1g"]
+
+
+class TestTmpfsTmpCliWiring:
+    """End-to-end CLI argument wiring for default --tmpfs /tmp."""
+
+    def _run_main(
+        self,
+        argv,
+        *,
+        extra_env=None,
+        controllers: "frozenset[str] | None" = frozenset({"cpu", "memory", "pids"}),
+    ):
+        from tests.test_lmer_cli_slack_target import _BASE_ENV, _make_main_mocks
+
+        created = []
+
+        def fake_create(runtime, run, cid_file, **kwargs):
+            created.append(list(run))
+            return 0, "fake-container", "fake-name"
+
+        env = {**_BASE_ENV, **(extra_env or {})}
+        with patch.dict(os.environ, env, clear=True):
+            with _make_main_mocks():
+                with patch("lmer_cli.runtime.os.geteuid", return_value=1000), \
+                     patch("lmer_cli.runtime._available_controllers", return_value=controllers), \
+                     patch("lmer_cli.cli.create_container", side_effect=fake_create), \
+                     patch("lmer_cli.cli.follow_container", return_value=0):
+                    from lmer_cli.cli import main
+
+                    rc = main(argv)
+        return rc, created[0] if created else []
+
+    def test_default_launch_mounts_tmpfs_tmp_at_half_memory(self):
+        rc, run = self._run_main(["--no-task", "--no-clone", "--exec", "--", "true"])
+        assert rc == 0
+        idx = run.index("--tmpfs")
+        assert run[idx + 1] == "/tmp:rw,exec,nosuid,nodev,mode=1777,size=1g"
+
+    def test_tmpfs_size_scales_with_memory_override(self):
+        rc, run = self._run_main(
+            ["--no-task", "--no-clone", "--memory", "6g", "--exec", "--", "true"]
+        )
+        assert rc == 0
+        idx = run.index("--tmpfs")
+        assert run[idx + 1] == "/tmp:rw,exec,nosuid,nodev,mode=1777,size=3g"
+
+    def test_opt_out_omits_tmpfs_tmp(self):
+        rc, run = self._run_main(
+            ["--no-task", "--no-clone", "--exec", "--", "true"],
+            extra_env={"LMER_TMPFS_TMP": "0"},
+        )
+        assert rc == 0
+        assert not any(arg.startswith("/tmp:") for arg in run)
+
+    def test_explicit_mount_claiming_tmp_skips_default_tmpfs(self, tmp_path):
+        custom_tmp = tmp_path / "custom-tmp"
+        custom_tmp.mkdir()
+        rc, run = self._run_main([
+            "--no-task", "--no-clone",
+            "--mount-dir", f"{custom_tmp}:/tmp:rw",
+            "--exec", "--", "true",
+        ])
+        assert rc == 0
+        assert f"{custom_tmp}:/tmp:rw" in " ".join(run)
+        assert not any(arg.startswith("/tmp:") for arg in run)
+
+    def test_drops_default_tmpfs_when_memory_controller_not_delegated(self, capsys):
+        rc, run = self._run_main(
+            ["--no-task", "--no-clone", "--exec", "--", "true"],
+            extra_env={"LMER_VERBOSE": "1"},
+            controllers=frozenset({"cpu", "pids"}),
+        )
+        assert rc == 0
+        assert not any(arg.startswith("/tmp:") for arg in run)
+        out = capsys.readouterr().out
+        assert "dropping flags: --memory" in out
+        assert "Skipping default tmpfs on /tmp" in out
+
+    def test_explicit_tmpfs_opt_in_mounts_and_announces_uncapped_without_memory(
+        self, capsys
+    ):
+        rc, run = self._run_main(
+            ["--no-task", "--no-clone", "--exec", "--", "true"],
+            extra_env={"LMER_TMPFS_TMP": "1", "LMER_VERBOSE": "1"},
+            controllers=frozenset({"cpu", "pids"}),
+        )
+        assert rc == 0
+        idx = run.index("--tmpfs")
+        assert run[idx + 1] == "/tmp:rw,exec,nosuid,nodev,mode=1777,size=1g"
+        out = capsys.readouterr().out
+        assert "dropping flags: --memory" in out
+        assert "uncapped by --memory" in out

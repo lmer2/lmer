@@ -19,6 +19,7 @@ from lmer_cli import gate_lock
 from work_repo import write_journal
 from tests.conftest import (
     _HARNESS_ENV,
+    _work_repo_status_lines,
     partition_attributed_drift,
     porcelain_entry_path,
     strip_lmer_env,
@@ -447,6 +448,60 @@ class TestPorcelainQuoting:
             [f'?? "{prefix}/meeting notes.md"'], [], [[prefix]]
         )
         assert attributed and not residual
+
+
+class TestAtomicWriteTempFiles:
+    """A concurrent `work log` / `work state set` has a temp file beside the
+    record for an instant; caught by the start snapshot, it was reported as
+    vanished at teardown. Those temp names leave the snapshot; nothing else
+    does."""
+
+    RUN = "host/proj/runs/r1"
+
+    def _repo(self, tmp_path):
+        repo = tmp_path / "work"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=60)
+        (repo / self.RUN).mkdir(parents=True)
+        return repo
+
+    @pytest.mark.parametrize("record", ["log.yaml", "state.yaml", "ledger.yaml"])
+    def test_a_writer_temp_file_is_not_in_the_snapshot(self, tmp_path, record):
+        repo = self._repo(tmp_path)
+        (repo / self.RUN / f".{record}.4242.139872.tmp").write_text("x")
+        (repo / self.RUN / record).write_text("x")
+        assert _work_repo_status_lines(str(repo)) == frozenset(
+            {f"?? {self.RUN}/{record}"}
+        )
+
+    @pytest.mark.parametrize("name", [
+        ".log.yaml.4242.tmp",          # pid-only shape: not these writers'
+        ".notes.yaml.4242.139872.tmp",
+        "log.yaml.4242.139872.tmp",
+        ".log.yaml.4242.139872.tmp.bak",
+        "leaked.tmp",
+    ])
+    def test_other_names_stay_in_the_snapshot(self, tmp_path, name):
+        repo = self._repo(tmp_path)
+        (repo / self.RUN / name).write_text("x")
+        assert _work_repo_status_lines(str(repo)) == frozenset(
+            {f"?? {self.RUN}/{name}"}
+        )
+
+    def test_a_writer_shaped_name_with_no_record_beside_it_stays(self, tmp_path):
+        repo = self._repo(tmp_path)
+        (repo / self.RUN / ".log.yaml.4242.139872.tmp").write_text("x")
+        assert _work_repo_status_lines(str(repo)) == frozenset(
+            {f"?? {self.RUN}/.log.yaml.4242.139872.tmp"}
+        )
+
+    @pytest.mark.parametrize("module", ["loggers.py", "run_state.py"])
+    def test_the_filter_follows_the_writers_temp_naming(self, module):
+        """The filter's shape is the writers' f-string; a renamed temp file
+        would leave the snapshot again and must change both together."""
+        source = (Path(__file__).parent.parent / "src" / "work_repo" / module).read_text()
+        assert '.{os.getpid()}.{threading.get_ident()}.tmp"' in source
+
 
 class TestAttributedNoteInDriftReport:
     ATTRIBUTED = ["?? host/proj/runs/r1/log.yaml"]

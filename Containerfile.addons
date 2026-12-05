@@ -1,0 +1,291 @@
+# syntax=docker/dockerfile:1
+
+# ==============================================================================
+# Runtime OCI overlay addons for lmer (--mount=type=image,...,rw=false)
+# Each final target is built `FROM scratch` and mounted read-only at
+# /opt/addons/<name> with world-readable/executable permissions (a+rX) so
+# rootless `--userns=keep-id` needs zero rootfs UID chowning.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Addon: node (Node.js runtime dependency overlay)
+# ------------------------------------------------------------------------------
+FROM oraclelinux:9-slim-fips AS node-builder
+
+ARG NODE_CACHE_BUST=0
+ARG NODE_MAJOR=24
+
+RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
+        curl \
+        tar \
+        xz \
+        ca-certificates && \
+    microdnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum
+
+RUN set -eu; \
+    echo "NODE_CACHE_BUST=${NODE_CACHE_BUST}" >/dev/null; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+        x86_64) node_arch=x64 ;; \
+        aarch64) node_arch=arm64 ;; \
+        *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    base_url="https://nodejs.org/dist/latest-v${NODE_MAJOR}.x"; \
+    curl -fsSL "${base_url}/SHASUMS256.txt" -o /tmp/SHASUMS256.txt; \
+    tarball="$(awk -v a="$node_arch" '$2 ~ ("^node-v[0-9.]+-linux-" a "\\.tar\\.xz$") {print $2; exit}' /tmp/SHASUMS256.txt)"; \
+    test -n "$tarball"; \
+    curl -fsSL "${base_url}/${tarball}" -o "/tmp/${tarball}"; \
+    grep "  ${tarball}\$" /tmp/SHASUMS256.txt | (cd /tmp && sha256sum -c -); \
+    mkdir -p /opt/addons/node; \
+    tar -xJf "/tmp/${tarball}" -C /opt/addons/node --strip-components=1; \
+    rm -rf "/tmp/${tarball}" /tmp/SHASUMS256.txt \
+           /opt/addons/node/include /opt/addons/node/share/doc /opt/addons/node/share/man; \
+    /opt/addons/node/bin/node --version; \
+    chmod -R a+rX /opt/addons/node
+
+FROM scratch AS node
+COPY --from=node-builder /opt/addons/node /
+
+# ------------------------------------------------------------------------------
+# Addon: claude (Claude Code native CLI + preinstalled superpowers plugin)
+# ------------------------------------------------------------------------------
+FROM oraclelinux:9-slim-fips AS claude-builder
+
+ARG CLAUDE_CACHE_BUST=0
+
+RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
+        curl \
+        git \
+        ca-certificates \
+        shadow-utils && \
+    microdnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum && \
+    useradd -m -s /bin/bash developer && \
+    mkdir -p /opt/addons/claude/bin && \
+    chown -R developer:developer /opt/addons /home/developer
+
+USER developer
+ENV HOME=/home/developer
+ENV PATH="/home/developer/.local/bin:${PATH}"
+
+RUN echo "CLAUDE_CACHE_BUST=${CLAUDE_CACHE_BUST}" >/dev/null && \
+    curl -fsSL https://claude.ai/install.sh | bash && \
+    rm -rf /home/developer/.cache/claude /home/developer/.claude/downloads
+
+# Preinstall superpowers plugin metadata into ~/.claude/plugins; entrypoint seeds
+# symlinks into writable ~/.claude/plugins at container start and we remove any
+# settings.json created during bake so global settings.json is never shadowed.
+RUN claude plugin marketplace add https://github.com/anthropics/claude-plugins-official && \
+    claude plugin install superpowers@claude-plugins-official && \
+    rm -f /home/developer/.claude/settings.json && \
+    cp -L /home/developer/.local/bin/claude /opt/addons/claude/bin/claude && \
+    cp -a /home/developer/.claude/plugins /opt/addons/claude/plugins && \
+    chmod -R a+rX /opt/addons/claude && \
+    test -x /opt/addons/claude/bin/claude
+
+FROM scratch AS claude
+COPY --from=claude-builder /opt/addons/claude /
+
+# ------------------------------------------------------------------------------
+# Addon: codex (OpenAI Codex CLI; depends on `node` addon at runtime)
+# ------------------------------------------------------------------------------
+FROM oraclelinux:9-slim-fips AS codex-builder
+
+ARG CODEX_CACHE_BUST=0
+
+RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
+        libatomic && \
+    microdnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum
+
+COPY --from=node-builder /opt/addons/node /opt/addons/node
+ENV PATH="/opt/addons/node/bin:${PATH}"
+
+RUN echo "CODEX_CACHE_BUST=${CODEX_CACHE_BUST}" >/dev/null && \
+    npm install -g --prefix /opt/addons/codex @openai/codex && \
+    rm -rf /root/.npm /tmp/npm-* && \
+    chmod -R a+rX /opt/addons/codex && \
+    test -x /opt/addons/codex/bin/codex
+
+FROM scratch AS codex
+COPY --from=codex-builder /opt/addons/codex /
+
+# ------------------------------------------------------------------------------
+# Addon: pi (pi-coding-agent CLI; depends on `node` addon at runtime)
+# ------------------------------------------------------------------------------
+FROM oraclelinux:9-slim-fips AS pi-builder
+
+ARG PI_CACHE_BUST=0
+
+RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
+        libatomic && \
+    microdnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum
+
+COPY --from=node-builder /opt/addons/node /opt/addons/node
+ENV PATH="/opt/addons/node/bin:${PATH}"
+
+RUN echo "PI_CACHE_BUST=${PI_CACHE_BUST}" >/dev/null && \
+    npm install -g --prefix /opt/addons/pi --ignore-scripts @earendil-works/pi-coding-agent && \
+    rm -rf /root/.npm /tmp/npm-* && \
+    chmod -R a+rX /opt/addons/pi && \
+    test -x /opt/addons/pi/bin/pi
+
+FROM scratch AS pi
+COPY --from=pi-builder /opt/addons/pi /
+
+# ------------------------------------------------------------------------------
+# Addon: agy (Google Antigravity CLI native ELF binary; no node dependency)
+# ------------------------------------------------------------------------------
+FROM oraclelinux:9-slim-fips AS agy-builder
+
+ARG AGY_CACHE_BUST=0
+
+RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
+        curl \
+        tar \
+        gzip \
+        ca-certificates && \
+    microdnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum
+
+RUN set -eu; \
+    echo "AGY_CACHE_BUST=${AGY_CACHE_BUST}" >/dev/null; \
+    curl -fsSL https://antigravity.google/cli/install.sh | bash; \
+    mkdir -p /opt/addons/agy/bin; \
+    if [ -x /root/.local/bin/agy ]; then \
+        cp -L /root/.local/bin/agy /opt/addons/agy/bin/agy; \
+    elif [ -x /root/.gemini/antigravity-cli/bin/agy ]; then \
+        cp -L /root/.gemini/antigravity-cli/bin/agy /opt/addons/agy/bin/agy; \
+    else \
+        echo "FATAL: agy binary not found after install.sh" >&2; \
+        exit 1; \
+    fi; \
+    rm -rf /root/.local /root/.gemini /root/.cache; \
+    chmod -R a+rX /opt/addons/agy; \
+    test -x /opt/addons/agy/bin/agy
+
+FROM scratch AS agy
+COPY --from=agy-builder /opt/addons/agy /
+
+# ------------------------------------------------------------------------------
+# Addon: chromium (Playwright package + Chromium browser binary)
+# ------------------------------------------------------------------------------
+FROM oraclelinux:9-slim-fips AS chromium-builder
+
+ARG CHROMIUM_CACHE_BUST=0
+
+RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
+        libatomic \
+        ca-certificates && \
+    microdnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum
+
+COPY --from=node-builder /opt/addons/node /opt/addons/node
+ENV PATH="/opt/addons/node/bin:${PATH}"
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/addons/chromium/ms-playwright
+
+RUN echo "CHROMIUM_CACHE_BUST=${CHROMIUM_CACHE_BUST}" >/dev/null && \
+    npm install -g --prefix /opt/addons/chromium playwright && \
+    /opt/addons/chromium/bin/playwright install chromium && \
+    rm -rf /root/.npm /tmp/npm-*
+
+RUN set -eu; \
+    matches="$(find /opt/addons/chromium/ms-playwright \
+                    -mindepth 3 -maxdepth 3 \
+                    -path '*/chromium-*/chrome-linux64/chrome' -type f | sort)"; \
+    count="$(printf '%s' "$matches" | grep -c '^' || true)"; \
+    if [ "$count" -ne 1 ]; then \
+        echo "FATAL: expected exactly 1 Playwright chromium, found $count:" >&2; \
+        printf '%s\n' "$matches" >&2; \
+        echo "Adjust the chrome-agent chromium shim in Containerfile.addons." >&2; \
+        exit 1; \
+    fi; \
+    ln -sfn "$matches" /opt/addons/chromium/bin/chromium; \
+    test -x /opt/addons/chromium/bin/chromium
+
+RUN printf 'export PLAYWRIGHT_BROWSERS_PATH="/opt/addons/chromium/ms-playwright"\n' > /opt/addons/chromium/env.sh && \
+    printf 'export NODE_PATH="/opt/addons/chromium/lib/node_modules${NODE_PATH:+:$NODE_PATH}"\n' >> /opt/addons/chromium/env.sh && \
+    chmod -R a+rX /opt/addons/chromium
+
+FROM scratch AS chromium
+COPY --from=chromium-builder /opt/addons/chromium /
+
+# ------------------------------------------------------------------------------
+# Addon: service (podman-remote client for service mode: target-exec/logs/switch)
+# ------------------------------------------------------------------------------
+FROM oraclelinux:9-slim-fips AS service-builder
+
+ARG SERVICE_CACHE_BUST=0
+
+RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
+        podman-remote && \
+    microdnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum
+
+RUN set -eu; \
+    echo "SERVICE_CACHE_BUST=${SERVICE_CACHE_BUST}" >/dev/null; \
+    mkdir -p /opt/addons/service/bin /opt/addons/service/libexec /opt/addons/service/lib; \
+    copied_libs=0; \
+    for lib in $(ldd /usr/bin/podman-remote | awk '/=> \// {print $3}'); do \
+        base_lib="$(basename "$lib")"; \
+        case "$base_lib" in \
+            libc.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libm.so.*|libresolv.so.*|ld-linux*) \
+                ;; \
+            *) \
+                cp -L "$lib" "/opt/addons/service/lib/${base_lib}"; \
+                copied_libs=1; \
+                ;; \
+        esac; \
+    done; \
+    if [ "$copied_libs" = "1" ]; then \
+        cp -L /usr/bin/podman-remote /opt/addons/service/libexec/podman-remote; \
+        printf '#!/bin/sh\nexec env LD_LIBRARY_PATH="/opt/addons/service/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" /opt/addons/service/libexec/podman-remote "$@"\n' > /opt/addons/service/bin/podman-remote; \
+        chmod +x /opt/addons/service/bin/podman-remote; \
+    else \
+        cp -L /usr/bin/podman-remote /opt/addons/service/bin/podman-remote; \
+        rmdir /opt/addons/service/lib /opt/addons/service/libexec 2>/dev/null || true; \
+    fi; \
+    ln -sfn podman-remote /opt/addons/service/bin/podman; \
+    chmod -R a+rX /opt/addons/service; \
+    test -x /opt/addons/service/bin/podman
+
+FROM scratch AS service
+COPY --from=service-builder /opt/addons/service /
+
+# ------------------------------------------------------------------------------
+# Addon: platform (prebuilt Vue control UI + platform entrypoint on `core`)
+#
+# The Node version here MUST match lmer_platform.ui_build.NODE_VERSION, minus its
+# leading "v". That pin is the toolchain the UI is reviewed and built with
+# everywhere else (`lmer platform setup-ui` verifies the archive's SHA-256 against
+# NODE_CHECKSUMS before extracting it). Bumping one means bumping both in the
+# same commit; tests/test_platform_image.py asserts they agree.
+# ------------------------------------------------------------------------------
+FROM node:24.18.0 AS platform-builder
+
+ARG PLATFORM_CACHE_BUST=0
+
+WORKDIR /build/web
+
+# Manifests first so `npm ci` re-runs only when lockfile/manifest change.
+COPY web/package.json web/package-lock.json ./
+RUN echo "PLATFORM_CACHE_BUST=${PLATFORM_CACHE_BUST}" >/dev/null && \
+    npm ci --no-audit --no-fund && \
+    rm -rf /root/.npm /tmp/npm-*
+
+# Sources are built inside this stage; web/dist is excluded by .dockerignore and
+# never copied from the host build context.
+COPY web/ ./
+RUN npm run build && test -f dist/index.html
+
+COPY Ctl/container/platform-entrypoint.sh /opt/addons/platform/bin/entrypoint
+
+RUN mkdir -p /opt/addons/platform/ui && \
+    cp -a dist/. /opt/addons/platform/ui/ && \
+    chmod 0755 /opt/addons/platform/bin/entrypoint && \
+    chmod -R a+rX /opt/addons/platform
+
+FROM scratch AS platform
+COPY --from=platform-builder /opt/addons/platform /

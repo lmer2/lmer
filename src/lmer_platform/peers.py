@@ -82,7 +82,7 @@ def validate_body(body):
 
 def receipt(caller, ref):
     require_ul(caller)
-    with projects.database() as db:
+    with projects.reader() as db:
         row = db.execute("SELECT state,result FROM peer_receipts WHERE project_id=? AND ref=?",
                          (scope.current(), ref)).fetchone()
     if not row:

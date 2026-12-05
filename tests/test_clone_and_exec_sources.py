@@ -1170,7 +1170,6 @@ class TestMainSeamWiring:
             "LMER_SERVICE_MODE", "LMER_REPO_URL", "LMER_CHECKOUT_BRANCH",
             "LMER_CHECKOUT_REF", "GITLAB_MR_ID", "LMER_SECONDARY_TARGETS",
             "LMER_NAPKIN_REPO", "LMER_TASKDEF_REF", "LMER_TASKDEF_PATHS",
-            "LMER_TRUST_MISE",
         ):
             monkeypatch.delenv(var, raising=False)
         monkeypatch.setenv("LMER_NO_REPO", "1")
@@ -1187,7 +1186,8 @@ class TestMainSeamWiring:
             MagicMock(side_effect=AssertionError("dispatch reached")),
         )
 
-        rc = clone_and_exec.main(["--", "true"])
+        with patch.dict(os.environ):  # restore mint_session_id()'s direct mutations
+            rc = clone_and_exec.main(["--", "true"])
 
         assert rc == 2
         aux.assert_not_called()
@@ -1234,14 +1234,21 @@ class TestMainSeamWiring:
             "LMER_SERVICE_MODE", "LMER_REPO_URL", "LMER_CHECKOUT_BRANCH",
             "LMER_CHECKOUT_REF", "GITLAB_MR_ID", "LMER_SECONDARY_TARGETS",
             "LMER_NAPKIN_REPO", "LMER_TASKDEF_REPO", "LMER_TASKDEF_REF",
-            "LMER_TASKDEF_PATHS", "LMER_TRUST_MISE", "LMER_REPO_HOST",
+            "LMER_TASKDEF_PATHS", "LMER_REPO_HOST",
             "LMER_REPO_PROJECT", "LMER_TASK", "LMER_TASK_TARGET",
         ):
             monkeypatch.delenv(var, raising=False)
+        # Ambient forge tokens make main() export host-level GIT_CONFIG_*
+        # fallback helpers (#568), which would show up in the delta below.
+        for var in list(os.environ):
+            if var.startswith("GITLAB_TOKEN") or var in ("GH_TOKEN", "GITHUB_TOKEN"):
+                monkeypatch.delenv(var, raising=False)
         monkeypatch.setenv("LMER_NO_REPO", "1")
         monkeypatch.setenv("LMER_WORK_REPO", WORK_URL)
         monkeypatch.setenv("LMER_WORK_REPO_PATH", str(work))
         monkeypatch.setenv("LMER_NAPKIN_PATH", f"{work}/napkin")
+        # Ambient LMER_SESSION_ID is already set in container runs; ensure host runs match.
+        monkeypatch.setenv("LMER_SESSION_ID", os.environ.get("LMER_SESSION_ID") or "test-session")
         monkeypatch.setattr(sys, "stdin", io.StringIO())  # headless
 
         env_at_aux_call = {}
@@ -1265,7 +1272,6 @@ class TestMainSeamWiring:
         monkeypatch.setattr(clone_and_exec, "setup_napkin_and_links", links)
         monkeypatch.setattr(clone_and_exec, "ensure_work_repo_directory", MagicMock())
         monkeypatch.setattr(clone_and_exec, "provision_documentation", MagicMock())
-        monkeypatch.setattr(clone_and_exec, "_trust_mise_config", MagicMock())
         monkeypatch.setattr(clone_and_exec.os, "execv", MagicMock())
 
         pre_env = dict(os.environ)
@@ -1417,7 +1423,7 @@ class TestEndToEndAcceptance:
             "LMER_SERVICE_MODE", "LMER_REPO_URL", "LMER_CHECKOUT_BRANCH",
             "LMER_CHECKOUT_REF", "GITLAB_MR_ID", "LMER_SECONDARY_TARGETS",
             "LMER_NAPKIN_REPO", "LMER_TASKDEF_REPO", "LMER_TASKDEF_REF",
-            "LMER_TASKDEF_PATHS", "LMER_TRUST_MISE", "LMER_REPO_HOST",
+            "LMER_TASKDEF_PATHS", "LMER_REPO_HOST",
             "LMER_REPO_PROJECT", "LMER_TASK", "LMER_TASK_TARGET",
         ):
             monkeypatch.delenv(var, raising=False)
@@ -1432,7 +1438,6 @@ class TestEndToEndAcceptance:
         monkeypatch.setattr(clone_and_exec, "clone_aux_repos", MagicMock())
         monkeypatch.setattr(clone_and_exec, "ensure_work_repo_directory", MagicMock())
         monkeypatch.setattr(clone_and_exec, "provision_documentation", MagicMock())
-        monkeypatch.setattr(clone_and_exec, "_trust_mise_config", MagicMock())
         monkeypatch.setattr(clone_and_exec.os, "execv", MagicMock())
 
         with patch.dict(os.environ):  # restore resolution's direct mutations
@@ -1880,7 +1885,7 @@ class TestManifestTierResolution:
             "LMER_SERVICE_MODE", "LMER_REPO_URL", "LMER_CHECKOUT_BRANCH",
             "LMER_CHECKOUT_REF", "GITLAB_MR_ID", "LMER_SECONDARY_TARGETS",
             "LMER_NAPKIN_REPO", "LMER_TASKDEF_REPO", "LMER_TASKDEF_REF",
-            "LMER_TASKDEF_PATHS", "LMER_NAPKIN_PATH", "LMER_TRUST_MISE",
+            "LMER_TASKDEF_PATHS", "LMER_NAPKIN_PATH",
             "LMER_REPO_HOST", "LMER_REPO_PROJECT", "LMER_TASK",
             "LMER_TASK_TARGET",
         ):
@@ -1894,7 +1899,6 @@ class TestManifestTierResolution:
         monkeypatch.setattr(clone_and_exec, "setup_napkin_and_links", MagicMock())
         monkeypatch.setattr(clone_and_exec, "ensure_work_repo_directory", MagicMock())
         monkeypatch.setattr(clone_and_exec, "provision_documentation", MagicMock())
-        monkeypatch.setattr(clone_and_exec, "_trust_mise_config", MagicMock())
         monkeypatch.setattr(clone_and_exec.os, "execv", MagicMock())
 
         with patch.dict(os.environ):  # restore resolution's direct mutations

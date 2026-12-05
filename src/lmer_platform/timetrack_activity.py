@@ -32,6 +32,14 @@ component's own thread, woken at once, resolves the project, calls
   weighed whose home is the credited project. Each one's run
   (:func:`session_refs`) goes to the tracker, and the entry the timer becomes
   names it. A session with no run the platform knows contributes nothing.
+- **Actions (issue #753, D29, D30).** A route a person drives through the
+  control UI calls :meth:`ActivityConsumer.note_action`, which queues the
+  action as one activity for the default person, decided on this thread like
+  a message: the project the route resolved, and the run of its session or
+  run key (for a task, the run it was filed for) when that run is the project's.
+  ``may_start=False`` only extends a running timer. Terminal input counts at
+  most once per :data:`TERMINAL_THROTTLE_SECONDS` per session, and nothing
+  counts while ``time_count_actions`` is off.
 - **Which run the activity is for (issue #665, D21).** Only a credited
   session that is not the assistant and has a run the platform tracks names
   a candidate run (:func:`run_candidates`); the tracker picks the entry's run
@@ -42,6 +50,7 @@ See docs/TIME-TRACKING.md.
 """
 from __future__ import annotations
 
+import itertools
 import logging
 import threading
 from collections import OrderedDict
@@ -64,6 +73,7 @@ logger = logging.getLogger("lmer_platform.timetrack_activity")
 __all__ = [
     "MAX_RECENT_KEYS", "MAX_UNMAPPED", "ActivityConsumer", "Decision",
     "activity_key", "session_refs", "run_candidates", "register_activity", "get_activity",
+    "TERMINAL_THROTTLE_SECONDS", "ACTION_TERMINAL", "count_actions",
 ]
 
 #: How many decided keys are remembered, so a late copy of a message is not
@@ -72,6 +82,13 @@ MAX_RECENT_KEYS = 4096
 MAX_UNMAPPED = 100
 STOP_TIMEOUT_SECONDS = 10.0
 _UNKNOWN = object()
+
+#: Terminal input arrives as many frames; it counts once per this many seconds
+#: per person and session, which the tracker would only refresh again anyway.
+TERMINAL_THROTTLE_SECONDS = 30
+#: The action kind :data:`TERMINAL_THROTTLE_SECONDS` applies to.
+ACTION_TERMINAL = "terminal"
+_ACTION_SEQ = itertools.count(1)
 
 _KINDS = (KIND_MESSAGE, KIND_ANSWER)
 _CHANNELS = (CHANNEL_SLACK, CHANNEL_MATRIX, CHANNEL_PLATFORM)
@@ -112,6 +129,19 @@ class _Pending:
     ref: Optional[str]
     at: datetime
     session: str
+
+
+@dataclass(frozen=True)
+class _Action:
+    """A counted action a route reported (D29): who, when, where it points."""
+
+    person: str
+    kind: str
+    at: datetime
+    may_start: bool
+    workspace_id: Optional[str] = None
+    session: Optional[str] = None
+    run: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -159,6 +189,50 @@ class ActivityConsumer:
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._next_sweep: Optional[datetime] = None
+        self._terminal_seen: OrderedDict = OrderedDict()
+
+    # -- the routes' side ------------------------------------------------------
+
+    def note_action(self, kind: str, *, may_start: bool, workspace_id: Optional[str] = None,
+                    session: Optional[str] = None, run: Optional[str] = None,
+                    at: Optional[datetime] = None) -> bool:
+        """Queue an action the operator credential took (D29); whether it was queued.
+        Nothing counts while ``time_count_actions`` is off, decided on this thread.
+
+        It acts for the registry's default person. *workspace_id*, *session*
+        and *run* (a run key) are what the route resolved; the project is the
+        first given, else the session's or the run's home. Never raises: a
+        route's own work never fails on time tracking.
+        """
+        try:
+            return self._note_action(kind, may_start=may_start, workspace_id=workspace_id,
+                                     session=session, run=run, at=at)
+        except Exception as exc:
+            logger.warning("platform_time_action_failed kind=%s session=%s error=%s", kind, session, exc)
+            return False
+
+    def _note_action(self, kind, *, may_start, workspace_id, session, run, at) -> bool:
+        # The switch is read on this component's thread (_decide_action): this
+        # runs on the event loop, for every keystroke frame.
+        person = self.registry.default_person
+        if not person:
+            return False
+        at = (at or self._now()).astimezone(timezone.utc)
+        with self._lock:
+            if kind == ACTION_TERMINAL:
+                seen_key = (person, session)
+                last = self._terminal_seen.get(seen_key)
+                if last is not None and timedelta(0) <= at - last < timedelta(seconds=TERMINAL_THROTTLE_SECONDS):
+                    return False
+                self._terminal_seen.pop(seen_key, None)
+                self._terminal_seen[seen_key] = at
+                while len(self._terminal_seen) > MAX_RECENT_KEYS:
+                    self._terminal_seen.popitem(last=False)
+            key = ("action", kind, next(_ACTION_SEQ))
+            self._pending[key] = _Action(person=person, kind=kind, at=at, may_start=may_start,
+                                         workspace_id=workspace_id, session=session, run=run)
+        self._wake.set()
+        return True
 
     # -- the hub's side --------------------------------------------------------
 
@@ -228,7 +302,9 @@ class ActivityConsumer:
         taken.sort(key=lambda item: item[1].at)
         return [self._decide(key, pending) for key, pending in taken]
 
-    def _decide(self, key: tuple, pending: _Pending) -> Decision:
+    def _decide(self, key: tuple, pending) -> Decision:
+        if isinstance(pending, _Action):
+            return self._decide_action(key, pending)
         base = dict(key=key, person=pending.person, at=pending.at)
         try:
             workspace_id, session, sessions, reason = self._resolve(pending)
@@ -268,6 +344,41 @@ class ActivityConsumer:
                     pending.person, workspace_id, result.outcome)
         return Decision(**base, workspace_id=workspace_id, refs=refs, runs=candidates,
                         result=result)
+
+    def _decide_action(self, key: tuple, action: _Action) -> Decision:
+        sessions = (action.session,) if action.session else ()
+        base = dict(key=key, person=action.person, at=action.at, sessions=sessions)
+        if not count_actions():
+            return Decision(**base, reason="time_count_actions is off")
+        try:
+            workspace_id = (action.workspace_id or projects.session_home(action.session)
+                            or _run_home(action.run))
+        except Exception as exc:
+            logger.warning("platform_time_action_unresolved kind=%s session=%s error=%s",
+                           action.kind, action.session, exc)
+            return Decision(**base, reason=f"the project could not be resolved: {exc}")
+        if not workspace_id:
+            logger.info("platform_time_action_skipped kind=%s session=%s run=%s reason=no project",
+                        action.kind, action.session, action.run)
+            return Decision(**base, reason="the action names no project")
+        candidates, refs = (), ()
+        if action.may_start:
+            try:
+                candidates, refs = _action_runs(action, workspace_id)
+            except Exception as exc:  # a run is a label, never a reason to skip time
+                logger.info("platform_time_action_runs_skipped kind=%s error=%s", action.kind, exc)
+        try:
+            result = self.tracker.note_activity(action.person, workspace_id, at=action.at,
+                                                runs=candidates, sessions=refs,
+                                                may_start=action.may_start)
+        except Exception as exc:
+            logger.warning("platform_time_action_failed person=%s workspace=%s error=%s",
+                           action.person, workspace_id, exc)
+            return Decision(**base, workspace_id=workspace_id, refs=refs, runs=candidates,
+                            reason=str(exc))
+        logger.info("platform_time_action kind=%s person=%s workspace=%s outcome=%s",
+                    action.kind, action.person, workspace_id, result.outcome)
+        return Decision(**base, workspace_id=workspace_id, refs=refs, runs=candidates, result=result)
 
     def _resolve(self, pending: _Pending) -> tuple:
         """``(workspace_id, session, sessions, None)``, or ``(None, None, sessions, reason)`` (D10)."""
@@ -382,6 +493,39 @@ class ActivityConsumer:
         return max(0.0, (self._next_sweep - self._now()).total_seconds())
 
 
+def _run_home(run_key: Optional[str]) -> Optional[str]:
+    home = projects.run_home(run_key) if run_key else None
+    return home["project_id"] if home else None
+
+
+def _action_runs(action: _Action, workspace_id: str) -> tuple:
+    """``(candidates, refs)`` an action names (D21, D30)."""
+    if action.session:
+        if projects.session_home(action.session) != workspace_id or _is_assistant(action.session):
+            return (), ()
+        return run_candidates((action.session,)), session_refs((action.session,))
+    if action.run:
+        # A task names its run by hand: through an alias or a slug spelling, and
+        # never a run of another project.
+        key = timetrack_runs.resolve_key(action.run)
+        if key is None or _run_home(key) != workspace_id:
+            return (), ()
+        facts = timetrack_runs.facts_for(_session_ref(key, ""))
+        return ((facts,), (facts.ref,)) if facts is not None else ((), ())
+    return (), ()
+
+
+def count_actions() -> bool:
+    """``time_count_actions``, read fresh; on when it cannot be read (D32)."""
+    try:
+        return bool(time_settings()["count_actions"].value)
+    except Exception as exc:
+        if str(exc) not in _SWEEP_WARNED:
+            _SWEEP_WARNED.add(str(exc))
+            logger.warning("platform_time_count_actions_unreadable error=%s (said once per error)", exc)
+        return True
+
+
 def _thread_of(record: dict) -> tuple:
     """A binding's thread, as its transport keys it."""
     return record.get("channel"), tuple(sorted((record.get("key") or {}).items()))
@@ -399,7 +543,8 @@ def _threads(bindings: dict, pending: _Pending, room_id: Callable[[str], Optiona
     the id *room_id* resolves it to. A thread is its root event, so an alias
     is resolved only when no ``!id`` binding matched or its root is the
     matched one; one that cannot be resolved for now is ``unresolved``, and
-    one that names no room matches nothing. A bare Matrix event id, from a
+    so is one that names no room on the matched root; on any other root it
+    matches nothing. A bare Matrix event id, from a
     connector started before the tag, names no thread: the candidates are the
     recording session's own Matrix threads.
     """
@@ -430,7 +575,12 @@ def _threads(bindings: dict, pending: _Pending, room_id: Callable[[str], Optiona
                     rooms[room] = room_id(room)
                 except ThreadError:
                     rooms[room] = _UNKNOWN
-            if rooms[room] is _UNKNOWN:
+            # A definitive miss on the matched root is unresolved too: that
+            # session's connector resolved the alias at connect and still tags
+            # the room id, so dropping it would credit the other binding.
+            # It cuts both ways: while that binding is kept, the thread credits
+            # nobody, even when the !id binding was the right one.
+            if rooms[room] is _UNKNOWN or (rooms[room] is None and event in roots):
                 unknown.append((session, event))
             elif rooms[room] is not None and thread_tag(rooms[room], event) == tag:
                 records.append(record)

@@ -59,6 +59,7 @@ from .connectors import ThreadConnectors, register_connectors
 from .ctl import segment_field
 from .thread_service import ThreadServices, register_services
 from .usage_live import UsageLive, register as register_usage
+from . import work_git
 from .config import (
     connector_path,
     list_connectors,
@@ -71,9 +72,11 @@ from .config import (
 from .detect import Detector
 from .ingress import Ingress
 from .reattach import reattach_all, startup_notice
-from .registry import ensure_sessions_dir
+from .registry import RegistryError, ensure_sessions_dir
 from .resume import ResumeError, ResumeRequest, resume_run
-from .runs import RunIndexError, forget, get_tracked, key_parts, list_tracked, run_key
+from .runs import (
+    RunIndexError, forget, forget_session, get_tracked, key_parts, list_tracked, run_key,
+)
 from .spawn import CapacityError, RunAlreadyLive, SpawnError, SpawnRequest, spawn_session
 from .store import StoreError, append_event, platform_dir
 from .timetrack_live import TimeTracking, register_tracking
@@ -89,7 +92,7 @@ from .workrepo import (
     resolve_run_dir,
     run_dirs,
 )
-from . import projects, assistant, containers, detect, mute, project_context
+from . import projects, assistant, containers, detect, grants, mute, project_context
 
 logger = logging.getLogger("lmer_platform.daemon")
 
@@ -102,6 +105,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Run and inspect the lmer orchestrator platform.",
     )
     sub = parser.add_subparsers(dest="command")
+    # Help-only flag for `--help` discoverability; main() intercepts `--container`
+    # before parse_args() so dotenv loading does not run host-side in container mode.
+    parser.add_argument(
+        "--container",
+        action="store_true",
+        help="Run the platform inside the core container image with platform + service addons",
+    )
     parser.add_argument("--workspace-id", default=os.environ.get("LMER_WORKSPACE_ID"),
                         help="Named project identity for new work (distinct from repository).")
 
@@ -117,6 +127,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="Serve the control plane (default)")
     add_bind_flags(run)
+    # Help-only flag for `--help` discoverability (main() intercepts `--container` first).
+    run.add_argument(
+        "--container",
+        action="store_true",
+        help="Run the platform inside the core container image with platform + service addons",
+    )
     run.add_argument(
         "--log-level", default="info",
         help="uvicorn log level (default: info)",
@@ -144,8 +160,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     adopt.add_argument("--note", help="Free-form note recorded with the entry")
 
-    forget_cmd = sub.add_parser("forget", help="Stop tracking a run")
-    forget_cmd.add_argument("run", help="<host>/<project>/<slug|uid>")
+    forget_cmd = sub.add_parser(
+        "forget",
+        help="Stop tracking a run and hide its dead sessions' cards",
+    )
+    forget_cmd.add_argument("run", nargs="?", help="<host>/<project>/<slug|uid>")
+    forget_cmd.add_argument(
+        "--session",
+        help="A session id instead of a run, for a card whose host and project "
+             "show as a dash (a session that never named a run)",
+    )
 
     setup_ui_cmd = sub.add_parser(
         "setup-ui", help="Fetch a pinned Node and build the control UI"
@@ -171,6 +195,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "resolved against this host's presets file",
     )
     spawn_cmd.add_argument("--harness", help="Harness name")
+    spawn_cmd.add_argument(
+        "--allow-unlisted-push", dest="allow_unlisted_push", action="store_true",
+        help="Start a push-delivering task even when LMER_PUSH_ALLOW_LIST / "
+             "taskdef push_allow does not cover the repository (#196)",
+    )
     spawn_cmd.add_argument(
         "--ports", type=int, default=0,
         help="Number of host ports to publish for the session",
@@ -305,7 +334,7 @@ def _print_status(payload: dict, as_json: bool) -> None:
     if mirror.get("last_error"):
         print(f"last error     : {mirror['last_error']}")
     print(f"runs           : {totals['runs']} "
-          f"({totals['live']} live, {totals['attention']} need you)")
+          f"({totals['live']} live, {totals['waiting']} need you)")
     counts = payload.get("counts") or {}
     if counts:
         breakdown = ", ".join(f"{state}={n}" for state, n in sorted(counts.items()))
@@ -391,6 +420,24 @@ def _watch_for_attention(config) -> Detector:
     return detector
 
 
+def _access_notice() -> str:
+    """Which host allow lists are set and what they still decide, once grants
+    are active; empty before (the lists then work as they always did)."""
+    if not grants.active():
+        return ""
+    rows = [row for row in grants.env_lists() if row["set"]]
+    if not rows:
+        return "👥 Grants decide who reaches the assistant (Platform settings → People and access)."
+    ignored = [row["name"] for row in rows if row["status"] == grants.ENV_IGNORED]
+    dm_only = [row["name"] for row in rows if row["status"] == grants.ENV_DM_ONLY]
+    parts = ["👥 Grants decide who reaches the assistant."]
+    if dm_only:
+        parts.append(f"{', '.join(dm_only)} now decide direct messages only.")
+    if ignored:
+        parts.append(f"{', '.join(ignored)} is ignored, except in the threads of runs launched from a shell.")
+    return " ".join(parts)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     # deferred: import cost — uvicorn (~85 ms) loads only for `platform run`
     import uvicorn
@@ -443,6 +490,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(notice, flush=True)
 
     projects.migrate()
+    access_notice = _access_notice()
+    if access_notice:
+        print(access_notice, flush=True)
+        logger.info("platform_access %s", access_notice)
 
     # Before the detector's first tick sweeps: the sweep's strict registry read
     # treats a missing sessions directory as a lost registry and removes
@@ -453,66 +504,89 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"⚠️  cannot create the session registry directory ({exc}); "
               "container sweeps will remove nothing until it exists.", flush=True)
 
-    # After the re-attach and before the server, in that order for both halves:
-    # a surviving assistant has to be re-attached first or this would see it as
-    # unmarked and the ensure would race the marking, and an assistant that is up
-    # before uvicorn accepts anything is one whose row is in the first fleet view
-    # the UI renders.
-    supervisor = _supervise_assistant(config)
-    # After the assistant, before the server: a digest spools whether or not one
-    # is running (:func:`lmer_platform.assistant.notify`), so this order is not
-    # about correctness — it is that the assistant's own row is in the fleet view
-    # the first tick baselines against, so its start is never itself an event.
-    detector = _watch_for_attention(config)
-    # Before the hub: its consumer has to be on the hub when the hub starts, or
-    # the first records it journals are nobody's activity.
-    tracking = _track_time(config)
-    hub = _subscribe_to_comms(tracking)
-    threads = _run_thread_connectors(config)
-    services = _serve_thread_requests()
-    usage = _collect_usage(config)
+    # Before the assistant: its own session clones a local work repo through
+    # this server (#726). Nothing starts for a hosted work repo.
+    work_git_server = _serve_local_work_repo(config)
 
-    app = create_app(config, secret, ingress=ingress)
-    uvicorn.run(
-        app,
-        host=config.bind_address,
-        port=config.bind_port,
-        log_level=args.log_level,
-        access_log=False,
-    )
-    # The server has stopped serving. A supervisor sitting in its backoff would
-    # otherwise start a container with nothing left to serve it — and the
-    # assistant is deliberately *not* stopped here: sessions outlive the daemon
-    # (spec R11), and ending one is ``assistant.stop``'s bookkeeping to do when an
-    # operator asks for it.
-    supervisor.stop()
-    # And withdrawn, in that order: a stopped supervisor left reachable would
-    # answer a re-arm for a daemon that is shutting down (it refuses, but the
-    # refusal is a detail of ``resume``), and in a process that runs this more than
-    # once — tests, an embedding caller — it would answer for the previous run.
-    register_supervisor(None)
-    # Nothing is left to read a digest the way nothing is left to serve, and a
-    # detector sitting in its interval would otherwise keep fetching a mirror for
-    # a daemon that has stopped.
-    detector.stop()
-    hub.stop()
-    register_hub(None)
-    # After the hub, which calls the consumer, and before the connectors, whose
-    # bindings the last decisions read.
-    tracking.stop()
-    register_tracking(None)
-    # Last, and after the hub: a connector still running would go on posting
-    # into a thread from a daemon that has stopped watching it, and the note it
-    # posts on the way out is the only thing that tells the thread so.
-    threads.stop()
-    register_connectors(None)
-    # The servicers hold nothing between requests, so this is only about not
-    # answering for a daemon that has stopped.
-    services.stop()
-    register_services(None)
-    usage.stop()
-    register_usage(None)
+    # A start or stop below that raises must not leave pushes running uncapped.
+    # A death no finally sees is left to the guard (work_git_guard).
+    try:
+        # After the re-attach and before the server, in that order for both halves:
+        # a surviving assistant has to be re-attached first or this would see it as
+        # unmarked and the ensure would race the marking, and an assistant that is up
+        # before uvicorn accepts anything is one whose row is in the first fleet view
+        # the UI renders.
+        supervisor = _supervise_assistant(config)
+        # After the assistant, before the server: a digest spools whether or not one
+        # is running (:func:`lmer_platform.assistant.notify`), so this order is not
+        # about correctness — it is that the assistant's own row is in the fleet view
+        # the first tick baselines against, so its start is never itself an event.
+        detector = _watch_for_attention(config)
+        # Before the hub: its consumer has to be on the hub when the hub starts, or
+        # the first records it journals are nobody's activity.
+        tracking = _track_time(config)
+        hub = _subscribe_to_comms(tracking)
+        threads = _run_thread_connectors(config)
+        services = _serve_thread_requests()
+        usage = _collect_usage(config)
+
+        app = create_app(config, secret, ingress=ingress)
+        uvicorn.run(
+            app,
+            host=config.bind_address,
+            port=config.bind_port,
+            log_level=args.log_level,
+            access_log=False,
+        )
+        # The server has stopped serving. A supervisor sitting in its backoff would
+        # otherwise start a container with nothing left to serve it — and the
+        # assistant is deliberately *not* stopped here: sessions outlive the daemon
+        # (spec R11), and ending one is ``assistant.stop``'s bookkeeping to do when an
+        # operator asks for it.
+        supervisor.stop()
+        # And withdrawn, in that order: a stopped supervisor left reachable would
+        # answer a re-arm for a daemon that is shutting down (it refuses, but the
+        # refusal is a detail of ``resume``), and in a process that runs this more than
+        # once — tests, an embedding caller — it would answer for the previous run.
+        register_supervisor(None)
+        # Nothing is left to read a digest the way nothing is left to serve, and a
+        # detector sitting in its interval would otherwise keep fetching a mirror for
+        # a daemon that has stopped.
+        detector.stop()
+        hub.stop()
+        register_hub(None)
+        # After the hub, which calls the consumer, and before the connectors, whose
+        # bindings the last decisions read.
+        tracking.stop()
+        register_tracking(None)
+        # Last, and after the hub: a connector still running would go on posting
+        # into a thread from a daemon that has stopped watching it, and the note it
+        # posts on the way out is the only thing that tells the thread so.
+        threads.stop()
+        register_connectors(None)
+        # The servicers hold nothing between requests, so this is only about not
+        # answering for a daemon that has stopped.
+        services.stop()
+        register_services(None)
+        usage.stop()
+        register_usage(None)
+    finally:
+        if work_git_server is not None:
+            work_git_server.stop()
     return 0
+
+
+def _serve_local_work_repo(config):
+    """Start the local work repo's git server (#726), or None. Never fatal: a
+    launch that needs it is refused with its own message instead."""
+    try:
+        server = work_git.serve(config)
+    except Exception as exc:  # the daemon serves hosted work and the UI without it
+        print(f"⚠️  local work repo not served ({exc}); sessions using it will be refused.", flush=True)
+        return None
+    if server is not None:
+        print(f"📦 Serving the local work repo {server.repo} to sessions on {server.path}", flush=True)
+    return server
 
 
 def _run_thread_connectors(config=None) -> ThreadConnectors:
@@ -729,7 +803,46 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_forget(key: str, result) -> int:
+    """One line per outcome. Exit 0 when anything changed, 1 when nothing did."""
+    if result.tracked:
+        print(f"✅ no longer tracking {key}")
+        return 0
+    if result.dismissed:
+        cards = "card" if result.dismissed == 1 else "cards"
+        print(f"✅ not tracked: {key}; dismissed {result.dismissed} crashed session {cards}")
+        return 0
+    print(f"not tracked: {key}", file=sys.stderr)
+    return 1
+
+
 def _cmd_forget(args: argparse.Namespace) -> int:
+    try:
+        return _forget(args)
+    except StoreError as exc:
+        # The index lock could not be taken, so nothing was recorded.
+        print(f"nothing forgotten: {exc}", file=sys.stderr)
+        return 1
+
+
+def _forget(args: argparse.Namespace) -> int:
+    if (args.run is None) == (args.session is None) or args.session == "":
+        print("name exactly one of: a run, or --session ID", file=sys.stderr)
+        return 2
+    if args.session is not None:
+        try:
+            result = forget_session(args.session)
+        except RegistryError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if result is None:
+            print(f"no session {args.session}", file=sys.stderr)
+            return 1
+        if not result.tracked and not result.dismissed:
+            # Recorded, but a live session stays visible until it dies.
+            print(f"session {args.session} is live; its card goes when it ends")
+            return 0
+        return _report_forget(f"session {args.session}", result)
     host, project, slug, uid = _run_ref_fields(args.run)
     # Echoed as the key the operator typed. These two lines used to compose
     # ``<host>/<project>/runs/<slug>``, which for a named run is a directory that
@@ -746,11 +859,7 @@ def _cmd_forget(args: argparse.Namespace) -> int:
         host, project, slug, uid, key = (
             entry.host, entry.project, entry.slug, entry.uid, entry.key
         )
-    if forget(host, project, slug, uid=uid):
-        print(f"✅ no longer tracking {key}")
-        return 0
-    print(f"not tracked: {key}", file=sys.stderr)
-    return 1
+    return _report_forget(key, forget(host, project, slug, uid=uid))
 
 
 def _cmd_spawn(args: argparse.Namespace) -> int:
@@ -763,6 +872,7 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
         agents=args.agents,
         harness=args.harness,
         ports=args.ports,
+        allow_unlisted_push=args.allow_unlisted_push,
     )
     try:
         result = spawn_session(config, request)
@@ -915,10 +1025,27 @@ def _load_env_files() -> None:
         logger.debug("platform_env_files_loaded vars=%d", len(loaded))
 
 
+def _container_mode_requested(argv: list[str]) -> bool:
+    """Return True when ``--container`` appears before any ``--`` separator."""
+    for token in argv:
+        if token == "--":
+            return False
+        if token == "--container":
+            return True
+    return False
+
+
 def main(argv: Optional[list] = None) -> int:
+    raw_argv = list(argv if argv is not None else sys.argv[1:])
+    if _container_mode_requested(raw_argv):
+        # deferred: import cost — only --container needs lmer_cli.addons and lmer_cli.build
+        from . import container_run
+
+        return container_run.main(raw_argv, host_env=dict(os.environ))
+
     _load_env_files()
     parser = build_arg_parser()
-    args = parser.parse_args(argv if argv is not None else sys.argv[1:])
+    args = parser.parse_args(raw_argv)
     command = args.command or "run"
     if command == "run" and not hasattr(args, "log_level"):
         # `lmer platform` with no subcommand: fill in run's defaults.

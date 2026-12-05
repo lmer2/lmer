@@ -106,6 +106,18 @@ export function stopTime({ project } = {}) {
   return request('api/time/stop', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ project }) })
 }
 
+// Hold the running entry while away from lmer (#753); with nothing running, start one held.
+export function holdTime({ note, minutes, project, client, title, fields } = {}) {
+  return request('api/time/away', {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify({ note, minutes, project, client, title, fields }),
+  })
+}
+
+// Back: the hold ends and the entry carries on.
+export function releaseHold({ project } = {}) {
+  return request('api/time/away', { method: 'DELETE', headers: jsonHeaders, body: JSON.stringify({ project }) })
+}
+
 // `base` is what the form loaded: a value still equal to it was not edited (D24).
 export function updateTime(changes, base) {
   return request('api/time/current', {
@@ -125,10 +137,6 @@ export function fetchTimeSettings() {
   return request('api/time/settings')
 }
 
-export function addTimePerson(person) {
-  return request('api/time/people', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(person) })
-}
-
 // A list given replaces the stored one; `add` is ['slack:U…'] moved from whoever had it.
 export function updateTimePerson(key, changes) {
   return request(`api/time/people/${encodeURIComponent(key)}`, {
@@ -136,8 +144,79 @@ export function updateTimePerson(key, changes) {
   })
 }
 
-export function removeTimePerson(key) {
-  return request(`api/time/people/${encodeURIComponent(key)}`, { method: 'DELETE' })
+// People and grants (#754). Every write answers the whole access view:
+// `{projects_mode, grants_active, people, grants, env_lists, people_problems}`.
+export function fetchAccess() {
+  return request('api/access')
+}
+
+// The account the transport confirms for a Slack handle or id, or an MXID.
+export function lookupAccount(transport, query) {
+  return request('api/people/lookup', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ transport, query }) })
+}
+
+export function addPerson(person) {
+  return request('api/people', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(person) })
+}
+
+export function updatePerson(key, changes) {
+  return request(`api/people/${encodeURIComponent(key)}`, {
+    method: 'PATCH', headers: jsonHeaders, body: JSON.stringify(changes),
+  })
+}
+
+export function removePerson(key) {
+  return request(`api/people/${encodeURIComponent(key)}`, { method: 'DELETE' })
+}
+
+// A person's one-time code for the host unlock (#754 slice 4). beginTotp answers
+// `{enrollment: {secret, uri, digits, period, expires_in}}`; confirming saves the
+// secret once a code from it checks out, and answers the access view.
+export function beginTotp(key) {
+  return request(`api/people/${encodeURIComponent(key)}/totp`, { method: 'POST', headers: jsonHeaders, body: '{}' })
+}
+
+export function confirmTotp(key, code) {
+  return request(`api/people/${encodeURIComponent(key)}/totp`, {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify({ code }),
+  })
+}
+
+export function removeTotp(key) {
+  return request(`api/people/${encodeURIComponent(key)}/totp`, { method: 'DELETE' })
+}
+
+// Clears a wrong-code stop on a person's host codes; answers the access view.
+export function clearHostStop(key) {
+  return request(`api/people/${encodeURIComponent(key)}/host-stop`, { method: 'DELETE' })
+}
+
+// A person's run limits (#764): `{per_channel, total}`, each a whole number or
+// null for no limit. Answers the access view.
+export function setPersonLimits(key, limits) {
+  return request(`api/people/${encodeURIComponent(key)}/limits`, {
+    method: 'PUT', headers: jsonHeaders, body: JSON.stringify(limits),
+  })
+}
+
+// Unlocks, locks, lapses, wrong codes, stops and clears, newest first: `{rows: [...]}`.
+export function fetchAccessAudit() {
+  return request('api/access/audit')
+}
+
+// place is 'any' or 'channel'; a channel is an id, #name, link or Matrix room.
+export function addGrant(grant) {
+  return request('api/grants', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(grant) })
+}
+
+export function updateGrant(id, scopes) {
+  return request(`api/grants/${encodeURIComponent(id)}`, {
+    method: 'PATCH', headers: jsonHeaders, body: JSON.stringify({ scopes }),
+  })
+}
+
+export function removeGrant(id) {
+  return request(`api/grants/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
 // null clears a key so the default (or an export) shows through.
@@ -165,6 +244,42 @@ export function fetchPlatformSettings() {
 
 export function setPlatformSettings(changes) {
   return request('api/settings', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(changes) })
+}
+
+export function fetchHarnessAuth() {
+  return request('api/harness-auth')
+}
+
+export function startHarnessAuth(harness, { mode } = {}) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/start`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(mode ? { mode } : {}),
+  })
+}
+
+export function fetchHarnessAuthFlow(harness, flowId) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/flows/${encodeURIComponent(flowId)}`)
+}
+
+export function submitHarnessAuthCode(harness, flowId, code) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/flows/${encodeURIComponent(flowId)}/code`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ code }),
+  })
+}
+
+export function cancelHarnessAuthFlow(harness, flowId) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/flows/${encodeURIComponent(flowId)}`, {
+    method: 'DELETE',
+  })
+}
+
+export function logoutHarnessAuth(harness) {
+  return request(`api/harness-auth/${encodeURIComponent(harness)}/logout`, {
+    method: 'POST',
+  })
 }
 
 export function fetchConversationRequests(workspaceId) {
@@ -227,7 +342,20 @@ export function adoptRun(run) {
   })
 }
 
+// A row with no run identity (the daemon's dash in host and project, as
+// muteRun below reads it) is a session no run key reaches, so it is forgotten
+// by its session id (issue 631). Everything else goes by its run key, which
+// also dismisses a crashed card for a run this orchestrator never tracked.
 export function forgetRun(run) {
+  const named = [run.host, run.project].every((field) => field && field !== '\u2014')
+  const session = run.session?.id
+  if (session && !named) {
+    return request(`api/sessions/${encodeURIComponent(session)}/forget`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ workspace_id: run.workspace_id }),
+    })
+  }
   return request('api/runs/forget', {
     method: 'POST',
     headers: jsonHeaders,
@@ -679,6 +807,43 @@ export function sessionUploadUrl(sessionId, name) {
   return `api/sessions/${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(name)}`
 }
 
+// --- documents a session offers (issue 702) ----------------------------------
+
+// The run's strip: `{documents, hidden, hidden_count}`, merged across the run's
+// sessions by the daemon. Each row names the session whose store holds it.
+export function fetchSessionDocuments(sessionId) {
+  return request(`api/sessions/${encodeURIComponent(sessionId)}/documents`)
+}
+
+export function sessionDocumentUrl(sessionId, name) {
+  return `api/sessions/${encodeURIComponent(sessionId)}/documents/${encodeURIComponent(name)}`
+}
+
+// `{seen: version}`, `{hidden: version}` or `{hidden: null}` (show again).
+export function markSessionDocument(sessionId, name, marks) {
+  return request(`${sessionDocumentUrl(sessionId, name)}/marks`, {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify(marks),
+  })
+}
+
+// A document's or an upload's bytes, with the type the daemon read off them.
+// Never inserted as markup: the viewer decides what to do with each type.
+export async function readFileAt(url) {
+  const response = await fetch(url, { credentials: 'same-origin' })
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`
+    try {
+      detail = (await response.json()).detail || detail
+    } catch {
+      // A non-JSON error body: the status says enough.
+    }
+    const error = new Error(detail)
+    error.status = response.status
+    throw error
+  }
+  return { type: response.headers.get('content-type') || '', bytes: await response.arrayBuffer() }
+}
+
 // --- one session's ask channel -------------------------------------------------
 
 // The live counterpart of answerRun. That one respawns a run that stopped on a
@@ -789,6 +954,25 @@ export function startAssistant(workspaceId) {
 // and `startAssistant` is what brings one back when it is not.
 export function stopAssistant(workspaceId) {
   return request(workspacePath('api/assistant/stop', workspaceId), { method: 'POST' })
+}
+
+// The operator task list: what Ratchet filed for the operator, and the two things
+// the operator does with an item. Both spool a digest to Ratchet; a clear also
+// removes the item.
+export function fetchOperatorTasks(workspaceId) {
+  return request(workspacePath('api/assistant/tasks', workspaceId))
+}
+
+export function clearOperatorTask(taskId, note, workspaceId) {
+  return request(workspacePath(`api/assistant/tasks/${encodeURIComponent(taskId)}/clear`, workspaceId), {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify(note ? { note } : {}),
+  })
+}
+
+export function noteOperatorTask(taskId, note, workspaceId) {
+  return request(workspacePath(`api/assistant/tasks/${encodeURIComponent(taskId)}/note`, workspaceId), {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify({ note }),
+  })
 }
 
 // Replacing the incarnation with a fresh context window — one call rather than a

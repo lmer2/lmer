@@ -305,5 +305,6 @@ class TestTheEvidenceAChildLeaves:
         assert float(bounds["CONNECTOR_FIXTURE_DRAIN"]) == timing.CHILD_DRAIN
         assert float(bounds["CONNECTOR_FIXTURE_SETTLE"]) == timing.SETTLE
         assert float(bounds["LMER_COMMS_CONNECT_BUDGET"]) == timing.CHILD_CONNECT
+        assert float(bounds["LMER_CONNECTOR_HANDOFF_SECONDS"]) == timing.CHILD_HANDOFF
         # Children consume resolved budgets, not the scale factor.
         assert timing.WAIT_SCALE_ENV not in bounds

@@ -89,14 +89,21 @@ class _ContendedRLock:
     def __init__(self, contended):
         self._lock, self._contended = threading.RLock(), contended
 
+    def acquire(self, blocking=True, timeout=-1):
+        if self._lock.acquire(blocking=False):
+            return True
+        self._contended.set()
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self):
+        self._lock.release()
+
     def __enter__(self):
-        if not self._lock.acquire(blocking=False):
-            self._contended.set()
-            self._lock.acquire()
+        self.acquire()
         return self
 
     def __exit__(self, *exc):
-        self._lock.release()
+        self.release()
 
 
 def test_ensure_running_and_a_project_operation_cannot_deadlock(fleet, monkeypatch):

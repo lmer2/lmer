@@ -232,7 +232,7 @@ def _row(*, stage: str, origin: str, id: Optional[str], person: str, project: Op
          problems: Iterable = (), sync: Optional[dict] = None, mode: Optional[str] = None,
          outbox: Optional[dict] = None, kept: Optional[str] = None,
          sessions: Iterable = (), issues: Iterable = (), identity: Optional[dict] = None,
-         title_source: Optional[str] = None) -> dict:
+         title_source: Optional[str] = None, away: Iterable = ()) -> dict:
     known = names.get(project) if project else None
     definition = handlers.get(handler) if handler else None
     fields = dict(fields or {})
@@ -271,6 +271,7 @@ def _row(*, stage: str, origin: str, id: Optional[str], person: str, project: Op
         "kept": kept,
         "sessions": [dict(item) for item in sessions],
         "issues": list(issues),
+        "away": [dict(item) for item in away],
         "identity": identity,
         "title_source": title_source,
         "unassigned": _unassigned(definition, fields),
@@ -288,6 +289,11 @@ def _unassigned(definition: Optional[HandlerDefinition], fields: dict) -> list:
 
 def _session_items(entry) -> list:
     return [ref.to_dict() for ref in entry.sessions]
+
+
+def _away_items(entry) -> list:
+    """The entry's held spans (#753 D31); an open one, on the running row, has no ``end``."""
+    return [span.to_dict() for span in entry.away]
 
 
 def _as_yaml(values: dict) -> str:
@@ -316,6 +322,9 @@ def _live_rows(tracker, person: str, handlers: dict, names: dict, *, skip_ids: s
             mode=running["mode"], raw=_as_yaml(running), sessions=running.get("sessions") or (),
             issues=running.get("issues") or (), identity=running.get("identity"),
             title_source=running.get("title_source"),
+            away=[*(running.get("away") or ()),
+                  *([{"start": running["hold"]["start"], "end": None, "note": running["hold"]["note"]}]
+                    if running.get("hold") else [])],
         ))
     for item in timesheet_store.pending():
         entry, problems = parse_entry(item.entry_yaml, path=item.path)
@@ -328,7 +337,7 @@ def _live_rows(tracker, person: str, handlers: dict, names: dict, *, skip_ids: s
             end=entry.end, duration=entry.duration,
             trigger={"start": entry.trigger.start, "stop": entry.trigger.stop},
             source=entry.source, raw=item.entry_yaml, path=item.path, problems=problems,
-            sessions=_session_items(entry), issues=entry.issues,
+            sessions=_session_items(entry), issues=entry.issues, away=_away_items(entry),
             outbox={"seq": item.seq, "state": item.state, "attempts": item.attempts,
                     "last_error": item.last_error, "enqueued_at": item.enqueued_at,
                     "last_attempt_at": item.last_attempt_at},
@@ -342,7 +351,7 @@ def _live_rows(tracker, person: str, handlers: dict, names: dict, *, skip_ids: s
             end=parse_timestamp(item["end"]), duration=item["duration"], trigger=item["trigger"],
             source="lmer", raw=_as_yaml(item), kept=item["reason"],
             sessions=item.get("sessions") or (), issues=item.get("issues") or (),
-            identity=item.get("identity"),
+            identity=item.get("identity"), away=item.get("away") or (),
         ))
     return rows
 
@@ -475,7 +484,7 @@ def _file_row(path: str, raw: bytes, origin: str, handlers: dict, ledgers: _Ledg
         end=entry.end, duration=entry.duration,
         trigger={"start": entry.trigger.start, "stop": entry.trigger.stop},
         source=entry.source, raw=text, path=path, problems=problems, sync=sync,
-        sessions=_session_items(entry), issues=entry.issues,
+        sessions=_session_items(entry), issues=entry.issues, away=_away_items(entry),
     )
 
 

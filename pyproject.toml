@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lmer"
-version = "0.14.0"
+version = "0.15.0"
 description = "Containerized harness for running Claude Code against external repositories"
 requires-python = ">=3.12"
 readme = "README.md"
@@ -100,7 +100,7 @@ dev = [
 ]
 
 [project.scripts]
-lmer = "lmer_cli.cli:main"
+lmer = "lmer_cli.main:main"
 lmer-supervisor = "lmer_cli.supervisor:main"
 lmer-pipe = "lmer_cli.pipe:main"
 lmer-ctl = "lmer_platform.ctl:main"
@@ -109,6 +109,7 @@ lmer-ctl = "lmer_platform.ctl:main"
 # rather than a failed install of lmer (see the extra's own note).
 lmer-matrix-bridge = "matrix_bridge.cli:main"
 gitlab-review = "gitlab_reviewer.cli:main"
+gitlab-pipeline = "lmer_cli.gitlab_pipeline:main"
 lmer-slack = "slack_chat.cli:main"
 lmer-slack-listener = "slack_chat.listener:main"
 lmer-slack-connector = "slack_chat.connector:main"
@@ -121,6 +122,10 @@ lmer-release-guard = "lmer_cli.release_guard:main"
 github-review = "github_reviewer.cli:main"
 work = "work_repo.cli:main"
 lmer-schema = "lmer_schema.cli:main"
+gate-check = "lmer_cli.gate_cli:check_main"
+gate-commit = "lmer_cli.gate_cli:commit_main"
+gate-push = "lmer_cli.gate_cli:push_main"
+gate-checkpoint = "lmer_cli.gate_cli:checkpoint_main"
 
 [project.urls]
 Homepage = "https://github.com/lmer2/lmer"

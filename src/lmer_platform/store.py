@@ -65,13 +65,42 @@ That leaves this module three narrow responsibilities:
 
   The lock is per resolved path and lives here rather than at the call sites,
   because the invariant belongs to the file: patching the two routes that
-  collide today would leave the next writer of the same snapshot unprotected. An
-  in-process :class:`threading.RLock` is enough while the daemon is the only
-  writer, and it is the one place to put an ``flock`` if the ctl CLI ever writes
-  a snapshot directly rather than through the API. Session registry entries need
-  none of it — each is written only by the session it describes, which is exactly
-  why they are separate files rather than keys in one shared file — but they pay
-  nothing for having it.
+  collide today would leave the next writer of the same snapshot unprotected.
+
+  **One process is not the only writer either.** Host-local commands such as
+  ``lmer platform forget`` change ``runs.json`` in their own process, beside a
+  running daemon (#631 review on !485). An in-process lock cannot see them: two
+  processes each read the index, change a different key and write the whole
+  file back, and the earlier one's change is gone, so a card it dismissed comes
+  back. So the lock is two layers: the :class:`threading.RLock` orders this
+  process's threads, and an exclusive ``flock`` on a lock file
+  (:func:`lock_path`) orders processes. The lock file is not the snapshot,
+  because the snapshot is replaced by ``rename`` on every write, so a lock on its
+  inode would be a lock on a file that is about to stop being the snapshot. The
+  ``flock`` is taken once per thread, under that thread's RLock, *before* the
+  caller's read, and released when the outermost block exits, so nested
+  ``mutating``/``write_json`` calls stay re-entrant.
+
+  **Where the lock file lives does not depend on whether the snapshot's
+  directory exists.** A snapshot under the platform root locks
+  ``<root>/.locks/<its relative path>.lock``, a tree of its own. A lock beside
+  the snapshot could not be taken while the snapshot's directory was missing,
+  and a writer that went ahead unlocked would read an empty index, let another
+  process create the directory and commit, then publish its stale read over
+  that commit (the second !485 review). The ``.locks`` tree is created as
+  needed, but the snapshot's own directory never is, so a missing ``sessions/``
+  still fails closed (#693). A path outside the platform root keeps its lock
+  beside it, creating that directory, since no such rule applies there.
+
+  **No lock means no write.** If the lock file cannot be opened, or the
+  filesystem has no ``flock``, the change is refused with :class:`StoreError`.
+  A warning would not make the change durable: a dismissal or an adopt that
+  reports success and is then overwritten is the bug this lock exists to close.
+  The one exception is opt-in, ``mutating(path, unserialised_ok=True)``, for a
+  snapshot that is a reconstructible cache. The work-repo mirror's state is the
+  only one, and its loss costs a re-fetch, the trade
+  ``platform_mirror_lock_unsupported`` in :mod:`lmer_platform.workrepo` already
+  makes.
 
 Writes are loud and reads are quiet, on purpose. A failed write means state the
 operator believes was recorded was not (the queue is the one thing in here that
@@ -82,6 +111,7 @@ unusable, which must not take the daemon down with it.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -102,7 +132,8 @@ __all__ = [
     "STATE_DIR_MODE", "utc_now_iso", "TS_FORMAT", "age_seconds", "clamp_text",
     "platform_dir", "sessions_dir", "logs_dir", "snapshot_path", "events_path",
     "ensure_state_dir", "path_component",
-    "read_json", "write_json", "mutating", "append_event", "read_events",
+    "read_json", "write_json", "mutating", "lock_path", "append_event",
+    "read_events",
 ]
 
 PLATFORM_DIRNAME = "platform"
@@ -149,6 +180,99 @@ _LOCKS: dict = {}
 _LOCKS_GUARD = threading.Lock()
 
 
+#: The ``flock`` this process holds per snapshot, as ``key -> [fd, depth]``.
+#: Read and written only by the thread that holds that key's RLock, so it needs
+#: no guard of its own.
+_HELD: dict = {}
+
+
+#: The directory under the platform root that holds every lock file.
+LOCKS_DIRNAME = ".locks"
+
+
+def lock_path(path: Path) -> Path:
+    """The file whose ``flock`` orders writers of *path* across processes.
+
+    Under the platform root, ``<root>/.locks/<relative path>.lock``, so it can be
+    taken while the snapshot's own directory is missing (module docstring).
+    Elsewhere, ``.<name>.lock`` beside *path*. Neither ends in ``.json``, so no
+    listing that globs ``*.json`` takes it for state.
+    """
+    root = platform_dir()
+    try:
+        relative = path.resolve().relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return path.with_name(f".{path.name}.lock")
+    return root / LOCKS_DIRNAME / relative.parent / f"{relative.name}.lock"
+
+
+def _lock_key(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except (OSError, RuntimeError):
+        return str(path)
+
+
+def _open_process_lock(path: Path, unserialised_ok: bool) -> Optional[int]:
+    """Open and exclusively ``flock`` *path*'s lock file; its fd.
+
+    When that cannot be done, raises :class:`StoreError`, or returns ``None`` if
+    the caller said its snapshot may be written unserialised (module docstring).
+    """
+    sidecar = lock_path(path)
+    try:
+        ensure_state_dir(sidecar.parent)
+        fd = os.open(sidecar, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, SNAPSHOT_FILE_MODE)
+    except OSError as exc:
+        return _no_process_lock(path, sidecar, exc, unserialised_ok, "unusable")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError as exc:
+        os.close(fd)
+        return _no_process_lock(path, sidecar, exc, unserialised_ok, "unsupported")
+    return fd
+
+
+def _no_process_lock(path, sidecar, exc, unserialised_ok, why) -> None:
+    if not unserialised_ok:
+        logger.error(
+            "platform_store_lock_%s path=%s error=%s — refusing the change, "
+            "which could otherwise be lost to a concurrent writer", why, sidecar, exc,
+        )
+        raise StoreError(f"cannot lock {path.name} ({exc})")
+    logger.warning(
+        "platform_store_lock_%s path=%s error=%s — writing this reconstructible "
+        "snapshot without the cross-process lock", why, sidecar, exc,
+    )
+    return None
+
+
+@contextlib.contextmanager
+def _serialized(path: Path, unserialised_ok: bool = False):
+    """Hold *path*'s thread lock and, outermost on this thread, its ``flock``.
+
+    A nested call reuses the outer one's lock, *unserialised_ok* included.
+    """
+    with _lock_for(path):
+        key = _lock_key(path)
+        held = _HELD.get(key)
+        if held is None:
+            held = [_open_process_lock(path, unserialised_ok), 0]
+            _HELD[key] = held
+        held[1] += 1
+        try:
+            yield
+        finally:
+            held[1] -= 1
+            if held[1] == 0:
+                del _HELD[key]
+                if held[0] is not None:
+                    try:
+                        fcntl.flock(held[0], fcntl.LOCK_UN)
+                    finally:
+                        os.close(held[0])
+
+
 def _lock_for(path: Path) -> threading.RLock:
     """The lock serializing changes to *path*.
 
@@ -176,7 +300,7 @@ def _lock_for(path: Path) -> threading.RLock:
 
 
 @contextlib.contextmanager
-def mutating(path: Path):
+def mutating(path: Path, *, unserialised_ok: bool = False):
     """Serialize a read-modify-write of the snapshot at *path*.
 
     The supported way to change a snapshot in place::
@@ -195,8 +319,14 @@ def mutating(path: Path):
     A body that raises leaves the file as it was and releases the lock, which is
     the same outcome as never having entered — nothing is written until the
     caller's :func:`write_json` runs.
+
+    Serializes across processes too, not only across this process's threads
+    (module docstring): a host-local CLI writing a snapshot beside the daemon
+    takes the same ``flock``, before the body's read. Raises
+    :class:`StoreError` when that lock cannot be taken, unless
+    *unserialised_ok* says the snapshot is a reconstructible cache.
     """
-    with _lock_for(path):
+    with _serialized(path, unserialised_ok):
         yield
 
 
@@ -517,7 +647,7 @@ def write_json(path: Path, payload: dict) -> None:
     # write must not land in the middle of another thread's read-modify-write,
     # which is the whole failure a per-write rename never addressed. Inside a
     # ``mutating`` block on this thread it is already held and this is free.
-    with _lock_for(path):
+    with _serialized(path):
         try:
             ensure_state_dir(path.parent)
             _create_owner_only(tmp)

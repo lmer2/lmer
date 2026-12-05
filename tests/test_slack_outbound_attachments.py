@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lmer_cli import connector_lifecycle, thread_access, thread_posts
+from lmer_cli import comms, connector_lifecycle, thread_access, thread_posts
 from lmer_cli.connector_delivery import RecoveryRequired
 from lmer_cli.connector_recovery import Recovery
 from lmer_cli.thread_access import (
@@ -237,7 +237,7 @@ class TestConnector:
         assert [shared[0] for shared in rig.slack.shared] == ["F0001"]
 
 
-class TestSpeakerTag:
+class TestSpeakerLine:
     """A withheld note is a post of its own, so it names the session (#574)."""
 
     @pytest.fixture
@@ -246,13 +246,13 @@ class TestSpeakerTag:
         monkeypatch.setattr(connector_lifecycle, "resolve_speaker", lambda session, **kwargs: current["label"])
         return current
 
-    def test_a_file_withheld_before_upload_is_tagged(self, rig, store, speaker):
+    def test_a_file_withheld_before_upload_is_signed(self, rig, store, speaker):
         rig.agent("message", "see", attachments=[_item("shot.png", "image/png")])
         rig.connector._outbound_once()
-        assert _texts(rig) == ["[run-a] see\n📎 `shot.png`",
-                               f"[run-a] 📎 `shot.png` withheld: {thread_access.WITHHELD_UNREADABLE}"]
+        assert _texts(rig) == ["see\n📎 `shot.png`\nSent by run-a",
+                               f"📎 `shot.png` withheld: {thread_access.WITHHELD_UNREADABLE}\nSent by run-a"]
 
-    def test_a_refused_share_keeps_the_tag_it_committed_to_across_a_retry(self, rig, store, speaker, monkeypatch):
+    def test_a_refused_share_keeps_the_line_it_committed_to_across_a_retry(self, rig, store, speaker, monkeypatch):
         """Delivery refuses changed content on a retry, so a run titled between a
         failed note and its retry re-sends the note as first rendered."""
         monkeypatch.setattr(connector_lifecycle, "SPEAKER_REFRESH_SECONDS", 0.0)
@@ -271,10 +271,29 @@ class TestSpeakerTag:
         note_fails["value"] = rig.slack.fail_post = False
         rig.connector._outbound_once()
         assert _texts(rig) == [
-            "[run-a] results\n📎 `data.csv`",
-            "[run-a] 📎 `data.csv` withheld: Slack refused the upload (restricted_action)",
+            "results\n📎 `data.csv`\nSent by run-a",
+            "📎 `data.csv` withheld: Slack refused the upload (restricted_action)\nSent by run-a",
         ]
         assert rig.connector._state.data["pending"] is None, "the record finished"
+
+    @pytest.mark.parametrize("refused_share", [False, True], ids=["before-upload", "refused-share"])
+    def test_a_relayed_records_withheld_note_names_nobody(self, rig, store, speaker, refused_share):
+        """The note is about the relayed record's file, so it is signed as the
+        record is: by nobody here."""
+        if refused_share:
+            (store / "data.csv").write_bytes(b"a,b\n")
+
+            def refuse(*args, **kwargs):
+                raise SlackError("Slack API error: restricted_action", code="restricted_action")
+
+            rig.slack.complete_upload = refuse
+        rig.log.append(kind="message", text="see", source=comms.Source(comms.CHANNEL_UBER),
+                       attachments=[_item("data.csv")])
+        rig.connector._outbound_once()
+        notes = [text for text in _texts(rig) if "withheld" in text]
+        assert len(notes) == 1 and notes[0].startswith("📎 `data.csv` withheld: ")
+        assert not any("Sent by" in text for text in _texts(rig))
+        assert bool(rig.slack.uploads) == refused_share
 
 
 class TestPostThread:
@@ -307,8 +326,9 @@ class TestPostThread:
         self._post(slack, store, [_item("a.png", "image/png"), _item("b.csv")], poster=poster)
         texts = [text for _c, _t, text in slack.posted]
         assert texts[1] == (
-            f"[run] 📎 `a.png` withheld: {thread_access.WITHHELD_CREDENTIAL}\n"
-            "📎 `b.csv` withheld: the Slack app lacks the files:write scope"
+            f"📎 `a.png` withheld: {thread_access.WITHHELD_CREDENTIAL}\n"
+            "📎 `b.csv` withheld: the Slack app lacks the files:write scope\n"
+            "Sent by run"
         )
         note_ts = f"{1700000000 + 1}.000100"
         assert thread_posts.lookup("C0123ABCDEF", note_ts) == poster
@@ -370,8 +390,8 @@ class TestMrkdwnSafeNames:
         )
         texts = [text for _c, _t, text in slack.posted]
         assert texts == [
-            f"[run] have a look\n📎 {self.SHOWN}",
-            f"[run] 📎 {self.SHOWN} withheld: {thread_access.WITHHELD_UNREADABLE}",
+            f"have a look\n📎 {self.SHOWN}\nSent by run",
+            f"📎 {self.SHOWN} withheld: {thread_access.WITHHELD_UNREADABLE}\nSent by run",
         ]
         assert result["posted"]["withheld"] == [
             {"name": self.NAME, "reason": thread_access.WITHHELD_UNREADABLE},
@@ -390,7 +410,8 @@ class TestMrkdwnSafeNames:
             ref=thread_access.parse_thread(MATRIX_LINK),
         )
         notes = [text for text, msgtype in matrix.sent if msgtype == "m.notice"]
-        assert len(notes) == 1 and notes[0].startswith(f"[run] 📎 {self.NAME} withheld: ")
+        assert len(notes) == 1 and notes[0].startswith(f"📎 {self.NAME} withheld: ")
+        assert notes[0].endswith("\nSent by run")
 
 
 class TestSharedRules:

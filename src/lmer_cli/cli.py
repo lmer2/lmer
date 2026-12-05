@@ -4,7 +4,7 @@ LMER CLI main entry point.
 This module implements the command-line interface for lmerpy, which orchestrates
 running containerized development environments. It handles:
 - Argument parsing for repository URLs, branches, and execution modes
-- Container runtime detection (Docker/Podman)
+- Container runtime detection (Podman)
 - Volume mount configuration for workspaces, repos, and user configs
 - SSH agent forwarding for authenticated git operations
 - Command execution within containers
@@ -34,13 +34,14 @@ from work_repo import session_record
 from work_repo.run_state import derive_slug
 from work_repo.utils import classify_target, is_secret_env_name, repository_of, strip_url_credentials
 
-from . import resolve
+from . import local_work_repo, resolve
 from .clone_cache import (
     CACHE_ERROR,
     CACHE_FILE_ABSENT,
     read_cached_repo_file_status,
 )
 from .container import sources as container_sources
+from .container.clone_and_exec import exec_command_argv
 from .container_home import ensure_container_home
 from .env_sources import (
     DEFAULT_SOURCES_ENV,
@@ -52,6 +53,7 @@ from .mounts import (
     CONTAINER_CLONE_CACHE_DIR,
     CONTAINER_GPG_AGENT_SOCKET_PATH,
     CONTAINER_RELEASE_SIGNING_KEY_PATH,
+    CONTAINER_TMP_DIR,
     MOUNT_LINKS_ENV,
     DirMountSpec,
     FileMountSpec,
@@ -70,18 +72,47 @@ from .mounts import (
     build_host_repo_ro_mount,
     build_host_uv_cache_mount,
     build_lmer_docs_mount,
+    build_tmpfs_tmp_mount,
     build_user_harness_mounts,
     build_user_mounts,
     build_workspace_mount,
     container_gpg_pubring_path,
     plan_credential_mounts,
+    resolve_host_credential_file,
     resolve_gpg_extra_socket,
     resolve_gpg_pubring,
     build_service_mode_mounts,
     resolve_host_clone_cache_dir,
     resolve_host_uv_cache_dir,
 )
-from .build import DEFAULT_IMAGE, checkout_commit, ensure_image, build_image, resolve_image_tag
+from .addons import (
+    ADDONS,
+    ADDONS_CONTAINERFILE,
+    ADDON_PULL_ENV,
+    ADDON_PULL_POLICIES,
+    ADDONS_ENV,
+    NO_ADDONS_ENV,
+    UnknownAddonError,
+    build_addon_mounts,
+    build_addons,
+    ensure_addons,
+    parse_addon_list,
+    resolve_addon_pull_policy,
+    resolve_addons,
+)
+from .build import (
+    DEFAULT_IMAGE,
+    DEFAULT_VARIANT,
+    IMAGE_VARIANTS,
+    SESSION_IMAGE_VARIANTS,
+    VARIANT_ENV,
+    UnknownVariantError,
+    build_image,
+    checkout_commit,
+    ensure_image,
+    resolve_image_tag,
+    resolve_variant,
+)
 from .keep_id import image_id as remap_image_id, record_remap, remap_recorded
 from .harness import (
     CODEX_SEED_ERROR_ENV,
@@ -133,6 +164,7 @@ from .presets import (
     select_preset_name,
     task_preset_env_name,
 )
+from .push_allow import PUSH_ALLOW_WARNING_ENV, check_spawn_push_allow
 from .container_follow import (
     create as create_container,
     follow as follow_container,
@@ -155,6 +187,7 @@ from .runtime import (
     env_file_disagreements,
     gpu_grant_plan,
     gpu_remediation,
+    INSTALL_MODE_ENV,
     engine_is_rootless,
     is_root_container_user,
     keep_id_applies,
@@ -163,6 +196,7 @@ from .runtime import (
     MEMORY_HINT,
     repo_root_path,
     resolve_gate_ci_baseline,
+    resolve_tmpfs_tmp,
     resource_limit_plan,
     RUNTIME_ENV,
     _valid_cpus,
@@ -184,6 +218,7 @@ from .tokens import (
     _convert_ssh_to_https_if_token_available,
     _inject_gitlab_token_if_available,
 )
+from .comms import host_label
 from .util import get_bool_env, resolve_human_identity
 from .targets import SlackThreadTargets, partition_targets, special_target_env
 
@@ -247,6 +282,13 @@ RELEASE_SIGNING_KEY_ENV = "LMER_RELEASE_SIGNING_KEY"
 #: ``~/.lmer/.env`` once at startup and every child inherits it, so without this
 #: list a rotated token stayed frozen for the daemon's whole life.
 RELEASE_CREDENTIAL_ENV_VARS = (RELEASE_GITHUB_TOKEN_ENV, RELEASE_SIGNING_KEY_ENV)
+
+#: Variables re-read from ``.env`` at every spawn rather than inherited from the
+#: platform daemon's startup snapshot (#467). The push allow list is one (#196):
+#: it is a guardrail, so adding a repository to ``~/.lmer/.env`` — or removing
+#: one — must reach the next platform launch without a daemon restart, both for
+#: the spawn-time check and for the copy forwarded to gate-push in the container.
+SPAWN_REREAD_ENV_VARS = (*RELEASE_CREDENTIAL_ENV_VARS, "LMER_PUSH_ALLOW_LIST")
 
 
 # --- gpg-agent forwarding (issue #355) -------------------------------------
@@ -417,8 +459,10 @@ def _thread_post_label(ns, task_id: str | None) -> str:
     run, so it says the session id it was given, else its task."""
     session = (getattr(ns, "session", None) or "").strip()
     if session:
-        return f"lmer session {session}"
-    return f"lmer {task_id}" if task_id else "an lmer session"
+        name = f"lmer session {session}"
+    else:
+        name = f"lmer {task_id}" if task_id else "an lmer session"
+    return f"{name} · {host_label()}"
 
 
 def _start_thread_servicer(
@@ -655,7 +699,7 @@ def parse_args(
     parser.add_argument("--repo-url", dest="repo_url", help="Repository URL to clone, independent of the target. The primary target is then only the task's target (LMER_TASK_TARGET and the run slug): a label, an issue/MR URL, or a Slack/matrix thread permalink, which lets a non-chat task run per thread. A bare word is never probed as a local checkout; a target spelled as a path (/x, ./x, ../x) or a repository URL is refused as a second repository, as is --repo beside --repo-url.")
     parser.add_argument("--exec", dest="exec_mode", action="store_true", help="Run an arbitrary command in the container")
     parser.add_argument("--no-clone", dest="no_clone", action="store_true", help="Skip git clone, just run command (requires --exec)")
-    parser.add_argument("--service", dest="service", help="Docker service/container name to exec into (service mode)")
+    parser.add_argument("--service", dest="service", help="Podman service/container name to exec into (service mode)")
     parser.add_argument("--service-group", dest="service_group", help="Compose project whose running services this session may target (service-group mode); the agent retargets with the in-container target-switch")
     parser.add_argument("--checkout", dest="checkout", help="Path to existing local source checkout (mounted as /workspace)")
     parser.add_argument("--repo", dest="repo", metavar="URL_OR_PATH", help="Explicit repository for this launch (URL or local path). It beats a repository derived from a work-item, reference or thread target; refused as 'two repositories named' beside a repository positional, and also beside --checkout, LMER_NO_REPO, --no-clone or --no-task. `lmer <taskdef> --repo <url>` with no positional is the plain project session, launched from anywhere. Nothing new reaches the container.")
@@ -680,6 +724,12 @@ def parse_args(
     # Use parse_known_args so we can capture the command after --exec
     parser.add_argument("--no-task", dest="no_task", action="store_true", help="Run without selecting a task (exec mode only)")
     parser.add_argument("--skip-build", dest="skip_build", action="store_true", help="Do not auto-build or pull the container image if missing")
+    parser.add_argument(
+        "--allow-unlisted-push",
+        dest="allow_unlisted_push",
+        action="store_true",
+        help="Allow launching a push-delivering task even if the target repository is not in LMER_PUSH_ALLOW_LIST / taskdef push_allow",
+    )
     # Supervisor / FastAPI controls (consumed inside the container by lmer-supervisor)
     parser.add_argument("--fastapi", dest="fastapi", action="store_true", help="Expose a FastAPI endpoint to read/write the claude process (POST /input, GET /output)")
     parser.add_argument("--no-thread-connectors", dest="no_thread_connectors", action="store_true", help="This session's host side belongs to another process: set the container's chat context for any Slack/matrix thread targets, but run no connector for them, claim no thread in the host registry, prepare no chat upload store, and run no thread servicer (issue #414). The platform daemon passes this for every session it spawns, because it owns all of those itself — the connectors so they can be added and removed while the session runs (issue #412). Nothing else should: without a connector the thread neither hears the session nor reaches it, and without a servicer the session cannot read or post a thread at all.")
@@ -694,6 +744,10 @@ def parse_args(
     parser.add_argument("--allow-unsigned-source", dest="allow_unsigned_source", metavar="SESSION_UID", help="Explicitly continue fresh when the selected schema-2 source has no final session_end. Must exactly equal --session, so the decision authorizes only that source; omit it to cancel/wait after a refusal.")
     parser.add_argument("--no-supervisor", dest="no_supervisor", action="store_true", help="Bypass lmer-supervisor and exec the harness directly (debug aid for rendering issues)")
     parser.add_argument("--harness", dest="harness", help=f"Agent harness to run in the container (default: claude, or LMER_HARNESS; when neither is set, LMER_LLM_NAME can imply one, e.g. gpt-* selects codex). Known: {', '.join(sorted(known_harnesses()))} (incl. any user-installed harnesses from ~/.lmer/harnesses; see docs/HARNESSES.md)")
+    parser.add_argument("--variant", dest="variant", choices=SESSION_IMAGE_VARIANTS, help=f"Container image variant ({', '.join(SESSION_IMAGE_VARIANTS)}; default: {DEFAULT_VARIANT}; env: {VARIANT_ENV})")
+    parser.add_argument("--addon", action="append", metavar="NAME", dest="addons", help=f"Runtime OCI overlay addon to mount read-only at /opt/addons/<name>. Repeatable (env: {ADDONS_ENV}). Known: {', '.join(sorted(ADDONS))}")
+    parser.add_argument("--no-addon", action="append", metavar="NAME", dest="no_addons", help=f"Disable an auto-selected runtime addon. Repeatable (env: {NO_ADDONS_ENV}). Known: {', '.join(sorted(ADDONS))}")
+    parser.add_argument("--addon-pull", dest="addon_pull", choices=ADDON_PULL_POLICIES, help=f"Freshness policy for registry addon pulls ({', '.join(ADDON_PULL_POLICIES)}; default: daily; env: {ADDON_PULL_ENV})")
     parser.add_argument("--model", dest="model", help="Model the harness runs, exported to the container as LMER_LLM_NAME (env: LMER_LLM_NAME; the flag wins over it, and over a preset's env). Forwarded verbatim to the harness's own --model flag by the runner scripts — lmer never validates it, the harness rejects what it does not know. Also implies the harness when neither --harness nor LMER_HARNESS is set (e.g. --model gpt-5.5 selects codex).")
     parser.add_argument("--effort", dest="effort", help=f"Reasoning effort the harness runs at, exported to the container as LMER_REASONING_EFFORT (env: LMER_REASONING_EFFORT; the flag wins over it, and over a preset's env). One of: {', '.join(EFFORT_LEVELS)} (case-insensitive); an unknown level is refused. Each harness maps it to its own effort setting (max becomes xhigh where that is the top tier; auto leaves the harness default).")
     parser.add_argument("--fastapi-port-range", dest="fastapi_port_range", help="Port range LOW-HIGH the FastAPI endpoint may bind to (default 8700-8799)")
@@ -1117,7 +1171,7 @@ def conflicting_mount_destinations(file_specs: list, dir_specs: list) -> list[st
     """Container destinations claimed by both a file mount and a dir mount.
 
     The two parsers dedupe within themselves (last wins), but neither can see
-    the other, and Docker/Podman refuse a duplicate ``-v`` destination
+    the other, and Podman refuses a duplicate ``-v`` destination
     outright — so without this check the only symptom of ``--mount-file
     a:/x`` plus ``--mount-dir b:/x`` is the runtime aborting the launch with
     its own message about a destination the user has to trace back to two
@@ -2268,8 +2322,13 @@ def _agents_child_harnesses(
         if name == session_harness.name:
             continue
         child = registry[name]
+        child_is_user = child.source_dir is not None
         missing = missing_credential_mounts(
-            child, lambda cred: (home / cred.host_path).exists()
+            child,
+            lambda cred, _child=child, _is_user=child_is_user: resolve_host_credential_file(
+                _child.name, cred.host_path, home=home, is_user=_is_user
+            )[0]
+            is not None,
         )
         if missing:
             paths = " / ".join(f"~/{cred.host_path}" for cred in missing)
@@ -2394,6 +2453,49 @@ def _resolve_afk_timeout_ms(explicit_value: str | None, slack_bridged: bool) -> 
     return "300000" if slack_bridged else None
 
 
+def _handle_work_repo(argv: list[str]) -> int:
+    """``lmer work-repo init [PATH]``: create a local work repo (#726).
+
+    Prints the ``.env`` line instead of editing ``.env``: a launch never
+    creates a work repo, and this command never changes which one is in use.
+    """
+    parser = argparse.ArgumentParser(
+        prog="lmer work-repo",
+        description="Manage a local work repo: a bare git repo on this host (docs/LOCAL-WORK-REPO.md)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    init_parser = sub.add_parser("init", help="Create a local work repo, or re-harden an existing one")
+    init_parser.add_argument(
+        "path",
+        nargs="?",
+        default=local_work_repo.DEFAULT_PATH,
+        help=f"Absolute path, ~/... or file:///... (default: {local_work_repo.DEFAULT_PATH})",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        path = local_work_repo.local_path(args.path)
+        if path is None:
+            error(f"❌ {args.path} is a remote URL; `lmer work-repo init` takes a local path")
+            return 2
+        created = local_work_repo.init(path)
+    except local_work_repo.LocalWorkRepoError as e:
+        error(f"❌ {e}")
+        return 2
+
+    if created:
+        success(f"✅ Created local work repo at {path}")
+    else:
+        success(f"✅ {path} is already a work repo; hardening re-applied, history untouched")
+    print()
+    print("Point lmer at it in ~/.lmer/.env:")
+    print(f"  LMER_WORK_REPO={path}")
+    print()
+    print("A local work repo has no forge host, so a generic GITLAB_TOKEN needs its host named:")
+    print("  LMER_GITLAB_TOKEN_HOST=<host your repositories live on>   (or set GITLAB_TOKEN_<host>)")
+    return 0
+
+
 def _handle_build(argv: list[str]) -> int:
     """
     Handle the 'lmer build' subcommand.
@@ -2404,12 +2506,15 @@ def _handle_build(argv: list[str]) -> int:
     Returns:
         Exit code (0 for success, non-zero for errors)
     """
-    parser = argparse.ArgumentParser(prog="lmer build", description="Build the container image")
-    parser.add_argument("--no-pull", action="store_true", help="Don't pass --pull to docker build (skip refreshing base image layers)")
+    parser = argparse.ArgumentParser(prog="lmer build", description="Build the container image and/or runtime addons")
+    parser.add_argument("--no-pull", action="store_true", help="Don't pass --pull to podman build (skip refreshing base image layers)")
     parser.add_argument("--force", action="store_true", help="Delete existing image before building")
     parser.add_argument("--local", metavar="PATH", type=Path, help="Path to local repo checkout to build from (useful when installed via pip/uv)")
-    parser.add_argument("--update-claude", action="store_true", help="Force re-install of Claude Code CLI (bust Docker cache for that layer); alias for --update-harness claude")
-    parser.add_argument("--update-harness", action="append", metavar="NAME", dest="update_harness", help=f"Force re-install of a harness CLI (bust Docker cache for its install layer). Repeatable. Known: {', '.join(sorted(HARNESSES))}, or 'all'")
+    parser.add_argument("--variant", choices=(*IMAGE_VARIANTS, "all"), help=f"Image variant to build ({', '.join(IMAGE_VARIANTS)}, or 'all'; default: {DEFAULT_VARIANT}; env: {VARIANT_ENV})")
+    parser.add_argument("--addon", action="append", metavar="NAME", dest="addons", help=f"Build runtime OCI addon image(s) from Containerfile.addons. Repeatable. Known: {', '.join(sorted(ADDONS))}, or 'all'")
+    parser.add_argument("--addons-only", action="store_true", help="Build only requested --addon images without rebuilding the container image")
+    parser.add_argument("--update-claude", action="store_true", help="Force re-install of Claude Code CLI (bust Podman build cache for that layer); alias for --update-harness claude")
+    parser.add_argument("--update-harness", action="append", metavar="NAME", dest="update_harness", help=f"Force re-install of a harness CLI (bust Podman build cache for its install layer). Repeatable. Known: {', '.join(sorted(HARNESSES))}, or 'all'")
     args = parser.parse_args(argv)
 
     # Validate the names as REQUESTED before expanding 'all' — otherwise
@@ -2435,6 +2540,23 @@ def _handle_build(argv: list[str]) -> int:
     if args.update_claude:
         update_harnesses.add("claude")
 
+    requested_addons = [a.strip().lower() for a in (args.addons or []) if a and a.strip()]
+    unknown_addons = [a for a in requested_addons if a != "all" and a not in ADDONS]
+    if unknown_addons:
+        error(f"❌ Unknown addon(s) for --addon: {', '.join(sorted(set(unknown_addons)))} (known: {', '.join(sorted(ADDONS))}, or 'all')")
+        return 2
+    if "all" in requested_addons:
+        addons_to_build = sorted(ADDONS)
+    else:
+        addons_to_build = list(dict.fromkeys(requested_addons))
+    for h_name in sorted(update_harnesses):
+        if h_name in ADDONS and h_name not in addons_to_build:
+            addons_to_build.append(h_name)
+
+    if args.addons_only and not addons_to_build:
+        error("❌ --addons-only requires --addon <name|all> (or --update-harness <name>)")
+        return 2
+
     # `build` is dispatched before main()'s .env load, so without this the
     # settings that steer a build — the runtime (LMER_CONTAINER_RUNTIME, which
     # decides the image store), the keep-id pre-warm toggles
@@ -2452,6 +2574,7 @@ def _handle_build(argv: list[str]) -> int:
         only=(
             RUNTIME_ENV,
             "LMER_IMAGE",
+            VARIANT_ENV,
             "LMER_ROOT_USERNS",
             "LMER_CONTAINER_USER",
             "LMER_NO_PREWARM",
@@ -2466,17 +2589,63 @@ def _handle_build(argv: list[str]) -> int:
 
     repo_root = repo_root_path()
     build_root = args.local or repo_root
-    # Resolve image tag from the install method (not the --local checkout)
-    # so the built image matches what 'lmer chat' will look for.
-    image = os.environ.get("LMER_IMAGE") or resolve_image_tag(repo_root)
-    if not image:
-        error("Could not determine image version. Set LMER_IMAGE or fix your installation.")
-        return 2
 
-    success(f"Building image {image}...")
-    if build_image(runtime, image, build_root, force=args.force, pull=not args.no_pull, update_harnesses=sorted(update_harnesses)):
-        return 0
-    return 1
+    # Installed CLIs running `--local <checkout>` need at least the default harness
+    # addon built locally whenever addon registry images aren't published yet.
+    if (
+        args.local is not None
+        and not args.addons_only
+        and not addons_to_build
+        and (build_root / ADDONS_CONTAINERFILE).exists()
+    ):
+        addons_to_build = ["claude"]
+
+    if not args.addons_only:
+        try:
+            if args.variant == "all":
+                variants = list(IMAGE_VARIANTS)
+            else:
+                variants = [resolve_variant(args.variant)]
+        except UnknownVariantError as exc:
+            error(f"❌ {exc}")
+            return 2
+
+        explicit_image = os.environ.get("LMER_IMAGE")
+        for variant in variants:
+            # Resolve image tag from the install method (not the --local checkout)
+            # so the built image matches what 'lmer chat' will look for.
+            image = (
+                explicit_image
+                if (explicit_image and len(variants) == 1)
+                else resolve_image_tag(repo_root, variant=variant)
+            )
+            if not image:
+                error("Could not determine image version. Set LMER_IMAGE or fix your installation.")
+                return 2
+            success(f"Building image {image} (variant={variant})...")
+            if not build_image(
+                runtime,
+                image,
+                build_root,
+                force=args.force,
+                pull=not args.no_pull,
+                update_harnesses=sorted(update_harnesses),
+                variant=variant,
+            ):
+                return 1
+
+    if addons_to_build:
+        if not build_addons(
+            runtime,
+            addons_to_build,
+            build_root,
+            force=args.force,
+            pull=not args.no_pull,
+            bust_cache=bool(update_harnesses),
+        ):
+            return 1
+
+    return 0
 
 
 def _resolve_container_user(ns) -> tuple[str, bool]:
@@ -2585,6 +2754,48 @@ def _spawn_clone_cache_updater(urls: "list[str | None]") -> None:
         info(f"⚠️  clone-cache updater not started: {e}")
 
 
+def _apply_spawn_push_check(
+    repo_url: str,
+    *,
+    task_id: str | None,
+    env: dict,
+    taskdef_paths: list[Path],
+    allow_unlisted_push: bool,
+) -> int | None:
+    """Run the spawn-time push allow-list check (#196) for this launch.
+
+    Returns ``2`` when the launch must be refused (a push-delivering task, a
+    configured allow list that does not cover the target, no
+    ``--allow-unlisted-push``); otherwise ``None``, after printing any notice
+    and putting it in *env* as :data:`PUSH_ALLOW_WARNING_ENV` for the
+    container's task-context header.
+    """
+    push_check = check_spawn_push_allow(
+        repo_url,
+        taskdef=task_id,
+        allow_list=env.get("LMER_PUSH_ALLOW_LIST") or "",
+        taskdef_paths=taskdef_paths,
+    )
+    if not push_check.allowed:
+        if (
+            push_check.push_delivering
+            and push_check.configured
+            and not allow_unlisted_push
+        ):
+            error(
+                f"❌ {push_check.warning}\n"
+                "   Pass --allow-unlisted-push to start anyway (e.g. for local/patch delivery)."
+            )
+            return 2
+        if not (push_check.push_delivering or push_check.configured):
+            return None
+    elif not (push_check.warning and push_check.push_delivering):
+        return None
+    warning(f"⚠️  {push_check.warning}")
+    env[PUSH_ALLOW_WARNING_ENV] = push_check.warning
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     """
     Main entry point for the lmerpy CLI.
@@ -2592,7 +2803,7 @@ def main(argv: list[str] | None = None) -> int:
     Orchestrates the complete workflow:
     1. Parse arguments and validate configuration
     2. Resolve repository URL (from args or git origin)
-    3. Detect container runtime (Docker/Podman)
+    3. Detect container runtime (Podman)
     4. Build container run arguments with mounts and environment
     5. Execute container with either Claude Code or custom command
 
@@ -2612,6 +2823,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "rebuild":
         error("'lmer rebuild' has been renamed to 'lmer build'. Please use 'lmer build' instead.")
         return 1
+    if argv and argv[0] == "work-repo":
+        return _handle_work_repo(argv[1:])
     # The orchestrator platform (issue #141) owns its own argument grammar, so it
     # is dispatched before task parsing like `build` is.
     if argv and argv[0] == "platform":
@@ -2626,11 +2839,12 @@ def main(argv: list[str] | None = None) -> int:
     if ns.verbose or ns.debug:
         os.environ["LMER_VERBOSE"] = "1"
         inherited_env_sources.pop("LMER_VERBOSE", None)
-    # Release credentials the daemon supplied from a .env file at startup are
-    # re-read from the file at every spawn (#467): the daemon's snapshot would
-    # otherwise pin a rotated token until restart. Genuine exports were never
-    # recorded as file defaults, so they keep their precedence.
-    drop_env_file_defaults(inherited_env_sources, RELEASE_CREDENTIAL_ENV_VARS)
+    # Release credentials and the push allow list the daemon supplied from a
+    # .env file at startup are re-read from the file at every spawn (#467,
+    # #196): the daemon's snapshot would otherwise pin a rotated token, or a
+    # stale allow list, until restart. Genuine exports were never recorded as
+    # file defaults, so they keep their precedence.
+    drop_env_file_defaults(inherited_env_sources, SPAWN_REREAD_ENV_VARS)
 
     # Resolve isolation once, before anything reads the environment: the same
     # value must drive the early load, the host-side seeding and the container
@@ -2901,11 +3115,34 @@ def main(argv: list[str] | None = None) -> int:
     else:
         success("✅ Selected no-task (exec mode)")
 
+    # Resolve image variant, addon pull policy, and runtime OCI addons.
+    # Validated early (before runtime detection) so unknown names fail fast.
+    try:
+        image_variant = resolve_variant(ns.variant, session_only=True)
+        addon_pull_policy = resolve_addon_pull_policy(ns.addon_pull)
+    except (UnknownVariantError, ValueError) as exc:
+        error(f"❌ {exc}")
+        return 2
+
     # Service mode: resolve checkout path early. A group attaches the session to
     # every running member of a compose project, so it puts the session into
     # service mode exactly as a single --service does; what differs is only
     # which container target-exec starts on (issue #312).
     service_mode = bool(ns.service or ns.service_group)
+    explicit_addons = [*parse_addon_list(os.environ.get(ADDONS_ENV)), *(ns.addons or [])]
+    disabled_addons = [*parse_addon_list(os.environ.get(NO_ADDONS_ENV)), *(ns.no_addons or [])]
+    try:
+        active_addons = resolve_addons(
+            session_harness=harness.name,
+            extra_harnesses=[h.name for h in agent_extra_harnesses],
+            variant=image_variant,
+            service_mode=service_mode,
+            explicit_addons=explicit_addons,
+            disabled_addons=disabled_addons,
+        )
+    except UnknownAddonError as exc:
+        error(f"❌ {exc}")
+        return 2
     checkout_path: Path | None = None
     if ns.checkout:
         checkout_path = Path(ns.checkout).resolve()
@@ -3107,9 +3344,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if root_userns_active:
         # The whole premise — container root IS the invoking host uid — only
-        # holds under the default rootless-podman user namespace. Under
-        # docker (root daemon) or a rootful podman, "--user 0:0" would be
-        # actual root against the host, so refuse rather than degrade.
+        # holds under rootless podman. Under rootful podman, "--user 0:0" would
+        # be actual root against the host, so refuse rather than degrade.
         #
         # The question is about the ENGINE, not this process: a non-root
         # client can be pointed at a rootful podman service (CONTAINER_HOST,
@@ -3117,9 +3353,6 @@ def main(argv: list[str] | None = None) -> int:
         # cannot see that (!309 adversarial review, F1). So ask the engine,
         # and refuse when it will not answer — an unestablished premise is
         # not a satisfied one, and IS_SANDBOX=1 hangs off this branch.
-        if runtime != "podman":
-            error("❌ --root-userns/LMER_ROOT_USERNS requires rootless podman")
-            return 2
         rootless = engine_is_rootless(runtime)
         if rootless is False:
             error(
@@ -3145,7 +3378,7 @@ def main(argv: list[str] | None = None) -> int:
         warning("⚠️  Container user is root inside the container")
 
     # Resolve image name and ensure it exists (auto-build or pull if missing)
-    image = os.environ.get("LMER_IMAGE") or resolve_image_tag(repo_root)
+    image = os.environ.get("LMER_IMAGE") or resolve_image_tag(repo_root, variant=image_variant)
     if not image:
         error("Could not determine image version. Set LMER_IMAGE or fix your installation.")
         return 1
@@ -3155,12 +3388,31 @@ def main(argv: list[str] | None = None) -> int:
         # --root-userns skips keep-id, so a build on this launch has no remap
         # to pre-warm and must not spend minutes paying one (issue #351).
         container_root=is_root_container_user(container_user),
+        variant=image_variant,
     )
     if not image_readiness.available:
         return 1
 
-    # Build docker/podman run args
+    addons_ok, addon_images = ensure_addons(
+        runtime,
+        active_addons,
+        repo_root,
+        skip_build=ns.skip_build,
+        pull_policy=addon_pull_policy,
+    )
+    if not addons_ok:
+        return 1
+
+    # Build podman run args
     exec_mode = bool(ns.exec_mode)
+    if exec_mode and not rest and ns.no_task and ns.task is not None:
+        # Under --no-task a bound `task` positional is discarded, so this is a
+        # command written without `--`: the container would open a default bash
+        # and exit 0 with the command never run (#655). A bare
+        # `--no-task --exec` binds nothing and is the documented way to get bash.
+        warning(f"⚠️  {ns.task!r} is not run: without `--` a positional is read as a task, "
+                "which --no-task ignores, so the container will open bash. "
+                "Write the command after `--` (lmer ... --exec -- <cmd>).")
     run: list[str] = []
     # Resolved once and both announced and passed (issue #453), so the
     # diagnostic below cannot describe a launch other than the one that
@@ -3179,12 +3431,24 @@ def main(argv: list[str] | None = None) -> int:
             if value
         },
     )
+    memory_limit = next(
+        (limit.value for limit in limits if limit.flag == "--memory"),
+        None,
+    )
+    tmpfs_tmp = resolve_tmpfs_tmp(
+        scope,
+        memory_value=memory_limit or ns.memory or None,
+        memory_capped=memory_limit is not None,
+    )
     gpu = gpu_grant_plan(runtime, scope)
     # Resolved on the host for the same scope (#452): the session's gate only
     # ever sees this one value, never the scoped spellings.
     ci_baseline = resolve_gate_ci_baseline(scope)
     _announce_resource_limits(limits, gpu, ci_baseline)
     run += base_run_args(runtime, exec_mode, container_user, limits, gpu)
+    if addon_images:
+        run += build_addon_mounts(addon_images)
+        success(f"🧩 Runtime addons: {', '.join(name for name, _ in addon_images)}")
 
     # In developer mode, mount local repo dirs into the container to override
     # baked-in assets (for live development). In installed mode, the container
@@ -3294,6 +3558,23 @@ def main(argv: list[str] | None = None) -> int:
         for spec in dir_mount_specs:
             success(f"✅ Mounting directory: {spec.host} → {spec.container} ({spec.mode})")
 
+    tmp_claimed = any(
+        spec.container.rstrip("/") == CONTAINER_TMP_DIR
+        for spec in (*file_mount_specs, *dir_mount_specs)
+    )
+    if tmpfs_tmp.enabled and tmpfs_tmp.size:
+        if tmp_claimed:
+            info("ℹ️  Skipping default tmpfs on /tmp because an explicit mount claims /tmp")
+        else:
+            run += build_tmpfs_tmp_mount(tmpfs_tmp.size)
+            cap_note = "" if tmpfs_tmp.memory_capped else ", uncapped by --memory"
+            info(f"⚡ Mounting tmpfs on /tmp (size={tmpfs_tmp.size}, {tmpfs_tmp.source}{cap_note})")
+    elif tmpfs_tmp.skipped_reason:
+        info(
+            f"ℹ️  Skipping default tmpfs on /tmp ({tmpfs_tmp.skipped_reason}; "
+            "set LMER_TMPFS_TMP=1 to opt in anyway)"
+        )
+
     # Release credential gate (release-flow spec §4/§5): production release
     # credentials — the fine-grained GitHub PAT and the release SSH signing
     # key — reach release-taskdef sessions ONLY, keyed on the resolved task
@@ -3373,7 +3654,7 @@ def main(argv: list[str] | None = None) -> int:
             clone_cache_container_dir = CONTAINER_CLONE_CACHE_DIR
 
     # Workspace mount removed - using /workspace directory from image instead
-    # This avoids root:root ownership issues with Docker/Podman mounts
+    # This avoids root:root ownership issues with Podman mounts
     # run += build_workspace_mount(
     #     runtime,
     #     ns.workspace_volume,
@@ -3397,7 +3678,7 @@ def main(argv: list[str] | None = None) -> int:
         run += build_service_mode_mounts(runtime, checkout_path)  # type: ignore[arg-type]
     elif checkout_path:
         # --checkout without --service: just mount the checkout as workspace
-        # (no Docker socket needed since we're not doing container exec)
+        # (no Podman socket needed since we're not doing container exec)
         run += build_checkout_mount(runtime, checkout_path)
 
     # Mount external taskdef directories into the container and build
@@ -3432,9 +3713,31 @@ def main(argv: list[str] | None = None) -> int:
     # Get work repo URL, convert to HTTPS if token available
     work_repo_url_original = os.environ.get("LMER_WORK_REPO", "")
     if not work_repo_url_original:
-        error("❌ LMER_WORK_REPO is required but not set. Configure it in your .env file.")
+        error(
+            "❌ LMER_WORK_REPO is required but not set. Configure it in your .env file, "
+            f"or create a local work repo with `{local_work_repo.INIT_COMMAND}`."
+        )
         return 2
-    work_repo_url = _convert_ssh_to_https_if_token_available(work_repo_url_original, for_work_repo=True)
+    try:
+        local_work_repo_path = local_work_repo.local_path(work_repo_url_original)
+        if local_work_repo_path is not None:
+            local_work_repo.check(local_work_repo_path)
+    except local_work_repo.LocalWorkRepoError as e:
+        error(f"❌ {e}")
+        return 2
+    if local_work_repo_path is not None:
+        problem = local_work_repo.serving_problem(local_work_repo_path)
+        if problem:
+            error(f"❌ {problem}")
+            return 2
+        # Only the socket directory: no path of the repo reaches the session.
+        work_repo_url = local_work_repo.CONTAINER_URL
+        run += build_dir_mounts(runtime, [DirMountSpec(
+            local_work_repo.host_socket_dir(), local_work_repo.CONTAINER_SOCKET_DIR, "ro",
+        )])
+        info(f"📦 Local work repo: {local_work_repo_path} (served by the platform)")
+    else:
+        work_repo_url = _convert_ssh_to_https_if_token_available(work_repo_url_original, for_work_repo=True)
 
     # Debug: show token lookup for work repo
     if work_repo_url_original.startswith("git@"):
@@ -3578,6 +3881,16 @@ def main(argv: list[str] | None = None) -> int:
         # Always the resolved name — the container never re-derives it from
         # the model hint.
         "LMER_HARNESS": harness.name,
+        "LMER_IMAGE_VARIANT": image_variant,
+        "LMER_ACTIVE_ADDONS": ",".join(active_addons) if active_addons else None,
+        # Forward host-exported agy credentials only when agy is the session
+        # harness or one of its --agents addons, so unrelated sessions do not
+        # inherit host Gemini/Google API keys.
+        **{
+            k: os.environ[k]
+            for k in HARNESSES["agy"].credential_env
+            if (harness.name == "agy" or "agy" in active_addons) and os.environ.get(k)
+        },
         # Harness-specific fixed environment (registry defaults; a host-
         # exported value wins, matching the other passthrough vars here).
         **{k: os.environ.get(k, v) for k, v in harness.extra_env},
@@ -3653,9 +3966,13 @@ def main(argv: list[str] | None = None) -> int:
         "LMER_SLACK_DM_ALLOWED_USERS": None,
         "LMER_MATRIX_ALLOWED_USERS": None,
         "LMER_MATRIX_OPERATOR_USERS": None,
-        # Names the *host's* runtime; the session image ships only the docker
-        # client. Seeded None so neither .env nor preset seeding forwards it.
+        # Names the *host's* runtime; the session image ships only podman-remote.
+        # Seeded None so neither .env nor preset seeding forwards it.
         "LMER_CONTAINER_RUNTIME": None,
+        # Host-only override used inside the containerized platform on the `core`
+        # image so repo_root_path() returns None instead of /Agents/global.
+        # Must never propagate into spawned agent session containers.
+        INSTALL_MODE_ENV: None,
         DEFAULT_SOURCES_ENV: None,
         "LMER_QUICK_GATE_COMMIT": os.environ.get("LMER_QUICK_GATE_COMMIT"),
         "LMER_GATE_CI_BASELINE": ci_baseline[0],
@@ -3717,6 +4034,9 @@ def main(argv: list[str] | None = None) -> int:
         # live in. Both are read where the gates run — in the container.
         "LMER_GATE_NO_CACHE": os.environ.get("LMER_GATE_NO_CACHE"),
         "LMER_GATE_NO_PARALLEL": os.environ.get("LMER_GATE_NO_PARALLEL"),
+        **({"LMER_PUSH_ALLOW_LIST": os.environ["LMER_PUSH_ALLOW_LIST"]}
+           if "LMER_PUSH_ALLOW_LIST" in os.environ else {}),
+        PUSH_ALLOW_WARNING_ENV: None,
         "LMER_TESTS_WAIT_SCALE": os.environ.get("LMER_TESTS_WAIT_SCALE"),
         "LMER_GATE_CACHE_DIR": os.environ.get("LMER_GATE_CACHE_DIR"),
         "LMER_PRECOMMIT_CACHE_DIR": os.environ.get("LMER_PRECOMMIT_CACHE_DIR"),
@@ -3729,6 +4049,9 @@ def main(argv: list[str] | None = None) -> int:
         # in-container by libexec/masterplan-enable.sh.
         "LMER_MASTERPLAN_MIRROR_CANDIDATES": os.environ.get("LMER_MASTERPLAN_MIRROR_CANDIDATES"),
         "LMER_HUMAN_IDENTITY": resolve_human_identity(),
+        # For tools in the session that name the machine (#626). Resolved here:
+        # a container sees only its own hostname.
+        "LMER_HOST": host_label(),
         # Optional git identity overrides for commits made inside the container.
         # When set, entrypoint.sh exports them as GIT_AUTHOR_*/GIT_COMMITTER_*
         # (session-scoped; the mounted ~/.gitconfig is left untouched). Either
@@ -3900,9 +4223,11 @@ def main(argv: list[str] | None = None) -> int:
         # forwarded under its host name: a nested `lmer` reads that one as "the
         # platform spawned me" and would take this session's identity.
         "LMER_USAGE_PLATFORM_SESSION": os.environ.get("LMER_PLATFORM_SESSION_ID"),
-        # The worker's launch-time delegation to the assistant (issue #594),
-        # read by the orchestrator-ask prompt fragment.
+        # The worker's launch-time delegation to the assistant: its scopes
+        # (#603) and the #594 level they cover, for an older fragment. Read by
+        # the orchestrator-ask prompt fragment.
         "LMER_SUPERVISOR_AUTHORITY": os.environ.get("LMER_SUPERVISOR_AUTHORITY"),
+        "LMER_SUPERVISOR_SCOPES": os.environ.get("LMER_SUPERVISOR_SCOPES"),
         "LMER_COMMS_TERMINAL_MIRROR": os.environ.get("LMER_COMMS_TERMINAL_MIRROR"),
         "LMER_FASTAPI_PORT_RANGE": ns.fastapi_port_range,
         # When --fastapi is on we publish the port range to the host, which
@@ -3933,6 +4258,10 @@ def main(argv: list[str] | None = None) -> int:
         # Container-side path of this session's status document (issue #248),
         # forwarded for the same reasons as the two above. No flag either.
         "LMER_STATUS_DIR": os.environ.get("LMER_STATUS_DIR"),
+        # Harness-activity bounds, read by the in-container
+        # supervisor; a host-side value alone would change nothing.
+        "LMER_ACTIVITY_STALE_SECONDS": os.environ.get("LMER_ACTIVITY_STALE_SECONDS"),
+        "LMER_ACTIVITY_DEBOUNCE_SECONDS": os.environ.get("LMER_ACTIVITY_DEBOUNCE_SECONDS"),
         # Env contributed by special target types (Slack tokens + parsed
         # thread context today). Keys of types with no matching target are
         # seeded with None so the .env merge below cannot forward them.
@@ -4022,6 +4351,23 @@ def main(argv: list[str] | None = None) -> int:
     else:
         searched = [str(cwd_env_file), str(state_env_file)]
         success(f"⚠️  .env file not found at: {' or '.join(searched)}")
+
+    if (
+        repo_url
+        and not no_repo_session
+        and not no_repo_env
+        and not exec_mode
+        and not ns.no_task
+    ):
+        push_rc = _apply_spawn_push_check(
+            repo_url,
+            task_id=task_id,
+            env=env,
+            taskdef_paths=external_taskdef_host_paths,
+            allow_unlisted_push=ns.allow_unlisted_push,
+        )
+        if push_rc is not None:
+            return push_rc
 
     # Publish the FastAPI port so the endpoint is reachable from the host.
     # Only that one port is published (rather than the whole range) so multiple
@@ -4132,9 +4478,10 @@ def main(argv: list[str] | None = None) -> int:
         # and MR branch handling — only --no-clone/--no-task skip it entirely.
         use_clone_script = not (ns.no_clone or ns.no_task)
         if not use_clone_script:
-            # Skip clone script entirely, run command directly
+            # Skip clone script entirely, run command directly — with the same
+            # argv rule clone_and_exec applies, so both --exec paths agree.
             cmd_tokens = rest if rest else ["bash"]
-            run += cmd_tokens
+            run += exec_command_argv(cmd_tokens)
         else:
             # Call the container clone+exec script from mounted repo
             clone_script = "/Agents/global/src/lmer_cli/container/clone_and_exec.py"

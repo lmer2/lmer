@@ -49,10 +49,10 @@ Platform web guides:
 ### [CONTAINER.md](./CONTAINER.md)
 **Container Runtime Support**
 
-Complete guide to using Docker and Podman with LMER. Covers:
-- Container runtime detection (Docker vs Podman)
+Complete guide to using Podman with LMER. Covers:
+- Container runtime selection (Podman)
 - FIPS 140-2 compliance and verification
-- Runtime-specific differences (build commands, compose files, user namespaces, SELinux)
+- Podman configuration (build commands, compose integration, user namespaces, SELinux)
 - Container usage, volume mounts, and user ID handling
 - Security settings and resource limits
 - Makefile commands and troubleshooting
@@ -77,11 +77,13 @@ understanding why sessions survive a platform restart.
 ---
 
 ### [PLATFORM-CONTAINER.md](./PLATFORM-CONTAINER.md)
-**Platform Container Image**
+**Platform Container Topology (`core` + OCI Overlay Addons)**
 
-Running the orchestrator platform (control plane + UI) as a container image
-built from `Dockerfile.platform`, instead of installing it on the host:
-- What the image is, against the session image and against a bare-host install
+Running the orchestrator platform (control plane + UI) in the minimal `core`
+container image with the `platform` and `service` OCI overlay addons via
+`lmer platform --container`:
+- What each artifact holds (`Containerfile` `--target core` vs `base`, and
+  `Containerfile.addons` `--target platform` + `--target service`)
 - The path-identity invariant (`$HOME/.lmer` mounted at the identical absolute
   path) and exactly what a renamed mount breaks
 - What to mount, including the credential paths that live outside `~/.lmer`
@@ -90,8 +92,20 @@ built from `Dockerfile.platform`, instead of installing it on the host:
   re-attach limitation that is still open
 - Spike runbook: build, run, spawn, restart, and the predictions to confirm
 
-**Best for**: Deploying the platform as a pull rather than a Node build, and
-walking the container-platform spike.
+**Best for**: Running the platform as a pull/overlay rather than a bare-host
+install + Node build, and walking the container-platform spike.
+
+---
+
+### [PEOPLE-AND-GRANTS.md](./PEOPLE-AND-GRANTS.md)
+**Who may reach the assistant from Slack and Matrix**
+
+The one people registry, and the grants that give each person a place and a set
+of scopes:
+- Adding people by Slack handle or MXID, confirmed by the transport
+- Places, the project a grant reaches, scopes and presets
+- How mentions are admitted and stamped, and what the host allow lists still decide
+- Run limits: how many live runs a person may own per channel and in total
 
 ---
 
@@ -131,6 +145,19 @@ Detailed documentation on authentication mechanisms in containerized environment
 
 ---
 
+### [LOCAL-WORK-REPO.md](./LOCAL-WORK-REPO.md)
+**Local work repo**
+
+Optional: a work repo kept as a bare git repository on the platform's host, with no forge:
+- `lmer work-repo init` and pointing `LMER_WORK_REPO` at it
+- How the platform serves it to sessions over a unix socket, and why sessions never see its files
+- What changes with no forge: run-dir citations, declared sources, tokens
+- Limits, and moving to a hosted remote with a plain `git push --mirror`
+
+**Best for**: Getting started without a GitHub or GitLab account, or understanding the trust boundary of a host-local work repo.
+
+---
+
 ### [GATE-FASTPATH.md](./GATE-FASTPATH.md)
 **Gate fast paths**
 
@@ -154,6 +181,19 @@ How `gate-check --baseline` reuses passing CI on the exact starting commit:
 - Exit codes and the `gate-baseline` receipt
 
 **Best for**: Turning on CI baseline reuse for a project, or reading why a run did or did not use it.
+
+---
+
+### [CI.md](./CI.md)
+**CI: runners, image builds and rehearsals**
+
+How this repository's GitLab pipeline runs and what it needs from a runner:
+- Which jobs run on the rootless runner and why `pytest` is the exception
+- Image builds with buildah and digest promotion with skopeo, the `storage.conf` workaround and when it can go
+- Moving a tool pin, and rehearsing the image jobs on a feature branch before a release
+- Auto-cancel of superseded pipelines, and why the `pytest` entry and top-level `variables:` must not move casually
+
+**Best for**: Changing an image job, a CI tool pin or the runner setup, or reading a cancelled or rehearsal pipeline.
 
 ---
 
@@ -235,6 +275,19 @@ in the orchestrator's chat view:
 
 **Best for**: Making a user-installed harness's transcripts readable without
 any change to lmer itself.
+
+---
+
+### [SESSION-ACTIVITY.md](./SESSION-ACTIVITY.md)
+**Harness activity (schema 1)**
+
+What a live session's harness is doing: working, waiting, idle or unknown:
+- How each harness integration reports it, and how the supervisor normalises it
+- The stale bound and the debounce that keep the indicator honest
+- The activity file a drop-in harness writes, and how the UI renders the value
+
+**Best for**: Adding activity reporting to a harness, or knowing what the chip
+on the assistant's send row means.
 
 ---
 
@@ -361,9 +414,22 @@ What changes when the manifest declares `schema: 2`, on top of the schema-1 layo
 ### [SERVICE-MODE.md](./SERVICE-MODE.md)
 **Service Mode**
 
-How `--service` and `--checkout` let lmer run against an already-running containerized project (Docker Compose stack, Podman pod, etc.) by `docker exec`-ing into the project's container instead of cloning a fresh copy. Plus **service slots**: named single-occupancy bindings from a runner to one of this host's dev services, declared in the platform's `config.json`, so several agents can share a host without two of them landing on one database.
+How `--service` and `--checkout` let lmer run against an already-running containerized project (Podman Compose stack, Podman pod, etc.) by `podman exec`-ing into the project's container instead of cloning a fresh copy. Plus **service slots**: named single-occupancy bindings from a runner to one of this host's dev services, declared in the platform's `config.json`, so several agents can share a host without two of them landing on one database.
 
 **Best for**: Working with projects whose tests require their own runtime environment (database fixtures, Django settings, etc.), and handing out one dev stack across a fleet.
+
+---
+
+### [RUN-DOCUMENTS.md](./RUN-DOCUMENTS.md)
+**Documents a run offers the operator**
+
+`lmer-signal offer` / `withdraw`, the strip at the top of a run's view (and
+Ratchet's chat), the viewer that renders markdown and highlights code, message
+attachments drawn at their message, the routes, and the safety rules for
+rendering files a worker wrote.
+
+**Best for**: Showing a spec, plan or report to the operator for approval, and
+reviewing how worker-written files are listed, served and rendered.
 
 ---
 
@@ -502,12 +568,13 @@ One-time, operator-performed production configuration receipts for the lmer rele
 ## Quick Navigation
 
 - **New to LMER?** Read [HOW-LMER-WORKS.md](./HOW-LMER-WORKS.md) for the picture, then [LMER-CLI.md](./LMER-CLI.md) to learn how to use the tool
-- **Setting up containers?** See [CONTAINER.md](./CONTAINER.md) for Docker/Podman configuration
+- **Setting up containers?** See [CONTAINER.md](./CONTAINER.md) for Podman configuration
 - **Having auth issues?** Check [AUTHENTICATION.md](./AUTHENTICATION.md) for SSH and API setup
 - **Cutting a release?** Start with [RELEASE-FLOW.md](./RELEASE-FLOW.md) for the release flow, then [RELEASE-ADOPTION.md](./RELEASE-ADOPTION.md) and [RELEASE-PROD-SETUP.md](./RELEASE-PROD-SETUP.md) for adoption and operator setup
 - **Talking to a session from Slack, matrix or the chat pane?** See [COMMS.md](./COMMS.md)
 - **Announcing runs that want a human into a Matrix room?** See [MATRIX-CHAT.md](./MATRIX-CHAT.md)
 - **Tracking people's time per project?** See [TIME-TRACKING.md](./TIME-TRACKING.md)
+- **Deciding who may talk to the assistant, and what they may ask?** See [PEOPLE-AND-GRANTS.md](./PEOPLE-AND-GRANTS.md)
 - **Migrating a work repo to the schema?** Start with [SCHEMA-GUIDE.md](./SCHEMA-GUIDE.md) for the plan and the checks, and read [SCHEMA.md](./SCHEMA.md) for the normative layout
 - **Need to troubleshoot?** All documents include troubleshooting sections
 

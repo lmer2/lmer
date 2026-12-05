@@ -229,7 +229,7 @@ class TestPostIntoAThread:
         assert run(["post", "the review is posted", "--thread", SLACK_LINK]) == 0
         out = capsys.readouterr()
         assert out.out.strip() == "000001"
-        assert rig.slack.posted[0][2] == "[the unified comms run] the review is posted"
+        assert rig.slack.posted[0][2] == "the review is posted\nSent by the unified comms run"
         record = rig.records()[0]
         assert record.kind == "message" and record.text == "the review is posted"
         # Where it went, on the record: the pane and the run's connected threads
@@ -273,7 +273,7 @@ class TestPostIntoAThread:
         # And the receipt is there, before the failure: it is the only evidence
         # that anything landed.
         assert "posted into" in err
-        assert rig.slack.posted[0][2].endswith("the review is posted")
+        assert rig.slack.posted[0][2].startswith("the review is posted\n")
         from lmer_cli.routing_receipts import delivered
         assert delivered('call', 'claude-test')
 

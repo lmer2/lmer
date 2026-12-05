@@ -63,6 +63,7 @@ import os
 import random
 import secrets
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -80,6 +81,7 @@ from pydantic import BaseModel, Field
 from ask_channel.protocol import ASK_DIR_ENV
 
 from . import comms as _comms
+from . import harness_activity as _activity
 from . import thread_requests as _threads
 from .codex_delivery import CodexDelivery
 from .harness import UnknownHarnessError, resolve_harness, resolve_harness_name
@@ -207,6 +209,9 @@ SUBMIT_TEXT_UNREAD = "unread"
 SUBMIT_TEXT_UNKNOWN = "unknown"
 
 OUTPUT_BUFFER_LIMIT = 1024 * 1024  # 1 MiB rolling buffer of child output
+#: How many long output gaps the buffer remembers (:meth:`OutputBuffer.long_gaps`).
+#: The activity reader treats a full history as possibly missing the first gap.
+LONG_GAP_HISTORY = _activity.LONG_GAP_HISTORY
 
 # When the host terminal (especially VSCode's integrated terminal) hasn't
 # fully propagated its real size by the moment the container TTY is
@@ -309,6 +314,7 @@ class OutputBuffer:
         limit: int = OUTPUT_BUFFER_LIMIT,
         *,
         clock: Callable[[], float] = time.monotonic,
+        long_gap: Optional[float] = None,
     ) -> None:
         self._limit = limit
         self._lock = threading.Lock()
@@ -323,6 +329,25 @@ class OutputBuffer:
         # has no last-output moment, and inventing one would date an event that
         # never happened. See :meth:`idle_seconds`.
         self._last_append: Optional[float] = None
+        # The latest finished quiet stretches longer than ``long_gap`` (see
+        # :meth:`long_gaps`).
+        self._long_gap = long_gap
+        self._long_gaps: deque[tuple[float, float]] = deque(maxlen=LONG_GAP_HISTORY)
+
+    def long_gaps(self) -> tuple[tuple[float, float], ...]:
+        """``(start, end)`` of the finished output gaps longer than ``long_gap``, oldest first.
+
+        The quiet stretch still running is :attr:`idle_seconds`; these are the
+        ones before it that a redraw closed. They let a reader ask "when was the
+        terminal first quiet for that long after T?" whenever it likes, and get
+        the answer it would have got by watching: a later gap must not stand in
+        for an earlier one. The last :data:`LONG_GAP_HISTORY` are kept. A reader
+        whose T predates all of them still learns that a long gap followed T,
+        but not when the first one was, so it dates it from T plus the bound. Empty
+        when ``long_gap`` was not given.
+        """
+        with self._lock:
+            return tuple(self._long_gaps)
 
     @property
     def end_offset(self) -> int:
@@ -358,7 +383,11 @@ class OutputBuffer:
         with self._cond:
             # Under the same lock as the bytes, so a reader can never see output
             # that the idle clock has not accounted for yet.
-            self._last_append = self._clock()
+            now = self._clock()
+            if (self._long_gap is not None and self._last_append is not None
+                    and now - self._last_append > self._long_gap):
+                self._long_gaps.append((self._last_append, now))
+            self._last_append = now
             self._chunks.append(data)
             self._size += len(data)
             self._end_offset += len(data)
@@ -579,6 +608,11 @@ class _MessageBody(BaseModel):
     #: its own, not ``meta``: an image that predates it ignores the field and
     #: the record reads as carrying no authority.
     authority: Optional[str] = None
+    #: The daemon's grant to the assistant on this session and the scopes its
+    #: message declares (#603). Fields an older image ignores, so its record
+    #: keeps the #594 ``authority`` level the daemon also sends.
+    grant: Optional[list] = None
+    scope: Optional[list] = None
 
 
 class _ThreadRequestBody(BaseModel):
@@ -1158,7 +1192,7 @@ _CODEX_FOLLOWUP_INSTRUCTION = (
 # Probed built-in TUIs that explicitly enable xterm bracketed-paste mode. Keep
 # user-defined harnesses conservative: their input protocol is not implied by a
 # cosmetic name or by their command shape.
-_BRACKETED_PASTE_HARNESSES = frozenset({"claude", "codex", "pi"})
+_BRACKETED_PASTE_HARNESSES = frozenset({"claude", "codex", "pi", "agy"})
 
 #: Harnesses whose recorded command escapes must be sent as keystrokes rather
 #: than as a paste. Kept separate from chat defusal: Codex executes leading
@@ -1584,6 +1618,7 @@ def _build_fastapi_app(
     terminal_mirror=None,
     launch_settings: Optional[dict] = None,
     codex_delivery=None,
+    activity: Optional[Callable[[Optional[float]], dict]] = None,
 ):
     """Construct the FastAPI app exposing ``/input``, ``/output``, ``/resize``
     and, when a :class:`lmer_cli.comms.MessageLog` is supplied, the session
@@ -1775,7 +1810,8 @@ def _build_fastapi_app(
                     "vouches for them"
                 ),
             )
-        if body.authority is not None and caller != CALLER_CONTROL:
+        if (body.authority is not None or body.grant is not None or body.scope is not None) \
+                and caller != CALLER_CONTROL:
             raise HTTPException(
                 status_code=403,
                 detail="authority is stamped by the platform, never by the session",
@@ -1807,6 +1843,8 @@ def _build_fastapi_app(
                     meta=body.meta,
                     session_caller=caller == CALLER_AGENT,
                     authority=body.authority,
+                    grant=body.grant,
+                    scope=body.scope,
                 )
                 if body.wait and message.kind == _comms.KIND_QUESTION:
                     log.claim(message.id, ttl=body.wait)
@@ -2028,6 +2066,11 @@ def _build_fastapi_app(
         # *ends* (spec D24). "Nothing produced yet" answers null, exactly like an
         # unknown geometry, so a reader that renders it has one absent case to
         # handle rather than two.
+        idle_seconds = output.idle_seconds
+        # ``work`` is read from the same idle reading the two fields beside it
+        # report, so a "stale" verdict and the idle a client sees cannot disagree.
+        work = (activity(idle_seconds) if activity is not None
+                else _activity.to_wire(_activity.unknown(_activity.NOT_REPORTED), 0.0))
         bus_health = comms.health() if comms is not None else None
         if bus_health is not None and launch_settings is not None:
             bus_health["launch"] = dict(launch_settings)
@@ -2048,7 +2091,8 @@ def _build_fastapi_app(
             # So "nobody can do this" is an answer rather than a timeout (#414).
             "threads": thread_queue.health(),
             **({"codex_delivery": codex_delivery.snapshot()} if codex_delivery is not None else {}),
-            **_activity_report(output.idle_seconds),
+            **_activity_report(idle_seconds),
+            "work": work,
         }
 
     return app
@@ -2838,7 +2882,8 @@ def _run_supervisor(
     if stdout_fd is None:
         stdout_fd = sys.stdout.fileno()
 
-    output = OutputBuffer()
+    stale_after = _activity.seconds_setting(_activity.STALE_ENV, _activity.DEFAULT_STALE_SECONDS)
+    output = OutputBuffer(long_gap=stale_after)
 
     # Resolve FastAPI credentials and bind port BEFORE fork so the wrapped
     # process inherits LMER_FASTAPI_PORT / LMER_FASTAPI_TOKEN through its
@@ -2875,6 +2920,19 @@ def _run_supervisor(
     os.environ[SUPERVISOR_PID_ENV] = str(os.getpid())
     if codex_delivery is not None:
         cmd = codex_delivery.start()
+
+    # Codex reports through its adapter; every other harness through the file.
+    activity_file = None
+    if options["fastapi"] and codex_delivery is None:
+        activity_file = _activity.prepare_activity_file()
+    if activity_file is not None:
+        os.environ[_activity.ACTIVITY_FILE_ENV] = str(activity_file)
+    else:
+        os.environ.pop(_activity.ACTIVITY_FILE_ENV, None)
+    activity_reporter = _activity.ActivityReporter(
+        file_path=activity_file, codex=codex_delivery,
+        stale_after=stale_after, long_gaps=output.long_gaps,
+    )
 
     # Before the fork, so the file exists from the earliest moment this session
     # could have produced a byte. A reader that finds it treats it as the log of
@@ -3080,6 +3138,7 @@ def _run_supervisor(
                 "preset": os.environ.get("LMER_SESSION_PRESET") or None,
                 "model": os.environ.get("LMER_LLM_NAME") or None,
             },
+            activity=activity_reporter.report,
         )
         server_thread, fastapi_shutdown = _start_fastapi_server(app, fastapi_host, fastapi_port)
         # Status line carries only host + port (no secret value): the bearer
@@ -3328,6 +3387,9 @@ def _run_supervisor(
         terminal_thread.join(timeout=1.0)
         comms_log.close()
         os.close(master_fd)
+        if activity_file is not None:
+            os.environ.pop(_activity.ACTIVITY_FILE_ENV, None)
+            shutil.rmtree(activity_file.parent, ignore_errors=True)
 
     status = child_status
     # A requested self-shutdown is a deliberate, clean sign-off: report exit 0 so

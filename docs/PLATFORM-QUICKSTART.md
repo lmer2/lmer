@@ -112,9 +112,9 @@ LMER_PLATFORM_CONTAINER_URL=https://example.host:8180 \
     lmer platform run --bind 127.0.0.1 --port 7180
 ```
 
-Without the variable, a wildcard bind lets the daemon derive a container
-address on its own (podman's host alias, or docker's bridge gateway); behind a
-loopback bind + proxy it cannot, so the variable is required in this shape.
+Without the variable, a loopback or wildcard bind resolves through Podman's
+`host.containers.internal` alias; behind a reverse proxy or loopback-only
+tunnel it cannot reach the external endpoint, so set the variable explicitly.
 
 **Gotcha:** sessions capture the container URL at *spawn time*. If you change
 it — moving behind a proxy, changing ports — a surviving assistant from the
@@ -339,6 +339,15 @@ consult relevant prior exchanges when context is missing.
 - **Adopt / forget** — runs started outside the platform can be adopted into
   the fleet view (`+ run` → adopt, or `POST /api/runs/adopt`); ended runs can
   be forgotten from their card (undo window; nothing on disk is touched).
+  Forgetting also dismisses a crashed card that a dead session keeps rebuilding,
+  even for a run this orchestrator never tracked. A card whose host and project
+  show as `—` names no run, so it is dismissed by its session instead
+  (`POST /api/sessions/{id}/forget`, `lmer platform forget --session ID`). The
+  reply says what happened: `forgotten` is whether the run was tracked, and
+  `dismissed` is how many dead sessions' cards it now hides. The registry entry
+  stays on disk as crash evidence, its log and transcript stay readable, and a
+  live session stays visible until it ends. `POST /api/prune` is still the
+  global sweep.
 - **Service slots** — named single-occupancy bindings from a runner to a dev
   service on this host, declared under `slots` in `config.json` and shown as a
   row each under the runs list. Declare, edit and remove them from that section;
@@ -501,6 +510,13 @@ every channel for mentions and needs no public HTTP endpoint.
 - Set `SLACK_BOT_TOKEN` to the installed bot token and `SLACK_APP_TOKEN` to the
   app-level token with `connections:write`, for the same app/workspace.
 - Enable Socket Mode and subscribe to bot events `app_mention` and `message.im`.
+- Optionally also subscribe to `message.channels` (public channels) and
+  `message.groups` (private channels). They need only the history scopes below.
+  The daemon then hears replies in connected threads as they are sent, so a
+  reply reaches its session within seconds and connectors stop polling Slack
+  every few seconds. Nothing else is configured: each channel switches over once
+  a pushed reply arrives in it, and falls back to polling if replies stop being
+  pushed. See [COMMS.md](./COMMS.md), "The `conversations.replies` budget".
 - Grant `app_mentions:read` and `im:history`, plus the existing history scopes
   for context reads (`channels:history` for public channels and `groups:history`
   for private channels). Keep `chat:write` for replies and `im:write` to start
@@ -515,6 +531,11 @@ every channel for mentions and needs no public HTTP endpoint.
 - Set `LMER_SLACK_DM_ALLOWED_USERS` to permitted Slack IDs or confirmed handles.
   Unset or empty admits nobody, including channel mentions. Handle entries need
   `users:read`; exact IDs avoid that lookup.
+- With projects on, prefer **Platform settings → People and access**: add people
+  by handle or id and grant each one channels and scopes. From the first grant,
+  grants decide channel mentions and the allow lists decide DMs only. See
+  [People and grants](PEOPLE-AND-GRANTS.md). Adding people by handle needs
+  `users:read`.
 
 ### Matrix account requirements
 
@@ -748,6 +769,32 @@ bound to its project, before anything ran. Otherwise it is `false`: the
 request may have partly applied, so retry it only if it is idempotent (a spawn
 or a project create is not), and check its effect first.
 
+Every change (a non-GET route) runs inside the daemon's project operation,
+one at a time, and some changes hold it for a while: an assistant starting or
+stopping, or a launch. A change that waits more than 30 s for its turn is
+answered `503` with `Retry-After: 2` and a `detail` of
+`{code: "project_operation_busy", message, retryable: true}`. It is refused
+before anything ran, so any request can be retried as it is. Before #744 such a
+request waited as long as the change in front of it took. Who resends it:
+
+- `lmer-ctl` sends the change up to 4 times in all, pausing 2 s between, and
+  then prints the last refusal with `attempts` and `elapsed_seconds`. Every
+  busy answer comes after the daemon's own 30 s wait, so a change can take about
+  two minutes before `lmer-ctl` gives up.
+- The host listeners' mention forwarding (`POST /api/assistant/requests`)
+  sends a mention twice at most, pausing 2 s between, so it gives up after about
+  62 s while the daemon stays busy, close to the 60 s one request could wait
+  before. When the second call gets the lock late and then meets a slow
+  homeserver, the listener can go about 92 s without a sync (30 + 2 + 60). The
+  Matrix listener does not sync while it forwards (#752), so a longer resend
+  would stall it.
+- The web UI shows the message; try again.
+
+A `project_operation_busy` answer without `retryable: true` (and without
+`Retry-After`) was refused after its request had started, so it is not resent.
+The web terminal's socket is not bounded: typing, resizing and the log stream
+wait out a long hold as before.
+
 While a run is muted:
 
 - Routine records are not spooled to the assistant: messages, replies and notes
@@ -761,8 +808,8 @@ While a run is muted:
   digests for the run (`live_question`, `question`, `crashed`,
   `critical_error`, `yield`, `complete` and answered questions) are unchanged.
 - The run is left out of `stale_runs` check-ins and its row shows no stale
-  marker. A `stalled` condition is not spooled, though the fleet view still lists
-  it under attention. That covers every way a stall is recognised: silence,
+  marker. A `stalled` condition is not spooled, though the fleet view still
+  shows it, labelled, in the fleet list. That covers every way a stall is recognised: silence,
   input nothing answered, and the provider refusing every turn.
 
 Unmuting restores delivery from that point. Nothing suppressed while muted is
@@ -1021,6 +1068,34 @@ bus (an image older than the unified channel) is reported as not reached. The
 reason is one line of at most 500 characters, and a reason holding a character
 that does not print (a control, a format character such as a bidi override, a
 lone surrogate) is refused, the same rule as a private send's purpose.
+
+### Ratchet's task list
+
+Ratchet files things that need you but block nothing as **tasks**. Examples: an MR that is reviewed, green and ready to merge, a re-test, a credential to add, a switch you own. Each project's Ratchet keeps its own list.
+
+**Where you see it:**
+- **App bar:** when something is waiting, a count sits beside Ratchet's badge. On a phone it sits in the bar's second row, at the end, beside Ratchet's status; there the status text gives way first, so the project's name stays readable. In the all-projects view it counts every project. Clicking it opens the chat with the list expanded, even if you collapsed it earlier.
+- **Chat pane:** the list is a strip at the top. Its header line is also a one-line state of the project: *2 for you · 2 live · 1 need you · 3 idle*. "Idle" counts runs that are not live, not waiting on you and not complete.
+- **Collapsing:** clicking the header collapses the strip to that one line. The browser remembers this per project.
+- **When nothing is waiting:** the strip and the count are gone.
+- **When the list cannot be read:** the count shows **!** and the strip says the list could not be loaded, with the reason. It never looks like an empty list.
+
+**Working through a task:**
+- The chevron opens a task's description and a note field.
+- **send** sends the note to Ratchet and keeps the task.
+- **done** clears the task, and whatever is in the note field goes with it.
+- A cleared task leaves an **undo** line for 8 seconds. After that the clear is sent, **undo** goes, and Ratchet receives it as an `operator_task_cleared` digest, which also shows in the chat history.
+- **done** means both "I did it" and "this no longer matters". Ratchet checks the effect, for example that the MR is merged, before acting on what the task unlocks.
+- If the digest cannot be stored, the clear fails and the task stays. If a clear is retried after Ratchet was already told, its digest says it may repeat the earlier one.
+- If you close the page inside those 8 seconds, nothing is sent and the task stays.
+
+**Limits:**
+- Ratchet can withdraw a task it filed (`lmer-ctl task done`) once it no longer applies.
+- Only a project's assistant credential can file, change or withdraw tasks, and only the operator can clear them or send notes. Connector credentials are refused.
+- A project holds at most 50 open tasks.
+- Tasks are never posted to Slack or Matrix.
+
+Routes: see [PROJECTS.md](PROJECTS.md#explicit-api-and-cli-destinations).
 
 ### Configuration
 
@@ -1324,6 +1399,107 @@ is answered 503 with `{"detail": {"code": "state_busy", "retryable": true}}`
 and `Retry-After: 5`. Nothing was changed, so it is safe to retry.
 `load.state_build.flight` in `/api/health` reports how many builds are
 `running` and `pending`, and how many requests are `joiners` waiting on one.
+
+## Platform SQLite files
+
+The platform keeps four kinds of SQLite file under `~/.lmer/platform/`:
+`projects.sqlite3`, `ingress.sqlite3`, `timesheet.sqlite3`, and one
+`assistant-history.sqlite3` per project. All run in WAL (write-ahead log) mode.
+
+**Why WAL.** In SQLite's default rollback-journal mode a reader and a
+committing writer exclude each other. A writer waiting for old readers holds a
+lock that turns away every new reader, and every connection here waits up to
+30 s for its lock. A run starting or stopping, with the disk busy, was enough to
+queue the daemon behind one commit until plain reads failed with
+`database is locked`. In WAL mode readers never block a writer and a writer
+never blocks a reader; only writers still take turns.
+
+**The switch.** WAL mode is stored in the file, so each file switches once and
+stays switched. A connection that finds the file still in its old mode tries the
+switch with a 1 s lock wait. If another connection is mid-transaction, the file
+keeps its old mode, works as before, and the next connection tries again.
+
+**Sibling files.** Each file in WAL mode has a `-wal` and a `-shm` file beside
+it while any connection is open. A committed transaction may live only in the
+`-wal` file until a checkpoint copies it into the main file. Never delete
+those files, and never open, copy over or truncate a database file outside
+SQLite while the platform runs. The platform itself never does: closing any
+descriptor for the file would release the SQLite locks its own connections
+hold, and another process could then delete a `-wal` still in use
+(`disk I/O error`).
+
+**Sync level.** `ingress` and `timesheet` run `synchronous=FULL`: every commit
+reaches the disk before it returns. `ingress` holds mentions whose receipt was
+already acknowledged to Slack, which does not redeliver them, and `timesheet`
+holds stopped entries the UI has already shown as saved. `projects` and
+`assistant-history` run `synchronous=NORMAL`, which skips the per-commit fsync:
+a process crash loses nothing, and a power loss or OS crash can lose the last
+commits. That saving applies only while other connections keep the file open.
+Each store opens a connection per call and closes it, and the last connection
+to close a file checkpoints the `-wal` file into the main file and fsyncs both,
+at either level.
+
+**Reads and writes.** Even in WAL mode, writers take turns: every
+`BEGIN IMMEDIATE` waits for the writer before it and blocks the one after it.
+So a call that only reads opens a read-only connection (`query_only`) and takes
+no write lock. Thread-ownership bookkeeping writes only when an owner actually
+changed. Code that adds a lookup should use the store's reader, not its write
+transaction.
+
+**Schema versions.** `projects`, `ingress` and `timesheet` record the schema
+they built in `PRAGMA user_version` and build it only when that number differs,
+so an ordinary call runs no `CREATE TABLE` or column check. Older releases ignore
+the number and run their own `CREATE TABLE IF NOT EXISTS` setup on every
+connection, so a file moves between releases in either direction with no extra
+step. A file truncated to empty, or restored from a copy made before
+versioning, has `user_version` 0 and is rebuilt on its next connection. A file
+whose tables were dropped while its header survived still records its number
+and is not rebuilt: a call that touches a dropped table then fails with
+`no such table`. Set its `user_version` back to 0 and the next connection
+rebuilds what is missing. Use Python's `sqlite3` module, as below for
+`projects.sqlite3`; the `sqlite3` CLI is often not installed (the lmer image has
+none):
+
+```bash
+python3 -c "import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute('PRAGMA user_version = 0')" \
+    ~/.lmer/platform/projects.sqlite3
+```
+
+**Backup.** Copying the main file alone while the platform runs can miss
+committed data that is still in `-wal`. Take a consistent copy through SQLite
+(`VACUUM INTO`, or the `sqlite3` CLI's `.backup`). `VACUUM INTO` creates the
+copy with the process umask, not the source's 0600, so run it under
+`umask 077`:
+
+```bash
+(umask 077 && python3 -c "import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute('VACUUM INTO ?', (sys.argv[2],))" \
+  ~/.lmer/platform/timesheet.sqlite3 /path/to/timesheet.sqlite3)
+```
+
+The copy must stay 0600 wherever it goes: these files hold timesheet entries
+and received Slack mentions.
+
+Once every platform process has stopped cleanly, the last connection has
+copied the `-wal` file into the main file and removed it, and a plain copy of
+the main file is complete. If a `-wal` file is still there, a process died
+without closing: copy it with the main file, or use the command above.
+
+**Deploy.** Stop the daemon and every listener and connector
+(`lmer-slack-listener`, `lmer-matrix-listener`), then start them all on the new
+release. Do not leave a process from a release before WAL mode running against
+the platform directory: it opens the database files outside SQLite, which can
+make another process delete a live `-wal` file (`disk I/O error`, with a risk
+of corruption).
+
+**Rollback.** Stop every platform process, switch each file back out of WAL,
+then install the older release:
+
+```bash
+find ~/.lmer/platform -name '*.sqlite3' -exec \
+  python3 -c "import sqlite3, sys; print(sys.argv[1], sqlite3.connect(sys.argv[1]).execute('PRAGMA journal_mode=DELETE').fetchone()[0])" {} \;
+```
+
+Each line should end in `delete`.
 
 ## Where things live
 

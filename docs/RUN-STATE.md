@@ -371,9 +371,12 @@ summary), `authority`, and for answers `question`, `question_ref`, `answer`,
   `meta.poster: human` (COMMS.md §1); `unknown` for any other thread post (another lmer run,
   the platform's post button, a bot, or a connector too old to say, kept as
   `poster`), listed as "…, not confirmed as a human"; `agent` without `--ref`.
-- `authority` counts only on the supervising assistant's channel with a level
-  the daemon stamps; anything else, a peer assistant included, is `none`. The
-  reader applies the same rule to what it reads.
+- `authority` is the stamp the daemon put on the record, kept as written. It
+  is a set of scopes such as `steer` or `answer+confirm`, or a #594 level such
+  as `approvals` on an older record. It counts only on the supervising
+  assistant's channel. Anything else, a peer assistant included, or a stamp
+  that is not written canonically, is `none`. The reader applies the same rule
+  to what it reads.
 - An event without `by` (every record written before this, `work answer`,
   `lmer --answer`, `goals_frozen`) is listed as "not recorded"; nothing is
   inferred from its note.
@@ -421,6 +424,11 @@ exactly one per invocation, at command end:
 - `outcome` (`pass` | `fail` | `bypass`) carries the check verdict;
   `exit_code` is the whole command's result — a push that fails *after*
   passing checks is `outcome: pass` with a non-zero `exit_code`.
+- `push` (gate-push only, issue #706) is the push result record: `result`
+  (`pushed` | `blocked` | `failed`), `ref`, `remote`, `dest` (the push URLs,
+  once resolved), `sha` when pushed, `detail`, `exit_code`, `ts`. It
+  answers "did anything leave the machine", which `outcome` cannot. See
+  [GATE-PUSH.md](./GATE-PUSH.md).
 - `summary` is a best-effort parse of the run (the test runner's tail line
   on pass, the failed check names on fail); absent when unparseable —
   never fabricated. A `bypass` receipt carries no summary (nothing ran).

@@ -52,6 +52,24 @@ def test_entry_components_are_present():
         assert (WEB / "src" / "components" / name).is_file(), f"missing {name}"
 
 
+_STATEMENT = re.compile(r"^(?:const|let|var|function|async function|class|export )")
+
+
+@pytest.mark.parametrize(
+    "source", [p for p in _text_sources() if p.suffix in {".js", ".vue"}], ids=lambda p: p.name,
+)
+def test_no_statement_sits_among_the_imports(source):
+    """The house rule on imports: they come first, then code."""
+    text = source.read_text(encoding="utf-8")
+    if source.suffix == ".vue":
+        script = re.search(r"<script[^>]*>(.*?)</script>", text, re.S)
+        text = script.group(1) if script else ""
+    lines = text.splitlines()
+    imports = [index for index, line in enumerate(lines) if line.startswith("import ")]
+    early = [line for line in lines[: imports[-1]] if _STATEMENT.match(line)] if imports else []
+    assert early == []
+
+
 # --- self-containedness -----------------------------------------------------
 
 @pytest.mark.parametrize("source", _text_sources(), ids=lambda p: p.name)
@@ -158,11 +176,29 @@ def test_dependency_set_is_minimal():
       was writing the force model by hand. A canvas/WebGL graph library was
       rejected for the opposite reason: it would own its own rendering surface
       and take the theming and the accessibility with it.
+    - highlight.js — syntax highlighting in the viewer for documents a run offers
+      (issue 702). Core build plus the languages registered in
+      src/documentHighlight.js, pinned exactly, loaded only with the viewer's
+      chunk (asserted in tests/test_platform_web_bundle.py). Its output is escaped
+      spans that Markdown.vue still sanitises, admitting only its class names.
+    - mermaid — charts in the documents a run offers (issue 724), which human-focused
+      specs depend on. Pinned exactly; the honest cost is about a hundred
+      transitive packages (d3, dagre, cytoscape, elk, katex among them), paid only
+      by a viewer whose document holds a chart: it is its own chunk, imported on
+      first use (asserted in tests/test_platform_web_bundle.py). Drawn with the
+      strict security level and shown as an image, so nothing it emits runs or
+      fetches in the page (src/mermaid.js). Writing a flowchart layout by hand was
+      the alternative, and it would cover one diagram type of the many specs use.
+    - qrcode — the QR code of a person's one-time-code link while the operator
+      enrolls it for the host unlock (issue 754): what an authenticator app scans.
+      Pinned exactly, MIT; drawn as an SVG string into an image, and imported only
+      when enrollment begins, so no other view pays for it. A QR encoder is error
+      correction and masking, not something to write by hand for one dialog.
     """
     payload = json.loads((WEB / "package.json").read_text(encoding="utf-8"))
     assert set(payload["dependencies"]) == {
         "vue", "vuetify", "@mdi/js", "@xterm/xterm", "@xterm/addon-fit",
-        "markdown-it", "dompurify", "d3-force",
+        "markdown-it", "dompurify", "d3-force", "highlight.js", "mermaid", "qrcode",
     }
     assert set(payload["devDependencies"]) == {
         "@vitejs/plugin-vue", "vite", "vite-plugin-vuetify",
@@ -460,6 +496,9 @@ def test_api_client_uses_relative_paths():
 #: Adding one is meant to be a deliberate, reviewed act — the same reason the
 #: dependency set is an exact allowlist rather than a count.
 ALLOWED_STORAGE_KEYS = {
+    # Which projects' task strips this operator keeps collapsed to their one
+    # header line. A reading preference per project, never task content.
+    "OPERATOR_LIST_COLLAPSED_STORAGE_KEY",
     # The viewer's choice to expand usage details, never a session setting.
     "USAGE_DETAILS_STORAGE_KEY",
     # x1/x1.5/x2 terminal height: a property of the operator's screen, not of any
@@ -510,6 +549,11 @@ ALLOWED_STORAGE_KEYS = {
     # project list arrives.
     "LAST_PROJECT_STORAGE_KEY",
     "DEFAULT_PROJECT_STORAGE_KEY",
+    # Comments on an offered document that are not sent yet (issue 770), per run or
+    # project and document name. A draft the operator agreed should survive a
+    # reload on the same device and nothing more: sending or discarding removes it,
+    # and nothing about it is kept on the server.
+    "COMMENT_DRAFTS_STORAGE_KEY",
 }
 
 

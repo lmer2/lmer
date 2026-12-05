@@ -3,10 +3,13 @@
 // xterm.js answers a program's questions about the terminal itself ("what are you",
 // "where is the cursor", "do you support mode N", "what colour is the background")
 // and delivers the answer through onData, the callback keystrokes arrive on. Here
-// that callback is wired to the session's PTY, so a reply is typed into the harness:
-// and the log is replayed on every attach, so every reload would type the same
-// replies again. The question was already answered, once, by the PTY's real
-// terminal (the supervisor's).
+// that callback is wired to the session's PTY, so a reply is typed into the harness
+// whenever a viewer is live. Nothing else answers for a platform-spawned session
+// (spawn.py's _drain only logs what the PTY writes), so answering here would make a
+// watched session behave unlike an unwatched one; silenced, the two behave alike.
+// Input stays off (disableStdin) until the platform confirms the session is live,
+// so a reload's replay of the log is answered again only when that confirmation
+// races the replay.
 //
 // Registering a handler that returns true also keeps xterm's own handler from
 // running, which matters for DECRQM: that one throws in the production bundle
@@ -14,8 +17,10 @@
 // parser handler abandons the rest of the write it arrived in.
 //
 // Only sequences that make xterm 6 reply, measured on an opened terminal (the
-// colour queries are answered only once it has a theme), are listed. XTVERSION,
-// OSC 52 and the window-size reports are not answered, so they need nothing.
+// colour queries are answered only once it has a theme), are listed. XTVERSION and
+// OSC 52 are not answered, so they need nothing. The window-size reports
+// (14t/16t/18t) go unanswered because windowOptions defaults to {}, which turns
+// them off; enabling one there would need it listed here.
 //
 // Not covered: the focus report xterm types when a program turns on mode 1004. That
 // is a mode being set, which xterm has to keep, and not a query.

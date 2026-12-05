@@ -17,9 +17,11 @@ one is written out:
    capability precisely because it spawns.
 4. The platform is called with ``X-Lmer-Principal`` naming the Matrix id, and
    the **bridge** logs it beside the call. Being exact about this, because the
-   comments here used to claim more (!244 review): the daemon does not read or
-   record the header today — it has no per-principal anything, which is why D4
-   puts authorization in the bridge at all. The header ships now because a
+   comments here used to claim more (!244 review): the daemon neither authorizes
+   on the header nor records it, which is why D4 puts authorization in the
+   bridge at all. It reads it once: a call naming a principal is not the
+   operator's own, so it counts nothing towards their time (#753, D29). Dropping
+   the header would make every bridged answer count as the operator's. The header ships now because a
    request that arrives without one cannot be attributed retroactively, and
    because the per-principal work (#202, slice 2) reads it rather than inventing
    it. Until then, the bridge's own log line is the attribution, plus a live
@@ -46,9 +48,9 @@ from matrix_bridge.threads import RunKey, ThreadMap
 logger = logging.getLogger(__name__)
 
 #: The header that names the Matrix principal on every platform call. The
-#: platform neither authorizes on it nor records it today; it is sent so that
-#: the attribution exists at the moment of the request, and read by the
-#: per-principal work when that lands. The attribution that ships *now* is the
+#: platform neither authorizes on it nor records it; it keeps such a call out of
+#: the operator's time (#753), and it is sent so that the attribution exists at
+#: the moment of the request, for the per-principal work when that lands. The attribution that ships *now* is the
 #: bridge's own ``matrix_inbound_answered`` log line.
 PRINCIPAL_HEADER = "X-Lmer-Principal"
 

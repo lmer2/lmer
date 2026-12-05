@@ -294,7 +294,7 @@ __all__ = [
     "TRANSCRIPT_ROOT", "ENV_TRANSCRIPT_ROOT", "NO_TRANSCRIPT_NOTE",
     "EMPTY_TRANSCRIPT_NOTE", "CONTAINER_TRANSCRIPT_DIR", "SESSION_DIR_MODE",
     "TRANSCRIPT_FILE_MODE",
-    "DEFAULT_MESSAGE_LIMIT", "MAX_MESSAGE_LIMIT", "TEXT_LIMIT", "DETAIL_LIMIT",
+    "DEFAULT_MESSAGE_LIMIT", "MAX_MESSAGE_LIMIT", "TEXT_LIMIT", "MESSAGE_TEXT_LIMIT", "DETAIL_LIMIT",
     "MAX_MESSAGES_PER_SOURCE", "MAX_SOURCES", "TOOL_STATUSES", "MESSAGE_KINDS",
     "ASK_CHANNEL_VIA", "COMMS_VIA", "MONITOR_VIA", "MONITOR_ROLE", "PLATFORM_ROLE",
     "ToolCall", "Message", "Source", "MessagePage",
@@ -376,9 +376,17 @@ DEFAULT_MESSAGE_LIMIT = 100
 #: Ceiling on one read. A client that wants more of a long conversation pages.
 MAX_MESSAGE_LIMIT = 500
 
-#: Per-field ceiling for message text and native tool commands, not a page budget.
-#: Message text retains its tail; canonical tools never supply a command.
+#: Per-field ceiling for machine text — tool input and output, native tool
+#: commands, harness system notices and injected turns — not a page budget: the
+#: conversation view re-reads its loaded window on every poll. Canonical tools
+#: never supply a command.
 TEXT_LIMIT = 8000
+
+#: Ceiling on the prose a session or a person wrote (#724): large enough that a
+#: spec posted into the chat arrives whole. A message over it keeps its beginning.
+#: The conversation view's poll re-reads its window, so long messages are re-sent;
+#: docs/TRANSCRIPT-FORMAT.md states that cost.
+MESSAGE_TEXT_LIMIT = 256_000
 
 #: Ceiling on a tool's one-line hint and on a tool failure's text.
 DETAIL_LIMIT = 160
@@ -386,6 +394,9 @@ DETAIL_LIMIT = 160
 #: Memory ceiling per transcript file, not a paging feature: a file this long is
 #: pathological, and reaching the cap is reported rather than hidden.
 MAX_MESSAGES_PER_SOURCE = 5000
+
+#: The bus allows any string as an attachment's name; the view needs a short one.
+MAX_ATTACHMENT_NAME_CHARS = 200
 
 #: Ceiling on transcript files read for one run, for the same reason.
 MAX_SOURCES = 64
@@ -892,6 +903,14 @@ class Message:
     #: view: dropping it would renumber every later turn, and a live pane polls
     #: by position.
     blip: bool = False
+    #: The :attr:`id` of the other half of a blip pair. A pane that drew the
+    #: retry note before its recovery arrived draws the recovery too (#724),
+    #: rather than reading as an outage until it reloads.
+    blip_of: Optional[str] = None
+    #: Files the bus record carried (issue #702): ``{name, stored, bytes,
+    #: media_type, session}``. ``stored`` is the name in the session's upload
+    #: store when the record's path is directly in it, else ``None``.
+    attachments: list = field(default_factory=list)
 
     @property
     def empty(self) -> bool:
@@ -924,6 +943,8 @@ class Message:
             **({"private": self.private} if self.private else {}),
             **({"party": self.party} if self.party else {}),
             **({"blip": True} if self.blip else {}),
+            **({"blip_of": self.blip_of} if self.blip_of else {}),
+            **({"attachments": self.attachments} if self.attachments else {}),
         }
 
 
@@ -1318,34 +1339,21 @@ def scrub_pass():
         _SCRUB_PASS.reset(token)
 
 
-def _present(text: str, limit: int, *, keep: str = "head") -> tuple:
-    """Scrub then truncate. Returns ``(text, truncated)``.
+def _present(text: str, limit: int) -> tuple:
+    """Scrub then truncate, keeping the beginning. Returns ``(text, truncated)``.
 
     The single chokepoint every string this module emits passes through, which is
     what makes the credential scrub a property of the module rather than of the
     caller that remembered. Scrub first: truncating first could cut a token in
     half and leave a prefix no pattern recognises.
 
-    ``keep`` decides which end survives, and the two callers want opposite ends
-    (the operator asked: "conversation is 100% useless if its cut off at the tail,
-    so if we have to trim it should be at the head"):
-
-    - ``"tail"`` for a message's prose. An agent's turn *ends* with its
-      conclusion — what it did, what it found, what it wants. Keeping the opening
-      and dropping that leaves the preamble and throws away the point, which is
-      how a trimmed report became unreadable rather than merely shortened.
-    - ``"head"`` for a one-line hint. A tool line is a command or a path, where
-      the beginning identifies it and the end is an argument; keeping the tail of
-      one would show the last flag of something unnamed.
-
-    Neither end is right in general, which is why this is a parameter rather than
-    a policy.
+    Always the beginning: the operator's call on #724, since a spec posted into
+    the chat that lost its opening lost the part a reader needs first. The pane's
+    caption says the rest was cut, which this makes true for every caller.
     """
     text = _scrub(text)
     if len(text) <= limit:
         return text, False
-    if keep == "tail":
-        return text[-limit:].lstrip(), True
     return text[:limit].rstrip(), True
 
 
@@ -1507,8 +1515,13 @@ def _api_error_fields(flag, kind, status) -> tuple:
     return True, kind, status
 
 
-def _prompt_text(text: str, presentation: bool) -> tuple:
-    return _present(text, TEXT_LIMIT, keep="tail") if presentation else (text, False)
+def _prompt_text(text: str, presentation: bool, *, prose: bool) -> tuple:
+    """A turn's text as served: prose someone said under :data:`MESSAGE_TEXT_LIMIT`,
+    machine text (injected turns, watch firings) under :data:`TEXT_LIMIT`. No
+    default, so a new caller decides rather than inheriting the larger limit."""
+    if not presentation:
+        return text, False
+    return _present(text, MESSAGE_TEXT_LIMIT if prose else TEXT_LIMIT)
 
 
 def prompt_from_record(record: dict) -> Optional[str]:
@@ -1552,9 +1565,7 @@ def _claude_message(record: dict, pending: dict, *, presentation: bool = True) -
         content = record.get("content")
         if not isinstance(content, str) or not content.strip():
             return None
-        text, truncated = _present(
-            _strip_wrappers(content), TEXT_LIMIT, keep="tail"
-        )
+        text, truncated = _present(_strip_wrappers(content), TEXT_LIMIT)
         if not text:
             return None
         return Message(
@@ -1610,7 +1621,7 @@ def _claude_message(record: dict, pending: dict, *, presentation: bool = True) -
         # The operator's own words, so through exactly what a typed turn's text
         # goes through below: wrappers off, then the scrub-and-cap chokepoint.
         prompt = _strip_wrappers(prompt)
-        text, truncated = _prompt_text(prompt, presentation)
+        text, truncated = _prompt_text(prompt, presentation, prose=True)
         if not text:
             return None
         return Message(
@@ -1690,7 +1701,7 @@ def _claude_message(record: dict, pending: dict, *, presentation: bool = True) -
         kind = "said"
 
     private = _private_echo(role, via, text)
-    text, truncated = _prompt_text(text, presentation)
+    text, truncated = _prompt_text(text, presentation, prose=kind == "said" and via != MONITOR_VIA)
     api_refusal, api_error, api_error_status = _api_error_of(record)
     result = Message(
         role=role, kind=kind, text=text, at=timestamp, truncated=truncated,
@@ -1774,7 +1785,7 @@ def _pi_message(record: dict, pending: dict, *, presentation: bool = True) -> Op
     text = _strip_wrappers(text) if role == "user" else text.strip()
 
     private = _private_echo(role, None, text)
-    text, truncated = _prompt_text(text, presentation)
+    text, truncated = _prompt_text(text, presentation, prose=True)
     result = Message(
         role=role, kind="said", text=text, at=timestamp, truncated=truncated,
         tools=tools, private=private,
@@ -2026,7 +2037,7 @@ def _codex_message(record: dict, pending: dict, *, presentation: bool = True) ->
         return None
 
     private = _private_echo(role, None, text)
-    text, truncated = _prompt_text(text, presentation)
+    text, truncated = _prompt_text(text, presentation, prose=kind == "said")
     result = Message(
         role=role, kind=kind, text=text, at=timestamp, truncated=truncated,
         private=private,
@@ -2244,7 +2255,7 @@ def _lmer_message(record: dict, pending: dict, *, presentation: bool = True) -> 
     via = MONITOR_VIA if record.get("via") == MONITOR_VIA else None
 
     private = _private_echo(role, via, text)
-    text, truncated = _prompt_text(text, presentation)
+    text, truncated = _prompt_text(text, presentation, prose=kind == "said" and via != MONITOR_VIA)
     api_refusal, api_error, api_error_status = _api_error_fields(
         record.get("api_refusal"),
         record.get("api_error"),
@@ -2899,15 +2910,15 @@ def _party(kind: object, source: dict, meta: dict) -> str:
     return PARTY_RELAY
 
 
-def _connector_blips(events: list) -> set:
-    """Cursors of older connectors' retry notes, and their recovery, that closed
-    within :data:`CONNECTOR_BLIP_SECONDS`.
+def _connector_blips(events: list) -> dict:
+    """Older connectors' retry notes, and their recovery, that closed within
+    :data:`CONNECTOR_BLIP_SECONDS`: each one's cursor mapped to its partner event.
 
     Those connectors posted both on every transient error. A note that stamps
     its state comes from a connector that already waited out the grace window,
     so it was a real outage and is never a blip.
     """
-    hidden: set = set()
+    hidden: dict = {}
     open_failures: dict = {}
     for event in events:
         record = event.message
@@ -2928,8 +2939,19 @@ def _connector_blips(events: list) -> set:
         began = _timestamp_key(failed.message.get("at"))
         ended = _timestamp_key(record.get("at"))
         if began is not None and ended is not None and 0 <= ended - began <= CONNECTOR_BLIP_SECONDS:
-            hidden.update((failed.cursor, event.cursor))
+            hidden[failed.cursor] = event
+            hidden[event.cursor] = failed
     return hidden
+
+
+def _comms_turn_id(record: dict, session_id: str, cursor: int) -> str:
+    identifier = record.get("id")
+    if isinstance(identifier, str) and identifier:
+        return identifier
+    # A record the journal holds without a usable id still has to be nameable,
+    # or the pane cannot tell it from a turn it already holds. The journal's own
+    # cursor is stable across reads.
+    return f"{session_id}:comms#{cursor}"
 
 
 def _connector_health_state(meta: dict, text: object) -> tuple:
@@ -2944,6 +2966,26 @@ def _connector_health_state(meta: dict, text: object) -> tuple:
     if words.endswith("connector delivery recovered"):
         return bus.CONNECTOR_RECOVERED, head
     return None, None
+
+
+def _attachments_of(record: dict, session_id: str) -> list:
+    items = record.get("attachments")
+    found = []
+    for item in items if isinstance(items, list) else ():
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            continue
+        path = item.get("path") if isinstance(item.get("path"), str) else ""
+        folder, _, base = path.rpartition("/")
+        size = item.get("bytes")
+        media = item.get("media_type")
+        found.append({
+            "name": item["name"][:MAX_ATTACHMENT_NAME_CHARS],
+            "stored": base if folder == uploads.CONTAINER_UPLOADS_DIR and base and not base.startswith(".") else None,
+            "bytes": size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else None,
+            "media_type": media[:100] if isinstance(media, str) and media else None,
+            "session": session_id,
+        })
+    return found
 
 
 def _comms_turns(events: list, session_id: str, assistant_name: Optional[str] = None) -> tuple:
@@ -2977,17 +3019,13 @@ def _comms_turns(events: list, session_id: str, assistant_name: Optional[str] = 
             label = f"digest: {meta.get('digest_kind', 'event')}"
         if kind == "answer" and meta.get("late"):
             label = "late answer"
-        spoken, truncated = _present(str(record.get("text") or ""), TEXT_LIMIT, keep="tail")
+        spoken, truncated = _present(str(record.get("text") or ""), MESSAGE_TEXT_LIMIT)
         text = spoken
         if kind == "close" and not text:
             text = "stopped waiting for an answer"
         if text:
-            identifier = record.get("id")
-            if not isinstance(identifier, str) or not identifier:
-                # A record the journal holds without a usable id still has to be
-                # nameable, or the pane cannot tell it from a turn it already
-                # holds. The journal's own cursor is stable across reads.
-                identifier = f"{session_id}:comms#{event.cursor}"
+            identifier = _comms_turn_id(record, session_id, event.cursor)
+            partner = blips.get(event.cursor)
             turns.append(Message(
                 role=role, kind="said", text=text, at=record.get("at") or None,
                 truncated=truncated, via=COMMS_VIA,
@@ -3002,7 +3040,9 @@ def _comms_turns(events: list, session_id: str, assistant_name: Optional[str] = 
                 } if kind == "digest" else None,
                 private=_private_send(kind, source, meta, record.get("text")),
                 party=_party(kind, source, meta),
-                blip=event.cursor in blips,
+                blip=partner is not None,
+                blip_of=_comms_turn_id(partner.message, session_id, partner.cursor) if partner else None,
+                attachments=_attachments_of(record, session_id),
             ))
         if role == "assistant" and spoken:
             # The record's own words, not the rendered ``text``: a ``close``
@@ -3167,13 +3207,13 @@ def _collapsed(text: str) -> str:
     return " ".join(str(text or "").split())
 
 
-#: How much of a truncated turn's tail has to match a copy for the two to be the
-#: same message. Long enough that two different messages do not collide, short
+#: How much of a truncated turn's beginning has to match a copy for the two to be
+#: the same message. Long enough that two different messages do not collide, short
 #: enough to survive any truncation. Load-bearing for the inbound direction only,
 #: where the relay line is built whole from the record while the harness's copy is
-#: kept by its tail; an outbound copy and its turn are truncated by the same rule,
-#: so they compare equal.
-_COPY_TAIL = 200
+#: kept by its beginning; an outbound copy and its turn are truncated by the same
+#: rule, so they compare equal.
+_COPY_HEAD = 200
 
 
 def _without_bus_copies(transcript: list, copies: list) -> list:
@@ -3237,7 +3277,7 @@ def _claims(transcript: list, copies: list) -> set:
     in turns that say the same words — the shape a session posting "done" all day
     actually has. Measured on 5000 turns against 2000 copies: all identical words,
     2.97s turn-first against 0.03s here; 5000 truncated turns against 2000 copies
-    matching nothing — the shape that reaches :func:`_spend_by_tail` rather than
+    matching nothing — the shape that reaches :func:`_spend_by_head` rather than
     this one — 2.71s unindexed against 0.07s. Two numbers because one of them was
     quoted for a path the input never took (!288 review).
     """
@@ -3260,7 +3300,7 @@ def _claims(transcript: list, copies: list) -> set:
         entries = groups.get(key)
         if entries:
             _spend(entries, asking, claimed, spent)
-    _spend_by_tail(transcript, copies, wanted, claimed, spent)
+    _spend_by_head(transcript, copies, wanted, claimed, spent)
     return claimed
 
 
@@ -3297,11 +3337,11 @@ def _spend(entries: list, asking: list, claimed: set, spent: set) -> None:
         spent.add(position)
 
 
-def _spend_by_tail(transcript, copies, wanted, claimed, spent) -> None:
+def _spend_by_head(transcript, copies, wanted, claimed, spent) -> None:
     """The inbound direction's fallback, for copies nothing said exactly.
 
-    A long inbound message is kept by its tail in the transcript and whole in the
-    relay line, so equality never holds and the pane showed the record and the
+    A long inbound message is kept by its beginning in the transcript and whole in
+    the relay line, so equality never holds and the pane showed the record and the
     harness's copy of it.
 
     **Undated copies only, which is the inbound half by construction** — every
@@ -3310,16 +3350,16 @@ def _spend_by_tail(transcript, copies, wanted, claimed, spent) -> None:
     window, and it never needs this path, because a record's text and the harness
     turn that says it are truncated by the same call and compare equal.
 
-    Indexed on the tail rather than scanned: ``spoken.endswith(tail)`` is a
-    suffix comparison for every unspent copy on every truncated turn, which is
-    quadratic on an input this module calls ordinary (copies that match nothing).
+    Indexed on the beginning rather than scanned: ``spoken.startswith(head)`` for
+    every unspent copy on every truncated turn is quadratic on an input this
+    module calls ordinary (copies that match nothing).
     """
     outstanding: dict = {}
     for asking in wanted.values():
         for when, position in asking:
             if when is None and position not in spent:
                 outstanding.setdefault(
-                    (copies[position][0], copies[position][1][-_COPY_TAIL:]), []
+                    (copies[position][0], copies[position][1][:_COPY_HEAD]), []
                 ).append(position)
     if not outstanding:
         return
@@ -3327,9 +3367,9 @@ def _spend_by_tail(transcript, copies, wanted, claimed, spent) -> None:
         if index in claimed or message.kind != "said" or not message.truncated:
             continue
         words = _collapsed(message.text)
-        if len(words) <= _COPY_TAIL:
+        if len(words) <= _COPY_HEAD:
             continue
-        waiting = outstanding.get((message.role, words[-_COPY_TAIL:]))
+        waiting = outstanding.get((message.role, words[:_COPY_HEAD]))
         while waiting:
             position = waiting.pop(0)
             if position in spent:
@@ -3381,7 +3421,7 @@ def _channel_messages(session_id: str) -> list:
         if entry.kind != KIND_QUESTION:
             # Notes are not half of an exchange; see the module docstring.
             continue
-        text, truncated = _present(entry.text, TEXT_LIMIT, keep="tail")
+        text, truncated = _present(entry.text, MESSAGE_TEXT_LIMIT)
         if text:
             built.append(Message(
                 role="assistant", kind="said", text=text, at=entry.at or None,
@@ -3391,7 +3431,7 @@ def _channel_messages(session_id: str) -> list:
         answer = entry.answer
         if answer is None:
             continue
-        text, truncated = _present(answer.text, TEXT_LIMIT, keep="tail")
+        text, truncated = _present(answer.text, MESSAGE_TEXT_LIMIT)
         if text:
             built.append(Message(
                 role="user", kind="said", text=text,

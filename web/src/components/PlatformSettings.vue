@@ -2,12 +2,14 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { archiveProject, fetchPlatformSettings, setPlatformSettings, fetchConversationRequests, parkConversationRequest, releaseConversationRequest, releaseThread } from '../api.js'
 import AssistantSettings from './AssistantSettings.vue'
+import HarnessAuthSettings from './HarnessAuthSettings.vue'
 import IngressStatus from './IngressStatus.vue'
 import RotateAllAssistants from './RotateAllAssistants.vue'
 import SettingsSection from './SettingsSection.vue'
 import SlotEditor from './SlotEditor.vue'
 import SlotRow from './SlotRow.vue'
 import TimeSettings from './TimeSettings.vue'
+import PeopleAccess from './PeopleAccess.vue'
 import { projectColor, projectTextColor } from '../projects.js'
 import { applyChatSettings } from '../operatorChat.js'
 import { assistantName } from '../ratchet.js'
@@ -22,7 +24,9 @@ const emit = defineEmits(['changed', 'open'])
 const SECTIONS = [
   { id: 'fleet', title: 'Fleet' },
   { id: 'assistants', title: 'Assistants' },
+  { id: 'accounts', title: 'Accounts' },
   { id: 'chat', title: 'Chat and display' },
+  { id: 'people', title: 'People and access' },
   { id: 'time', title: 'Time tracking' },
   { id: 'graph', title: 'Graph' },
   { id: 'slots', title: 'Service slots' },
@@ -64,10 +68,16 @@ const remindersState = ref({ dirty: false, saving: false })
 const displayState = ref({ dirty: false, saving: false })
 const time = ref(null)
 const timeState = ref({ dirty: false, saving: false })
-// Mounted on the first visit, so the other sections cost no time-settings read, and
-// kept, so leaving it never drops an unsaved edit's mark.
+// Mounted on the first visit, so the other sections cost no network read on open,
+// and kept, so leaving a section never drops in-flight or unsaved state.
+const accountsSeen = ref(false)
+watch(section, (id) => { if (id === 'accounts') accountsSeen.value = true }, { immediate: true, flush: 'sync' })
 const timeSeen = ref(false)
 watch(section, (id) => { if (id === 'time') timeSeen.value = true }, { immediate: true })
+const peopleAccess = ref(null)
+const peopleState = ref({ dirty: false, saving: false })
+const peopleSeen = ref(false)
+watch(section, (id) => { if (id === 'people') peopleSeen.value = true }, { immediate: true })
 const slotOpen = ref(false)
 const slotName = ref(null)
 const slot = computed(() => props.slots.find(row => row.name === slotName.value) || null)
@@ -98,6 +108,7 @@ const dirtyBySection = computed(() => ({
   fleet: capacityDirty.value,
   assistants: launchState.value.dirty || remindersState.value.dirty,
   chat: displayState.value.dirty || dockDirty.value,
+  people: peopleState.value.dirty,
   time: timeState.value.dirty,
   graph: groupsDirty.value,
 }))
@@ -106,6 +117,7 @@ const savingBySection = computed(() => ({
   fleet: busy.value,
   assistants: launchState.value.saving || remindersState.value.saving,
   chat: displayState.value.saving || dockBusy.value,
+  people: peopleState.value.saving,
   time: timeState.value.saving,
   graph: groupsBusy.value,
 }))
@@ -123,6 +135,7 @@ function discard(ids) {
     if (id === 'fleet' && capacitySaved.value) { cap.value = capacitySaved.value.cap; workerCap.value = capacitySaved.value.workers; error.value = null }
     if (id === 'assistants') { launch.value?.reset(); reminders.value?.reset() }
     if (id === 'chat') { display.value?.reset(); dockKeepLast.value = dockBaseline.value; dockError.value = null }
+    if (id === 'people') peopleAccess.value?.reset()
     if (id === 'time') time.value?.reset()
     if (id === 'graph') readGroups({ fleet_groups: storedGroups, fleet_groups_problem: storedGroupsProblem })
   }
@@ -393,6 +406,10 @@ async function submitThreadRelease() {
           </SettingsSection>
         </div>
 
+        <div v-show="section === 'accounts'" class="settings-panel" data-panel="accounts">
+          <HarnessAuthSettings v-if="accountsSeen" />
+        </div>
+
         <div v-show="section === 'chat'" class="settings-panel" data-panel="chat">
           <SettingsSection title="Chat display" description="How the chat panes show your messages and the working transcript, and what Enter does in the message boxes."
             :dirty="displayState.dirty" save-label="Save chat display" :saving="displayState.saving" @save="display?.save()">
@@ -410,6 +427,9 @@ async function submitThreadRelease() {
           </SettingsSection>
         </div>
 
+        <div v-show="section === 'people'" class="settings-panel" data-panel="people">
+          <PeopleAccess v-if="peopleSeen" ref="peopleAccess" @state="peopleState = $event" />
+        </div>
         <div v-show="section === 'time'" class="settings-panel" data-panel="time">
           <TimeSettings v-if="timeSeen" ref="time" @state="timeState = $event" />
         </div>

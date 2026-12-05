@@ -5,6 +5,18 @@ then pushes. Without a target option it keeps the current-branch push and
 upstream tracking behavior. `--tag NAME`, `--ref REFSPEC`, and
 `--remote NAME` retain their existing meanings.
 
+## Skipping the commit-gate checks with `--bypass`
+
+`gate-push --bypass` (or `lmer gate push --bypass`) skips the working-tree
+commit-gate checks, such as staged files, documentation, code quality,
+pre-commit and the test suite, which describe the checkout rather than the
+commits being pushed. Two checks still run and still block the push: the
+secret scan and the file-permission scan. The push is the last scan before
+data leaves the machine, so a bypassed commit or a red suite cannot publish a
+credential. Allow-list and refspec safety are enforced exactly as without the
+flag. `--bypass` is an operator's escape hatch, not a way past a failing gate:
+an agent uses it only when the operator asked for it.
+
 ## A rebased branch
 
 First obtain explicit human operator permission for the scoped history rewrite.
@@ -160,6 +172,70 @@ A push rejection after green checks is recorded as
 `outcome: pass` with a nonzero `exit_code`; this is not a successful delivery.
 Leased receipts also name the pinned source in `commit_sha`. The existing
 gate-in-flight marker covers checks, push and receipt as before.
+
+### Reading the outcome without the exit status
+
+A pipe (`gate-push 2>&1 | tail`) or a background job can report exit 0 for a
+push the gate blocked. So every push ends with one verdict as its **last
+stdout line**:
+
+```
+GATE-PUSH: PUSHED refs/heads/feature -> origin @ <sha>
+GATE-PUSH: BLOCKED refs/heads/feature -> origin (checks failed: Python Tests)
+GATE-PUSH: FAILED refs/heads/feature -> origin (git push exit 1)
+```
+
+- `PUSHED`: git accepted the push. `<sha>` is the object the source ref named
+  just before the push, read locally, which is what git was asked to send.
+  It is not read back from the remote, and it is missing when the source
+  could not be resolved. `git ls-remote <remote> <ref>` confirms what the
+  remote holds.
+- `BLOCKED`: gate-push refused before running `git push`, so nothing was
+  sent. The allow list, the checks, the ref or remote resolution, or the lease
+  refused the push. The parenthesis says which.
+- `FAILED`: the checks passed, but the push did not complete. The exit code
+  is git's, or 1 when the push command could not be run at all. Part of it
+  may still have landed: with several push URLs, one can accept while the
+  next refuses, and a connection can drop after the remote updated the ref.
+
+The verdict is always one physical line. Line breaks and control characters
+in the ref or the detail are shown as spaces; the record keeps the full text.
+
+Exit codes and what blocks a push are unchanged. An unexpected error still
+exits 1, now after its traceback, a verdict and a receipt. A
+`KeyboardInterrupt` or `SystemExit` is recorded and re-raised. A process
+killed outright (SIGKILL, or a tool timeout that kills it) leaves no verdict
+and no record. **No `GATE-PUSH:` line means the outcome is unknown**: check
+the remote. `--inspect-lease` pushes nothing and prints no verdict.
+
+The same outcome is kept as one **result record** (`lmer_cli.push_result`):
+`result` (`pushed` | `blocked` | `failed`), `ref`, `remote` (credentials
+scrubbed), `dest` (the remote's push URLs, scrubbed, once resolved), `sha` on
+a push, `detail`, `exit_code` and `ts` (UTC). A refused lease records its
+`DEST` as the ref when that is a `refs/heads/` name, and no ref otherwise.
+It is written to the gate receipt as `data.push` (see
+[RUN-STATE.md](./RUN-STATE.md)) and appended to the session's result file,
+`<dir>/<LMER_SESSION_ID>.jsonl`.
+`<dir>` is `$LMER_GATE_PUSH_RESULTS_DIR`, or `/tmp/lmer-gate-push-<euid>` by
+default. Nothing is written without a session id. The directory and file go
+through `lmer_cli.private_tmp` (#262): the directory must belong to this uid
+and nobody else may write to it, and the file must be a regular file this uid
+owns, opened without following a symlink. Both copies are the same
+serialized dict.
+
+The signal-reminder Stop hook reads the session file with the same ownership
+checks. It reports a blocked push as blocked even when the transcript shows a
+command that exited 0. A later `lmer-signal` accounts for a `pushed` record.
+It does not clear a `blocked` or `failed` record, because the hook cannot
+read what the signal said. Only a later record for the same target does: the
+same ref (any ref, when the earlier record has none), and the same `dest`. A
+later record without `dest` never matches one with it; when the earlier
+record has no `dest`, the same `remote` decides. A `pushed` record clears it
+and a `failed` one replaces it, so retries owe one reminder. A `blocked`
+one replaces only a `blocked` one: a refusal pushed nothing, so it cannot
+settle whether a `failed` push landed. An open blocked or failed record takes
+the turn's one reminder ahead of any other milestone. Each record is reminded
+at most once, inside the hook's per-session cap.
 
 Git contracts: [explicit leases](https://git-scm.com/docs/git-push),
 [reference transactions](https://git-scm.com/docs/git-update-ref), and

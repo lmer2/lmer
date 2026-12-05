@@ -1,5 +1,10 @@
 #!/bin/bash
 # Wrapper script for github-review-docs.py hook
-# src is mounted from host, venv is container-native
-export PYTHONPATH="/Agents/global/src:$PYTHONPATH"
-"${LMER_PYTHON:-python3}" /Agents/global/hooks/github-review-docs.py "$@"
+HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HOOK_ROOT="$(cd "${HOOK_DIR}/.." && pwd)"
+if [ -d "${HOOK_ROOT}/src" ]; then
+    export PYTHONPATH="${HOOK_ROOT}/src${PYTHONPATH:+:$PYTHONPATH}"
+elif [ -d "/Agents/global/src" ]; then
+    export PYTHONPATH="/Agents/global/src${PYTHONPATH:+:$PYTHONPATH}"
+fi
+"${LMER_PYTHON:-python3}" "${HOOK_DIR}/github-review-docs.py" "$@"

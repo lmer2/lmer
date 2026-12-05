@@ -1152,6 +1152,16 @@ class TestEmitGateEvent:
         assert data["test_targets"] == ["tests/test_alpha.py",
                                         "tests/test_beta.py"]
 
+    def test_push_result_is_recorded(self, run_env):
+        """gate-push's result record rides the receipt as `data.push` (#706)."""
+        rdir = run_state.run_dir()
+        run_state.write_state(rdir, run_state.seed_state("develop-issue-123", "develop", "t"))
+        record = {"result": "blocked", "ref": "refs/heads/x", "remote": "origin",
+                  "exit_code": 1, "ts": "2026-11-13T22:00:00.000+00:00",
+                  "detail": "checks failed: Python Tests"}
+        run_state.emit_gate_event("gate-push", "fail", exit_code=1, push=record)
+        assert run_state.read_events(rdir, last_n=0)[-1]["data"]["push"] == record
+
     def test_cache_verdict_and_reason_are_recorded(self, run_env):
         rdir = run_state.run_dir()
         run_state.write_state(

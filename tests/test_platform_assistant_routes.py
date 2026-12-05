@@ -74,6 +74,10 @@ ASSISTANT_ROUTES = (
     ("POST", "/api/assistant/requests/{request_id}/reply"),
     ("POST", "/api/assistant/requests/{request_id}/park"),
     ("POST", "/api/assistant/requests/{request_id}/release"),
+    ("GET", "/api/assistant/tasks"),
+    ("POST", "/api/assistant/tasks"),
+    ("POST", "/api/assistant/tasks/{task_id}/clear"),
+    ("POST", "/api/assistant/tasks/{task_id}/note"),
     ("GET", "/api/assistant/config"),
     ("POST", "/api/assistant/config"),
 )
@@ -388,6 +392,39 @@ def test_a_stale_pointer_is_reported_rather_than_repaired(client, platform_root)
     assert assistant.read_state().session_id == "s-gone"
 
 
+def test_the_status_route_reads_activity_for_the_running_session_only(
+    client, platform_root, monkeypatch
+):
+    asked = []
+    monkeypatch.setattr(api.session_io, "session_activity", lambda sid: asked.append(sid) or {
+        "idle_seconds": 1.0, "last_output_at": None,
+        "work": {"state": "working", "waiting_on": None, "seconds": 9.0,
+                 "source": "claude-hooks", "reason": None}})
+
+    idle = client.get("/api/assistant", headers=bearer_header()).json()
+    assert idle["activity"] is None and asked == []
+
+    registry.register("s-first", kind=assistant.KIND, pid=os.getpid(), started_at="2026-07-27T09:00:00Z")
+    first = client.get("/api/assistant", headers=bearer_header()).json()
+    assert first["activity"]["work"]["state"] == "working"
+    assert asked == ["s-first"]
+
+
+def test_a_replaced_assistant_never_shows_its_predecessors_activity(client, platform_root, monkeypatch):
+    readings = {"s-first": {"idle_seconds": 1.0, "last_output_at": None,
+                            "work": {"state": "working", "waiting_on": None, "seconds": 9.0,
+                                     "source": "claude-hooks", "reason": None}}}
+    monkeypatch.setattr(api.session_io, "session_activity", lambda sid: readings.get(sid))
+    registry.register("s-first", kind=assistant.KIND, pid=os.getpid(), started_at="2026-07-27T09:00:00Z")
+    assert client.get("/api/assistant", headers=bearer_header()).json()["activity"]["work"]["state"] == "working"
+
+    registry.remove("s-first", force=True)
+    registry.register("s-second", kind=assistant.KIND, pid=os.getpid(), started_at="2026-07-27T10:00:00Z")
+    second = client.get("/api/assistant", headers=bearer_header()).json()
+    assert second["session_id"] == "s-second"
+    assert second["activity"] is None, "the new session has no reading of its own yet"
+
+
 # --- POST /api/assistant/start ------------------------------------------------
 
 def test_starting_the_assistant_over_the_route(client, config, long_lived):
@@ -448,7 +485,7 @@ def test_a_refused_start_does_not_rewrite_the_live_ones_environment(
 
     A start writes the assistant's 0600 env file, and the live session read that
     file at launch — so the refusal has to come *first*. The reachability answer
-    is changed under the running assistant here (an operator installing docker, or
+    is changed under the running assistant here (podman disappearing or
     rebinding the platform), which is what makes the bytes differ if anything
     re-derives them: a route that prepared the environment itself, or called
     ``stop`` before ``start``, fails here rather than in production.
@@ -458,7 +495,11 @@ def test_a_refused_start_does_not_rewrite_the_live_ones_environment(
 
     with running(client):
         before = assistant.env_file_path().read_bytes()
-        monkeypatch.setattr(cfg, "detect_runtime", lambda: "docker")
+
+        def missing_runtime():
+            raise cfg.RuntimeErrorDetect("podman is required")
+
+        monkeypatch.setattr(cfg, "detect_runtime", missing_runtime)
 
         assert client.post(
             "/api/assistant/start", headers=bearer_header()

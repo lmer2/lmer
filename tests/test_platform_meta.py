@@ -389,7 +389,7 @@ def test_forgetting_a_run_takes_its_metadata_with_it(tracked, platform_root):
     orchestrator, so the verb that ends the tracking ends the note too."""
     meta.write(*RUN, title="nightly review", description="the why")
 
-    assert runs.forget(*RUN) is True
+    assert runs.forget(*RUN).tracked is True
     assert meta.read(*RUN).empty is True
     assert meta.load_all() == {}
 
@@ -409,7 +409,7 @@ def test_forgetting_one_run_leaves_another_runs_metadata_alone(platform_root):
 def test_forgetting_a_run_that_was_never_described_is_not_an_error(
     tracked, platform_root
 ):
-    assert runs.forget(*RUN) is True
+    assert runs.forget(*RUN).tracked is True
 
 
 def test_a_failure_to_drop_metadata_does_not_fail_the_forget(
@@ -425,7 +425,7 @@ def test_a_failure_to_drop_metadata_does_not_fail_the_forget(
     original = meta.drop
     meta.drop = refuse
     try:
-        assert runs.forget(*RUN) is True
+        assert runs.forget(*RUN).tracked is True
     finally:
         meta.drop = original
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
+import os
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -14,6 +16,7 @@ from lmer_cli import assistant_mentions
 from lmer_platform import api, assistant, ingress, ingress_store, mention_routing
 from lmer_platform import config as cfg
 from matrix_chat.client import MatrixError
+from slack_chat import push, registry
 from slack_chat.client import SlackError
 from slack_sdk.socket_mode.request import SocketModeRequest
 from tests.test_assistant_mentions import (
@@ -22,6 +25,9 @@ from tests.test_assistant_mentions import (
 )
 from lmer_platform import daemon, project_requests
 from tests.timing_budgets import JOIN
+
+PUSH_CHANNEL = "C0PUSHED"
+PUSH_THREAD = "1700000000.000100"
 
 
 def manager(monkeypatch, *, matrix=False):
@@ -86,6 +92,7 @@ def fake_socket(monkeypatch, transports):
             self.send_socket_mode_response = AsyncMock()
             self.connected = False
             self.closed = False
+            self.current_session = None
             instances.append(self)
 
         async def issue_new_wss_url(self):
@@ -93,6 +100,7 @@ def fake_socket(monkeypatch, transports):
 
         async def connect(self):
             self.connected = True
+            self.current_session = object()
 
         async def is_connected(self):
             return self.connected
@@ -100,6 +108,7 @@ def fake_socket(monkeypatch, transports):
         async def close(self):
             self.closed = True
             self.connected = False
+            self.current_session = None
 
         async def emit(self, event):
             request = SocketModeRequest(type="events_api", envelope_id="envelope", payload={"event": event})
@@ -664,3 +673,201 @@ def test_daemon_run_alone_receives_mentions(monkeypatch, log_level, fake_socket,
     assert daemon.main(["run", "--log-level", log_level]) == 0
     assert len(seen) == 1
     assert fake_socket[0][0].closed
+
+
+# -- Socket Mode push as a hint to thread connectors (#687) ----------------------
+
+
+
+def _thread_reply(ts="1700000100.000100", *, channel_type="channel", thread_ts=PUSH_THREAD):
+    return {"type": "message", "channel": PUSH_CHANNEL, "channel_type": channel_type,
+            "user": "U0HUMAN", "text": "a reply nobody should store", "ts": ts, "thread_ts": thread_ts}
+
+
+def _activity(push, directory):
+    path = directory / push.ACTIVITY_FILE
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+@pytest.fixture
+def push_dirs(tmp_path, monkeypatch):
+    monkeypatch.setattr(registry, "REGISTRY_DIR", str(tmp_path))
+    directory = push.thread_directory(PUSH_CHANNEL, PUSH_THREAD)
+    directory.mkdir(parents=True)
+    (directory / "owner.json").write_text(json.dumps({"thread": ["slack", PUSH_CHANNEL, PUSH_THREAD],
+                                                      "pid": os.getpid()}))
+    return push, directory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel_type", ["channel", "group"])
+async def test_a_thread_reply_becomes_a_hint_and_never_a_request(monkeypatch, fake_socket, push_dirs, caplog, channel_type):
+    push, directory = push_dirs
+    component = manager(monkeypatch)
+    caplog.set_level("INFO")
+    async with component.lifespan(None):
+        await until(lambda: component.snapshot()["slack"]["up"])
+        socket = fake_socket[0][0]
+        await socket.emit(_thread_reply(channel_type=channel_type))
+        socket.send_socket_mode_response.assert_awaited_once()
+        activity = json.loads((directory / push.ACTIVITY_FILE).read_text())
+        assert activity["recent"] == ["1700000100.000100"]
+        assert "last_thread_event_at" not in component.snapshot()["slack"]
+        assert not assistant.read_state().pending
+        assert not ingress_store.pending("slack")
+    assert "assistant_ingress_dropped" not in caplog.text
+    assert "a reply nobody should store" not in caplog.text
+    for path in directory.parent.parent.rglob("*.json"):
+        assert "a reply nobody should store" not in path.read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", [
+    {"type": "message", "channel": PUSH_CHANNEL, "channel_type": "channel", "ts": "1700000100.000100"},
+    _thread_reply(ts=PUSH_THREAD),
+])
+async def test_other_channel_messages_are_acked_quietly(monkeypatch, fake_socket, push_dirs, caplog, event):
+    """A top-level message, or a thread's root, hints nothing and is not a dropped request."""
+    push, directory = push_dirs
+    component = manager(monkeypatch)
+    caplog.set_level("INFO")
+    async with component.lifespan(None):
+        await until(lambda: component.snapshot()["slack"]["up"])
+        await fake_socket[0][0].emit(dict(event))
+        fake_socket[0][0].send_socket_mode_response.assert_awaited_once()
+    assert not _activity(push, directory).get("recent")
+    assert "assistant_ingress_dropped" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_dm_still_reaches_the_inbox_path(monkeypatch, fake_socket, push_dirs):
+    component = manager(monkeypatch)
+    async with component.lifespan(None):
+        await until(lambda: component.snapshot()["slack"]["up"])
+        await fake_socket[0][0].emit(_thread_reply(channel_type="im"))
+    assert not _activity(*push_dirs).get("recent")
+
+
+@pytest.mark.asyncio
+async def test_each_connect_nudges_live_connectors_and_health_follows_the_socket(monkeypatch, fake_socket, push_dirs):
+    push, directory = push_dirs
+    monkeypatch.setattr(push, "HEARTBEAT_SECONDS", 0.0)
+    component = manager(monkeypatch)
+    publisher_root = push.push_root(component.env["SLACK_BOT_TOKEN"])
+    health = publisher_root / push.HEALTH_FILE
+    activity = directory / push.ACTIVITY_FILE
+    async with component.lifespan(None):
+        await until(lambda: health.exists())
+        # Nudged before health is published, so a connector that sees push live has its nudge.
+        first = json.loads(activity.read_text())["nudge"]
+        assert first == json.loads(health.read_text())["connected_since"]
+        beat = json.loads(health.read_text())["heartbeat_at"]
+        await until(lambda: health.exists() and json.loads(health.read_text())["heartbeat_at"] > beat)
+
+        socket = fake_socket[0][0]
+        socket.connected = False
+        await until(lambda: not health.exists())
+        socket.connected = True
+        await until(lambda: health.exists())
+        assert json.loads(activity.read_text())["nudge"] > first, "a reconnect nudges again"
+    assert not health.exists(), "a stopped daemon is not pushing"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_push_record_never_takes_ingress_down(monkeypatch, fake_socket, push_dirs, caplog):
+    push, directory = push_dirs
+
+    def unwritable(*args, **kwargs):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(push.Publisher, "thread_event", unwritable)
+    monkeypatch.setattr(push.Publisher, "connected", unwritable)
+    component = manager(monkeypatch)
+    caplog.set_level("INFO")
+    async with component.lifespan(None):
+        await until(lambda: component.snapshot()["slack"]["up"])
+        socket = fake_socket[0][0]
+        await socket.emit(_thread_reply())
+        socket.send_socket_mode_response.assert_awaited_once()
+        await socket.emit(slack_event())
+        assert len(assistant.read_state().pending) == 1, "mentions still arrive"
+        assert component.snapshot()["slack"]["up"] and len(fake_socket[0]) == 1
+    assert "slack_push_hint_failed" in caplog.text and "slack_push_connect_failed" in caplog.text
+    assert "assistant_ingress_dropped" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_push_health_starts_over_after_an_unexpected_error(monkeypatch, fake_socket, push_dirs, caplog):
+    """Until the next reconnect push would stay off; it restarts after a pause instead."""
+    push, _ = push_dirs
+    monkeypatch.setattr(push, "HEARTBEAT_SECONDS", 0.0)
+    failures, connects = [RuntimeError("unexpected")], []
+    original_heartbeat, original_connected = push.Publisher.heartbeat, push.Publisher.connected
+
+    def heartbeat(self):
+        if failures:
+            raise failures.pop()
+        return original_heartbeat(self)
+
+    monkeypatch.setattr(push.Publisher, "heartbeat", heartbeat)
+    monkeypatch.setattr(push.Publisher, "connected", lambda self: connects.append(1) or original_connected(self))
+    component = manager(monkeypatch)
+    health = push.push_root(component.env["SLACK_BOT_TOKEN"]) / push.HEALTH_FILE
+    caplog.set_level("INFO")
+    async with component.lifespan(None):
+        await until(lambda: len(connects) == 2)
+        await until(lambda: health.exists())
+        assert component.snapshot()["slack"]["up"] and len(fake_socket[0]) == 1, "the socket never dropped"
+    assert "slack_push_health_failed error=RuntimeError" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_sdk_error_on_a_live_socket_is_not_a_reconnect(monkeypatch, fake_socket, push_dirs):
+    push, directory = push_dirs
+    calls = []
+    original = push.Publisher.connected
+    monkeypatch.setattr(push.Publisher, "connected", lambda self: calls.append(1) or original(self))
+    component = manager(monkeypatch)
+    async with component.lifespan(None):
+        await until(lambda: calls)
+        component._failure("slack", ingress.IngressError("transient_sdk_error"))
+        await until(lambda: component.snapshot()["slack"]["up"])
+        await asyncio.sleep(1.5)
+    assert calls == [1], "the socket never dropped, so connectors were nudged once"
+
+
+@pytest.mark.asyncio
+async def test_a_new_socket_session_is_a_reconnect_though_no_sample_saw_it_down(monkeypatch, fake_socket, push_dirs):
+    """A refresh Slack asks for swaps sessions back to back; the nudge still follows."""
+    push, directory = push_dirs
+    component = manager(monkeypatch)
+    activity = directory / push.ACTIVITY_FILE
+    async with component.lifespan(None):
+        await until(lambda: activity.exists())
+        first = json.loads(activity.read_text())["nudge"]
+        fake_socket[0][0].current_session = object()
+        await until(lambda: json.loads(activity.read_text())["nudge"] > first)
+
+
+@pytest.mark.asyncio
+async def test_push_health_keeps_beating_while_a_mention_replay_is_slow(monkeypatch, fake_socket, push_dirs):
+    push, _ = push_dirs
+    monkeypatch.setattr(push, "HEARTBEAT_SECONDS", 0.0)
+    component = manager(monkeypatch)
+    health = push.push_root(component.env["SLACK_BOT_TOKEN"]) / push.HEALTH_FILE
+    held = asyncio.Event()
+    original = component._replay
+
+    async def slow(transport, client):
+        if transport == "slack" and health.exists():
+            await held.wait()
+        return await original(transport, client)
+
+    monkeypatch.setattr(component, "_replay", slow)
+    async with component.lifespan(None):
+        try:
+            await until(lambda: health.exists())
+            beat = json.loads(health.read_text())["heartbeat_at"]
+            await until(lambda: health.exists() and json.loads(health.read_text())["heartbeat_at"] > beat)
+        finally:
+            held.set()

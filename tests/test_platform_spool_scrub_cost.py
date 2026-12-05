@@ -7,8 +7,13 @@ reads directly, then pin that the memo standing in for repeated scrubs never
 serves text a scrub would have masked.
 """
 
+import json
 import pathlib
 import sqlite3
+import subprocess
+import sys
+import textwrap
+import threading
 
 import pytest
 
@@ -17,6 +22,25 @@ from tests.conftest import strip_lmer_env
 from tests.test_platform_transcripts import plant_session
 
 STRINGS_PER_NOTE = 10
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+# One spool-load measurement, run in a fresh interpreter (#707).
+_MEASURE = textwrap.dedent("""
+    import json, sys
+    import pytest
+    from lmer_platform import config, project_context, projects, store
+    from tests import test_platform_spool_scrub_cost as cost
+    store.PLATFORM_DIR = sys.argv[1] + "/platform"
+    config.ensure_secret(config.load({"lmer_bin": sys.argv[1] + "/lmer"}))
+    projects.migrate()
+    for workspace in (None, "alpha", "beta"):
+        with project_context.bound(workspace):
+            config.mint_assistant_credential()
+    patch = pytest.MonkeyPatch()
+    # Fills one-time memos (the secret's resolved path) that would otherwise
+    # count against whichever size went first.
+    cost._cold_load_cost(patch, 1)
+    print(json.dumps([cost._cold_load_cost(patch, 3), cost._cold_load_cost(patch, 300)]))
+""")
 
 
 @pytest.fixture
@@ -53,19 +77,25 @@ def _save_spool(notes):
 
 
 class _Reads:
-    """Counts sqlite opens and file reads while it is installed."""
+    """Counts sqlite opens and file reads on this thread while it is installed.
+
+    This thread only: the patches are process-wide, and a spawn watcher an earlier
+    test left running reads its session's registry entry when that child exits,
+    which would land in whichever load was being counted.
+    """
 
     def __init__(self, monkeypatch):
         self.connects = 0
         self.files = 0
+        self.thread = threading.get_ident()
         connect, read_text = sqlite3.connect, pathlib.Path.read_text
 
         def counting_connect(*args, **kwargs):
-            self.connects += 1
+            self.connects += threading.get_ident() == self.thread
             return connect(*args, **kwargs)
 
         def counting_read_text(path, *args, **kwargs):
-            self.files += 1
+            self.files += threading.get_ident() == self.thread
             return read_text(path, *args, **kwargs)
 
         monkeypatch.setattr(sqlite3, "connect", counting_connect)
@@ -101,15 +131,37 @@ def _cold_load_cost(monkeypatch, count):
     return reads.connects, reads.files
 
 
-def test_a_large_spool_costs_the_same_reads_as_a_small_one(fleet, monkeypatch):
-    # The first load fills one-time memos (the secret's resolved path) that
-    # would otherwise count against whichever size went first.
-    _cold_load_cost(monkeypatch, 1)
-    small = _cold_load_cost(monkeypatch, 3)
-    large = _cold_load_cost(monkeypatch, 300)
+def test_a_large_spool_costs_the_same_reads_as_a_small_one(tmp_path, monkeypatch):
+    """Measured in a fresh interpreter on a platform directory of its own (#707).
+
+    The credential memo in config is one slot for the whole process, so any
+    other thread resolving a credential between two lookups in one load (a
+    watcher or reconcile loop an earlier test left pointed at the current
+    PLATFORM_DIR) evicts it and adds one read: ``(2, 4) != (2, 3)``.
+    """
+    strip_lmer_env(monkeypatch)
+    child = subprocess.run(
+        [sys.executable, "-c", _MEASURE, str(tmp_path / "isolated")],
+        cwd=REPO_ROOT, capture_output=True, text=True, timeout=300,
+    )
+    assert child.returncode == 0, child.stderr[-4000:]
+    small, large = (tuple(cost) for cost in json.loads(child.stdout.splitlines()[-1]))
     assert large == small
     connects, files = large
     assert connects < 10 and files < 10
+
+
+def test_the_read_count_leaves_out_other_threads(fleet, monkeypatch):
+    """Another thread's read during a load is not the load's cost."""
+    other = pathlib.Path(store.PLATFORM_DIR) / "other.txt"
+    other.write_text("x")
+    with monkeypatch.context() as patch:
+        reads = _Reads(patch)
+        reader = threading.Thread(target=other.read_text)
+        reader.start()
+        reader.join()
+        other.read_text()
+    assert reads.files == 1
 
 
 def test_a_warm_spool_load_scrubs_nothing(fleet, monkeypatch):

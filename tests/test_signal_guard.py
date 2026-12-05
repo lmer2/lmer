@@ -1,4 +1,5 @@
 """Tests for the orchestrator signal-reminder Stop hook (hooks/signal_guard.py)."""
+import ast
 import json
 import os
 import re
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from hooks import signal_guard as guard
 from hooks.signal_guard import (
     ANSWER_SUFFIX,
     CLOSED_SUFFIX,
@@ -35,9 +37,20 @@ from hooks.signal_guard import (
     unsignalled_milestone,
     write_marker,
 )
+from lmer_cli import push_result
 
 REPO_ROOT = Path(__file__).parent.parent
+
+# gate-push result record times (#706).
+PUSH_AT = "2026-11-13T22:00:00.000+00:00"
+BEFORE_PUSH = "2026-11-13T21:59:00.000Z"
+AFTER_PUSH = "2026-11-13T22:01:00.000Z"
 HOOK = REPO_ROOT / "hooks" / "signal_guard.py"
+
+# The stand-in milestone for tests about the walk's mechanics (ordering,
+# is_error, suppressors) rather than about one pattern.
+MILESTONE_CMD = "gitlab-review group/proj --host git.example.com --create-mr --title x"
+MILESTONE_LABEL = "gitlab-review --create-mr"
 
 # One representative hit and one near-miss per pattern family. Spellings are the
 # real ones — `--review-file` posts a review on both reviewer CLIs, and the
@@ -47,10 +60,6 @@ HOOK = REPO_ROOT / "hooks" / "signal_guard.py"
 # prevents. The near-misses are the boundary cases the character classes and the
 # quote-stripping exist for.
 MILESTONE_HITS = [
-    ("gate-push", "gate-push"),
-    ("gate-push", "bin/gate-push --no-verify"),
-    ("gate-push", 'gate-push; work log "pushed the fix round"'),
-    ("gate-push", "gate-push && echo ok"),
     ("gitlab-review --create-mr",
      "gitlab-review group/proj --host git.example.com --create-mr --title x"),
     ("gitlab-review --review-file",
@@ -82,6 +91,13 @@ MILESTONE_MISSES = [
     "GITLAB_PROJECT=g/p GITLAB_MR_ID=42 GITLAB_REVIEW_FILE=/tmp/r.json "
     "bash /Agents/global/hooks/gitlab-review-post-review.sh",
     'grep "gate-push" notes.md',
+    # gate-push is read from its result records, never from command text
+    # (#706): a piped push that was blocked looks exactly like these.
+    "gate-push",
+    "bin/gate-push --no-verify",
+    'gate-push; work log "pushed the fix round"',
+    "gate-push 2>&1 | tail -5",
+    "cat <<EOF > brief.md\nrun gate-push before merging\nEOF",
     # Measured false positives before quote-stripping: whitespace inside quotes
     # is a boundary like any other, so a command that merely talks about a
     # milestone matched. Three of those burn the whole nudge cap.
@@ -288,20 +304,20 @@ class TestMilestonePatterns:
         assert unsignalled_milestone([_assistant_text("next I run gate-push")]) is None
 
     def test_malformed_events_skipped(self):
-        events = [None, "junk", {"type": "assistant"}, _assistant_bash("gate-push")]
-        assert unsignalled_milestone(events)[0] == "gate-push"
+        events = [None, "junk", {"type": "assistant"}, _assistant_bash(MILESTONE_CMD)]
+        assert unsignalled_milestone(events)[0] == MILESTONE_LABEL
 
     def test_a_quoted_mention_beside_a_real_invocation_still_counts(self):
         # Stripping the quoted span must not swallow the real command next to it.
-        events = [_assistant_bash('echo "about to gate-push" && gate-push')]
-        assert unsignalled_milestone(events)[0] == "gate-push"
+        events = [_assistant_bash('echo "gitlab-review x --create-mr" && ' + MILESTONE_CMD)]
+        assert unsignalled_milestone(events)[0] == MILESTONE_LABEL
 
     def test_an_unquoted_mention_in_a_heredoc_body_is_a_known_false_positive(self):
         # Measured limit, documented rather than claimed away: quote-stripping
         # cannot see heredoc bodies, so prose there still reads as an
         # invocation. The nudge cap is what bounds the cost.
-        command = "cat <<EOF > notes.md\nrun gate-push before merging\nEOF"
-        assert unsignalled_milestone([_assistant_bash(command)])[0] == "gate-push"
+        command = "cat <<EOF > notes.md\ngitlab-review g/p --create-mr\nEOF"
+        assert unsignalled_milestone([_assistant_bash(command)])[0] == MILESTONE_LABEL
 
 
 # ---- pattern list vs. reality (drift guard) -----------------------------------
@@ -369,7 +385,6 @@ class TestPatternsMatchRealCommands:
 
     def test_bin_rows_name_a_real_bin_script(self):
         bare = [label for label, _ in _MILESTONE_PATTERNS if " --" not in label]
-        assert bare, "expected at least one bare-command row (gate-push)"
         for label in bare:
             assert (REPO_ROOT / "bin" / label).exists()
 
@@ -395,6 +410,9 @@ class TestPatternsMatchRealCommands:
         # And the bare form, which carries no verb at all, is still a milestone.
         assert _is_signal('lmer-signal "the MR is up"')
         assert not _is_signal("lmer-signal thread open #a-channel")
+        # Offering a document (#702) reports nothing either.
+        assert not _is_signal("lmer-signal offer spec.md plan.md")
+        assert not _is_signal("lmer-signal withdraw plan.md")
 
     def test_the_completion_status_value_is_a_real_choice(self):
         # The row matches `--status=complete` specifically, so the *value* has to
@@ -430,39 +448,39 @@ def _status_actions(parser):
 class TestIsErrorCorrelation:
     def test_failed_milestone_does_not_trip(self):
         events = [
-            _assistant_bash("gate-push", tool_id="t1"),
+            _assistant_bash(MILESTONE_CMD, tool_id="t1"),
             _tool_result("Exit code 1: tests failed", tool_use_id="t1", is_error=True),
         ]
         assert unsignalled_milestone(events) is None
 
     def test_successful_milestone_trips(self):
         events = [
-            _assistant_bash("gate-push", tool_id="t1"),
+            _assistant_bash(MILESTONE_CMD, tool_id="t1"),
             _tool_result("pushed", tool_use_id="t1", is_error=False),
         ]
-        assert unsignalled_milestone(events)[0] == "gate-push"
+        assert unsignalled_milestone(events)[0] == MILESTONE_LABEL
 
     def test_uncorrelatable_milestone_counts_as_succeeded(self):
         # A real milestone must not be dropped silently; the cost of being
         # wrong here is one reminder.
-        events = [_assistant_bash("gate-push", tool_id="t1"),
+        events = [_assistant_bash(MILESTONE_CMD, tool_id="t1"),
                   _tool_result("pushed", tool_use_id="t-other")]
-        assert unsignalled_milestone(events)[0] == "gate-push"
+        assert unsignalled_milestone(events)[0] == MILESTONE_LABEL
 
     def test_failed_signal_does_not_suppress(self):
         events = [
-            _assistant_bash("gate-push", tool_id="t1"),
+            _assistant_bash(MILESTONE_CMD, tool_id="t1"),
             _tool_result("pushed", tool_use_id="t1"),
             _assistant_bash('lmer-signal "pushed"', tool_id="t2"),
             _tool_result("Exit code 3: no channel", tool_use_id="t2", is_error=True),
         ]
-        assert unsignalled_milestone(events)[0] == "gate-push"
+        assert unsignalled_milestone(events)[0] == MILESTONE_LABEL
 
     def test_uncorrelatable_signal_counts_as_delivered(self):
         # Opposite direction from the milestone: fail toward not nagging a
         # session that did the right thing.
         events = [
-            _assistant_bash("gate-push", tool_id="t1"),
+            _assistant_bash(MILESTONE_CMD, tool_id="t1"),
             _assistant_bash('lmer-signal "pushed"', tool_id="t2"),
             _tool_result("ok", tool_use_id="t-other"),
         ]
@@ -470,7 +488,7 @@ class TestIsErrorCorrelation:
 
     def test_failed_then_retried_signal_suppresses(self):
         events = [
-            _assistant_bash("gate-push", tool_id="t1"),
+            _assistant_bash(MILESTONE_CMD, tool_id="t1"),
             _assistant_bash('lmer-signal "pushed"', tool_id="t2"),
             _tool_result("Exit code 3", tool_use_id="t2", is_error=True),
             _assistant_bash('lmer-signal "pushed"', tool_id="t3"),
@@ -485,7 +503,7 @@ class TestOrdering:
     def test_milestone_then_signal_is_silent(self):
         events = [
             _user_text("push the fixes"),
-            _assistant_bash("gate-push"),
+            _assistant_bash(MILESTONE_CMD),
             _assistant_bash('lmer-signal "fixes pushed"'),
         ]
         assert unsignalled_milestone(events) is None
@@ -493,7 +511,7 @@ class TestOrdering:
     def test_signal_then_milestone_still_pending(self):
         # The run signalled its previous milestone and then produced another.
         events = [
-            _assistant_bash("gate-push", tool_id="t1"),
+            _assistant_bash(MILESTONE_CMD, tool_id="t1"),
             _assistant_bash('lmer-signal "round 1 pushed"', tool_id="t2"),
             _assistant_bash("gitlab-review group/proj 42 --review-file r.json",
                             tool_id="t3"),
@@ -502,13 +520,13 @@ class TestOrdering:
         assert milestone == ("gitlab-review --review-file", "t3")
 
     def test_newest_milestone_wins_the_key(self):
-        events = [_assistant_bash("gate-push", tool_id="t1"),
-                  _assistant_bash("gate-push", tool_id="t2")]
+        events = [_assistant_bash(MILESTONE_CMD, tool_id="t1"),
+                  _assistant_bash(MILESTONE_CMD, tool_id="t2")]
         assert unsignalled_milestone(events)[1] == "t2"
 
     def test_missing_tool_id_falls_back_to_the_pattern_key(self):
-        assert unsignalled_milestone([_assistant_bash("gate-push")])[1] == \
-            "pattern:gate-push"
+        assert unsignalled_milestone([_assistant_bash(MILESTONE_CMD)])[1] == \
+            f"pattern:{MILESTONE_LABEL}"
 
 
 class TestSignalRecognition:
@@ -522,9 +540,9 @@ class TestSignalRecognition:
         'work log "will lmer-signal after the gate"',
     ])
     def test_a_quoted_mention_does_not_suppress(self, command):
-        events = [_assistant_bash("gate-push", tool_id="t1"),
+        events = [_assistant_bash(MILESTONE_CMD, tool_id="t1"),
                   _assistant_bash(command, tool_id="t2")]
-        assert unsignalled_milestone(events) == ("gate-push", "t1")
+        assert unsignalled_milestone(events) == (MILESTONE_LABEL, "t1")
 
     @pytest.mark.parametrize("command", [
         'lmer-signal "round 1 posted"',
@@ -533,7 +551,7 @@ class TestSignalRecognition:
         'echo "posted" && lmer-signal "round 1 posted"',
     ])
     def test_real_invocations_suppress(self, command):
-        events = [_assistant_bash("gate-push", tool_id="t1"),
+        events = [_assistant_bash(MILESTONE_CMD, tool_id="t1"),
                   _assistant_bash(command, tool_id="t2")]
         assert unsignalled_milestone(events) is None
 
@@ -552,11 +570,11 @@ class TestTranscriptEndsSignalled:
             [_assistant_bash('lmer-signal "done"')]) is True
 
     def test_no_signal_at_all(self):
-        assert transcript_ends_signalled([_assistant_bash("gate-push")]) is False
+        assert transcript_ends_signalled([_assistant_bash(MILESTONE_CMD)]) is False
 
     def test_a_milestone_after_the_signal_is_not_signalled(self):
         events = [_assistant_bash('lmer-signal "round 1"', tool_id="t1"),
-                  _assistant_bash("gate-push", tool_id="t2")]
+                  _assistant_bash(MILESTONE_CMD, tool_id="t2")]
         assert transcript_ends_signalled(events) is False
 
     def test_a_failed_signal_does_not_count(self):
@@ -685,11 +703,11 @@ class TestNewestOpenQuestionId:
 class TestTranscriptHasSignal:
     def test_true_for_any_successful_signal(self):
         events = [_assistant_bash('lmer-signal "x"', tool_id="t1"),
-                  _assistant_bash("gate-push", tool_id="t2")]
+                  _assistant_bash(MILESTONE_CMD, tool_id="t2")]
         assert transcript_has_signal(events) is True   # even with work after it
 
     def test_false_without_one(self):
-        assert transcript_has_signal([_assistant_bash("gate-push")]) is False
+        assert transcript_has_signal([_assistant_bash(MILESTONE_CMD)]) is False
 
     def test_false_when_the_signal_failed(self):
         events = [_assistant_bash('lmer-signal "x"', tool_id="t1"),
@@ -818,7 +836,7 @@ class TestIterMessages:
     def test_parses_and_skips_bad_lines(self, tmp_path):
         path = tmp_path / "t.jsonl"
         path.write_text(
-            json.dumps(_assistant_bash("gate-push")) + "\nnot json\n\n"
+            json.dumps(_assistant_bash(MILESTONE_CMD)) + "\nnot json\n\n"
             + json.dumps(_user_text("q")) + "\n"
         )
         events = iter_messages(str(path))
@@ -837,8 +855,8 @@ GUARD_ENV_VARS = (
     # file (#407), so a stray one from anywhere in the suite decides these
     # tests' outcome instead of the fixture.
     "LMER_COMMS_LOG",
-    # A headless session running the suite exports it, and the hook skips.
-    "LMER_NONINTERACTIVE",
+    # A fan-out child running the suite exports it, and the hook skips.
+    "LMER_FANOUT_CHILD",
 )
 
 
@@ -960,7 +978,7 @@ class TestMainTranscriptTrigger:
 
     def test_silent_when_the_milestone_command_failed(self, tmp_path, session, empty_bin):
         transcript = _write_transcript(tmp_path, [
-            _assistant_bash("gate-push", tool_id="t1"),
+            _assistant_bash(MILESTONE_CMD, tool_id="t1"),
             _tool_result("Exit code 1: suite failed", tool_use_id="t1", is_error=True),
         ])
         env = _guard_env(empty_bin, session, _channel_dir(tmp_path))
@@ -1049,7 +1067,7 @@ class TestMainChannelSuppressors:
         # alongside an unsignalled milestone — suppressed, baseline advances.
         (ask_dir / ("000002" + SIGNAL_SUFFIX)).write_text("{}\n")
         first_milestone = _write_transcript(
-            tmp_path, [_assistant_bash("gate-push", tool_id="t1")])
+            tmp_path, [_assistant_bash(MILESTONE_CMD, tool_id="t1")])
         assert _run_hook({"transcript_path": first_milestone}, env).stdout.strip() == ""
         marker = json.loads(marker_path.read_text())
         assert marker["signal_baseline"] == 2
@@ -1058,8 +1076,8 @@ class TestMainChannelSuppressors:
         # Stop 3: a further unsignalled milestone, no new signal file — the
         # suppression is spent, so this one is nudged.
         second_milestone = _write_transcript(
-            tmp_path, [_assistant_bash("gate-push", tool_id="t1"),
-                       _assistant_bash("gate-push", tool_id="t2")])
+            tmp_path, [_assistant_bash(MILESTONE_CMD, tool_id="t1"),
+                       _assistant_bash(MILESTONE_CMD, tool_id="t2")])
         third = _run_hook({"transcript_path": second_milestone}, env)
         assert json.loads(third.stdout)["decision"] == "block"
 
@@ -1070,7 +1088,7 @@ class TestMainChannelSuppressors:
         env = _guard_env(empty_bin, session, ask_dir)
 
         # Stop 1: unsignalled milestone, empty channel dir → nudged.
-        first_turn = _write_transcript(tmp_path, [_assistant_bash("gate-push", "t1")])
+        first_turn = _write_transcript(tmp_path, [_assistant_bash(MILESTONE_CMD, "t1")])
         assert json.loads(_run_hook({"transcript_path": first_turn}, env).stdout)[
             "decision"] == "block"
 
@@ -1078,15 +1096,15 @@ class TestMainChannelSuppressors:
         # arrives with it → the signal accounts for it, so this stop is silent.
         (ask_dir / ("000001" + SIGNAL_SUFFIX)).write_text("{}\n")
         second_turn = _write_transcript(
-            tmp_path, [_assistant_bash("gate-push", "t1"), _assistant_bash("gate-push", "t2")])
+            tmp_path, [_assistant_bash(MILESTONE_CMD, "t1"), _assistant_bash(MILESTONE_CMD, "t2")])
         second = _run_hook({"transcript_path": second_turn}, env)
         assert second.stdout.strip() == ""
 
         # Stop 3: yet another milestone, no new signal → the suppression is
         # spent and this one is nudged.
         third_turn = _write_transcript(
-            tmp_path, [_assistant_bash("gate-push", "t1"), _assistant_bash("gate-push", "t2"),
-                       _assistant_bash("gate-push", "t3")])
+            tmp_path, [_assistant_bash(MILESTONE_CMD, "t1"), _assistant_bash(MILESTONE_CMD, "t2"),
+                       _assistant_bash(MILESTONE_CMD, "t3")])
         assert json.loads(_run_hook({"transcript_path": third_turn}, env).stdout)[
             "decision"] == "block"
 
@@ -1111,7 +1129,7 @@ class TestReviewReplays:
         marker_path = Path(MARKER_TEMPLATE.format(session=session))
 
         # Stop 1 — pushed, nothing signalled.
-        turn_one = [_assistant_bash("gate-push", tool_id="t1"),
+        turn_one = [_assistant_bash(MILESTONE_CMD, tool_id="t1"),
                     _tool_result("pushed", tool_use_id="t1")]
         first = _run_hook({"transcript_path": _write_transcript(tmp_path, turn_one)}, env)
         assert json.loads(first.stdout)["decision"] == "block"
@@ -1155,7 +1173,7 @@ class TestReviewReplays:
         transcript = _write_transcript(tmp_path, [
             _assistant_bash('lmer-signal "round 1 posted"', tool_id="t1"),
             _tool_result("signal 000001 posted", tool_use_id="t1"),
-            _assistant_bash("gate-push", tool_id="t2"),
+            _assistant_bash(MILESTONE_CMD, tool_id="t2"),
             _tool_result("pushed", tool_use_id="t2"),
         ])
         ask_dir = _channel_dir(tmp_path, ["000001" + SIGNAL_SUFFIX])
@@ -1163,7 +1181,7 @@ class TestReviewReplays:
                       _guard_env(empty_bin, session, ask_dir))
         out = json.loads(r.stdout)
         assert out["decision"] == "block"
-        assert "gate-push" in out["reason"]
+        assert MILESTONE_LABEL in out["reason"]
 
     def test_an_open_question_suppresses_once_and_not_the_whole_session(
         self, tmp_path, session, empty_bin
@@ -1177,7 +1195,7 @@ class TestReviewReplays:
 
         # Stop 1 — asked a question and pushed: the ask channel already told the
         # orchestrator where this run is.
-        turn_one = [_assistant_bash("gate-push", tool_id="t1"),
+        turn_one = [_assistant_bash(MILESTONE_CMD, tool_id="t1"),
                     _tool_result("pushed", tool_use_id="t1")]
         first = _run_hook({"transcript_path": _write_transcript(tmp_path, turn_one)}, env)
         assert first.stdout.strip() == ""
@@ -1197,7 +1215,7 @@ class TestReviewReplays:
     def test_a_newly_posted_question_suppresses_again(self, tmp_path, session, empty_bin):
         ask_dir = _channel_dir(tmp_path, ["000001" + QUESTION_SUFFIX])
         env = _guard_env(empty_bin, session, ask_dir)
-        turn_one = [_assistant_bash("gate-push", tool_id="t1")]
+        turn_one = [_assistant_bash(MILESTONE_CMD, tool_id="t1")]
         assert _run_hook(
             {"transcript_path": _write_transcript(tmp_path, turn_one)}, env
         ).stdout.strip() == ""
@@ -1216,7 +1234,7 @@ class TestReviewReplays:
     ):
         ask_dir = _channel_dir(tmp_path, ["000001" + QUESTION_SUFFIX])
         env = _guard_env(empty_bin, session, ask_dir)
-        transcript = _write_transcript(tmp_path, [_assistant_bash("gate-push", "t1")])
+        transcript = _write_transcript(tmp_path, [_assistant_bash(MILESTONE_CMD, "t1")])
         assert _run_hook({"transcript_path": transcript}, env).stdout.strip() == ""
 
         (ask_dir / ("000001" + ANSWER_SUFFIX)).write_text("{}\n")
@@ -1237,11 +1255,11 @@ class TestMainGates:
     def test_fan_out_children_are_skipped(self, tmp_path, session, empty_bin, value):
         """A `claude -p` child's only output is its last turn, so a Stop block
         replaces the result its parent is waiting for. spawn-harness marks every
-        child with LMER_NONINTERACTIVE, and a child reports to its parent rather
+        child with LMER_FANOUT_CHILD, and a child reports to its parent rather
         than to the orchestrator anyway."""
         transcript = _write_transcript(tmp_path, MILESTONE_TURN)
         env = _guard_env(empty_bin, session, _channel_dir(tmp_path))
-        env["LMER_NONINTERACTIVE"] = value
+        env["LMER_FANOUT_CHILD"] = value
         r = _run_hook({"transcript_path": transcript}, env)
         assert r.returncode == 0
         assert r.stdout.strip() == ""
@@ -1249,11 +1267,20 @@ class TestMainGates:
 
     @pytest.mark.parametrize("value", ["0", "false", "no", ""])
     def test_an_attended_session_is_not_skipped(self, tmp_path, session, empty_bin, value):
-        # Unset and falsy both mean "a human/orchestrator is on the other end",
-        # so the default must not be "skip".
+        # Unset and falsy both mean "not a fan-out child", so the default must
+        # not be "skip".
         transcript = _write_transcript(tmp_path, MILESTONE_TURN)
         env = _guard_env(empty_bin, session, _channel_dir(tmp_path))
-        env["LMER_NONINTERACTIVE"] = value
+        env["LMER_FANOUT_CHILD"] = value
+        r = _run_hook({"transcript_path": transcript}, env)
+        assert json.loads(r.stdout)["decision"] == "block"
+
+    def test_a_headless_top_level_session_is_not_skipped(self, tmp_path, session, empty_bin):
+        # LMER_NONINTERACTIVE alone is a cron or scheduled session, which reports
+        # to an orchestrator; only the fan-out marker stands the guard down.
+        transcript = _write_transcript(tmp_path, MILESTONE_TURN)
+        env = _guard_env(empty_bin, session, _channel_dir(tmp_path))
+        env["LMER_NONINTERACTIVE"] = "1"
         r = _run_hook({"transcript_path": transcript}, env)
         assert json.loads(r.stdout)["decision"] == "block"
 
@@ -1412,7 +1439,7 @@ class TestMainMarker:
         events = []
         outcomes = []
         for index in range(NUDGE_CAP + 1):
-            events = events + [_assistant_bash("gate-push", tool_id=f"t{index}")]
+            events = events + [_assistant_bash(MILESTONE_CMD, tool_id=f"t{index}")]
             outcomes.append(
                 _run_hook({"transcript_path": _write_transcript(tmp_path, events)},
                           env).stdout.strip())
@@ -1643,7 +1670,7 @@ class TestCommsLogEvidence:
         marker = tmp_path / "marker.json"
         transcript = tmp_path / "t.jsonl"
         transcript.write_text(
-            json.dumps(_assistant_bash("gate-push", tool_id="t1")) + "\n"
+            json.dumps(_assistant_bash(MILESTONE_CMD, tool_id="t1")) + "\n"
             + json.dumps(_tool_result("ok", tool_use_id="t1")) + "\n",
             encoding="utf-8",
         )
@@ -1653,7 +1680,7 @@ class TestCommsLogEvidence:
             "LMER_COMMS_LOG": log,
             "LMER_SESSION_ID": f"t-{uuid.uuid4().hex}",
         }
-        env.pop("LMER_NONINTERACTIVE", None)
+        env.pop("LMER_FANOUT_CHILD", None)
         import hooks.signal_guard as guard
         monkeypatch.setattr(guard, "MARKER_TEMPLATE", str(marker).replace("marker", "{session}"))
         result = subprocess.run(
@@ -1664,3 +1691,535 @@ class TestCommsLogEvidence:
         assert result.returncode == 0
         # A signal file newer than the (absent) baseline suppresses this stop.
         assert result.stdout.strip() == ""
+
+
+# ---- gate-push result records (#706) ----------------------------------------
+
+def _push_record(result="pushed", ts=PUSH_AT, **extra):
+    record = {"result": result, "ref": "refs/heads/feature", "remote": "origin",
+              "exit_code": 0 if result == "pushed" else 1, "ts": ts}
+    record.update(extra)
+    return record
+
+
+def _at(event, timestamp):
+    event = dict(event)
+    if timestamp is not None:
+        event["timestamp"] = timestamp
+    return event
+
+
+def _signal_at(timestamp, tool_id="s1"):
+    return [_at(_assistant_bash('lmer-signal "pushed"', tool_id=tool_id), timestamp),
+            _tool_result("ok", tool_use_id=tool_id)]
+
+
+class TestPushRecordMirror:
+    """The hook spells push_result's file contract itself; hold the copies together."""
+
+    def test_names_match_the_writer(self):
+        assert guard.PUSH_RESULTS_DIR_ENV == push_result.RESULTS_DIR_ENV
+        # conftest redirects the writer's module default, so read the source.
+        source = Path(push_result.__file__).read_text(encoding="utf-8")
+        defaults = [
+            node.value.value for node in ast.parse(source).body
+            if isinstance(node, ast.Assign)
+            and any(getattr(t, "id", None) == "DEFAULT_RESULTS_DIR" for t in node.targets)
+        ]
+        assert defaults == [guard.PUSH_RESULTS_DEFAULT_DIR]
+        assert guard.PUSH_RESULT_FILE_TEMPLATE == push_result.RESULT_FILE_TEMPLATE
+        assert set(guard.PUSH_RESULTS) == set(push_result.RESULTS)
+        assert guard.PUSH_PUSHED == push_result.PUSHED
+        assert guard.PUSH_BLOCKED == push_result.BLOCKED
+
+    def test_a_written_record_reads_back(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(push_result.RESULTS_DIR_ENV, str(tmp_path))
+        monkeypatch.setenv(push_result.SESSION_ENV, "s-1")
+        record = push_result.build(push_result.BLOCKED, ref="refs/heads/x",
+                                   remote="origin", detail="checks failed",
+                                   exit_code=1)
+        assert push_result.append_session_record(record)
+        path = tmp_path / guard.PUSH_RESULT_FILE_TEMPLATE.format(session="s-1")
+        assert guard.read_push_records(str(path)) == [record]
+
+
+class TestParseTimestamp:
+    @pytest.mark.parametrize("value", [
+        "2026-11-13T22:00:00.000Z", "2026-11-13T22:00:00+00:00",
+        "2026-11-13T23:00:00.5+01:00",
+    ])
+    def test_aware_iso_parses(self, value):
+        assert guard.parse_timestamp(value) is not None
+
+    @pytest.mark.parametrize("value", [
+        None, "", "   ", "yesterday", "2026-11-13T22:00:00", 1731535200, {},
+    ])
+    def test_anything_else_is_none(self, value):
+        assert guard.parse_timestamp(value) is None
+
+
+class TestReadPushRecords:
+    def test_skips_what_it_cannot_place(self, tmp_path):
+        path = tmp_path / "r.jsonl"
+        good = _push_record()
+        path.write_text("\n".join([
+            json.dumps(good), "not json", "[]",
+            json.dumps(_push_record(result="maybe")),
+            json.dumps(_push_record(ts="later")),
+            json.dumps({"result": "pushed"}),
+        ]) + "\n")
+        assert guard.read_push_records(str(path)) == [good]
+
+    def test_a_missing_file_is_no_records(self, tmp_path):
+        assert guard.read_push_records(str(tmp_path / "absent.jsonl")) == []
+
+    def test_a_symlink_is_not_followed(self, tmp_path):
+        real = tmp_path / "elsewhere.jsonl"
+        real.write_text(json.dumps(_push_record()) + "\n")
+        (tmp_path / "r.jsonl").symlink_to(real)
+        assert guard.read_push_records(str(tmp_path / "r.jsonl")) == []
+
+    def test_a_fifo_is_refused_without_hanging(self, tmp_path):
+        os.mkfifo(tmp_path / "r.jsonl")
+        assert guard.read_push_records(str(tmp_path / "r.jsonl")) == []
+
+    def test_a_directory_others_can_write_to_is_not_believed(self, tmp_path):
+        directory = tmp_path / "shared"
+        directory.mkdir()
+        (directory / "r.jsonl").write_text(json.dumps(_push_record()) + "\n")
+        directory.chmod(0o777)
+        assert guard.read_push_records(str(directory / "r.jsonl")) == []
+
+    def test_a_file_owned_by_another_uid_is_not_believed(self, tmp_path, monkeypatch):
+        (tmp_path / "r.jsonl").write_text(json.dumps(_push_record()) + "\n")
+        uid = os.geteuid()
+        monkeypatch.setattr(guard.os, "geteuid", lambda: uid + 1)
+        assert guard.read_push_records(str(tmp_path / "r.jsonl")) == []
+
+    def test_the_default_directory_is_per_uid(self, monkeypatch):
+        monkeypatch.delenv(guard.PUSH_RESULTS_DIR_ENV, raising=False)
+        assert guard.push_results_path("s-1") == (
+            f"{guard.PUSH_RESULTS_DEFAULT_DIR}-{os.geteuid()}/s-1.jsonl")
+
+
+class TestOpenPushRecords:
+    LATER = guard.parse_timestamp(AFTER_PUSH)
+    EARLIER = guard.parse_timestamp(BEFORE_PUSH)
+
+    def test_no_records(self):
+        assert guard.open_push_records([], []) == []
+
+    def test_a_later_signal_accounts_for_a_push(self):
+        assert guard.open_push_records([_push_record()], [self.LATER]) == []
+
+    def test_an_earlier_signal_does_not(self):
+        assert guard.open_push_records([_push_record()], [self.EARLIER]) == [_push_record()]
+
+    def test_a_signal_without_a_usable_time_does_not(self):
+        assert guard.open_push_records([_push_record()], [None]) == [_push_record()]
+
+    @pytest.mark.parametrize("result", ["blocked", "failed"])
+    def test_no_signal_clears_a_push_that_did_not_push(self, result):
+        # The signal may well have said "pushed": the #706 failure.
+        record = _push_record(result=result)
+        assert guard.open_push_records([record], [self.LATER]) == [record]
+
+    def test_a_later_push_of_the_same_ref_clears_a_blocked_one(self):
+        blocked = _push_record(result="blocked")
+        pushed = _push_record(ts=AFTER_PUSH)
+        assert guard.open_push_records([blocked, pushed], []) == [pushed]
+
+    @pytest.mark.parametrize("change", [
+        {"ref": "refs/tags/v1"}, {"remote": "upstream"}, {"ts": BEFORE_PUSH},
+    ])
+    def test_only_a_later_push_of_the_same_target_clears_it(self, change):
+        blocked = _push_record(result="blocked")
+        other = _push_record(**{"ts": AFTER_PUSH, **change})
+        assert blocked in guard.open_push_records([blocked, other], [])
+
+    @pytest.mark.parametrize("result", ["blocked", "failed"])
+    def test_a_later_refusal_of_the_same_target_replaces_it(self, result):
+        first = _push_record(result="blocked")
+        retry = _push_record(result=result, ts=AFTER_PUSH)
+        assert guard.open_push_records([first, retry], []) == [retry]
+
+    def test_a_later_refusal_does_not_replace_a_failed_push(self):
+        # The failed push may have landed; a refusal pushed nothing and says
+        # nothing about it, so the "check git ls-remote" reminder stays owed.
+        failed = _push_record(result="failed")
+        blocked = _push_record(result="blocked", ts=AFTER_PUSH)
+        assert guard.open_push_records([failed, blocked], []) == [failed, blocked]
+
+    def test_a_later_failure_replaces_a_failed_push(self):
+        failed = _push_record(result="failed")
+        retry = _push_record(result="failed", ts=AFTER_PUSH)
+        assert guard.open_push_records([failed, retry], []) == [retry]
+
+    def test_a_record_without_a_destination_does_not_supersede_one_with_it(self):
+        # gate-push refuses some pushes before it resolves the remote's URLs.
+        failed = _push_record(result="failed", dest=["https://h/a.git"])
+        later = _push_record(result="failed", ts=AFTER_PUSH)
+        assert failed in guard.open_push_records([failed, later], [])
+        pushed = _push_record(ts=AFTER_PUSH)
+        assert failed in guard.open_push_records([failed, pushed], [])
+
+    def test_the_same_remote_name_in_another_repository_does_not_clear_it(self):
+        blocked = _push_record(result="blocked", dest=["https://h/a.git"])
+        pushed = _push_record(ts=AFTER_PUSH, dest=["https://h/b.git"])
+        assert blocked in guard.open_push_records([blocked, pushed], [])
+
+    def test_a_retry_by_url_clears_a_refusal_by_name(self):
+        blocked = _push_record(result="blocked", dest=["https://h/a.git"])
+        pushed = _push_record(ts=AFTER_PUSH, remote="https://h/a.git",
+                              dest=["https://h/a.git"])
+        assert guard.open_push_records([blocked, pushed], []) == [pushed]
+
+    def test_without_both_destinations_the_remote_name_decides(self):
+        blocked = _push_record(result="blocked")
+        pushed = _push_record(ts=AFTER_PUSH, dest=["https://h/a.git"])
+        assert guard.open_push_records([blocked, pushed], []) == [pushed]
+
+    def test_a_refusal_without_a_ref_is_cleared_by_any_ref_to_that_remote(self):
+        # A detached HEAD refusal, then `--ref refs/heads/x`.
+        blocked = _push_record(result="blocked", ref=None)
+        pushed = _push_record(ts=AFTER_PUSH, ref="refs/heads/x")
+        assert guard.open_push_records([blocked, pushed], []) == [pushed]
+
+    def test_records_come_back_oldest_first(self):
+        new = _push_record(result="blocked")
+        old = _push_record(ref="refs/heads/other", ts="2026-11-13T21:00:00+00:00")
+        assert guard.open_push_records([new, old], []) == [old, new]
+
+
+class TestChooseMilestone:
+    def test_no_push_keeps_the_text_milestone(self):
+        assert guard.choose_milestone(("x", "t1"), None, []) == (("x", "t1"), None)
+
+    def test_a_newer_text_milestone_wins(self):
+        text_at = guard.parse_timestamp(AFTER_PUSH)
+        assert guard.choose_milestone(("x", "t1"), text_at, [_push_record()]) == \
+            (("x", "t1"), None)
+
+    def test_a_text_milestone_of_unknown_time_loses_to_the_push(self):
+        milestone, outcome = guard.choose_milestone(("x", "t1"), None, [_push_record()])
+        assert milestone[0].startswith("gate-push PUSHED refs/heads/feature")
+        assert outcome is None
+
+    @pytest.mark.parametrize("result", ["blocked", "failed"])
+    def test_a_push_that_did_not_push_carries_its_result(self, result):
+        milestone, outcome = guard.choose_milestone(
+            None, None, [_push_record(result=result, detail="checks failed: Python Tests")])
+        assert milestone[0] == (f"gate-push {result.upper()} refs/heads/feature -> origin "
+                                "(checks failed: Python Tests)")
+        assert outcome == result
+
+    def test_a_spent_record_does_not_mask_an_open_one(self):
+        pushed = _push_record()
+        tag = _push_record(result="blocked", ref="refs/tags/v1", ts=AFTER_PUSH)
+        spent = [guard.push_milestone(tag)[1]]
+        milestone, outcome = guard.choose_milestone(None, None, [pushed, tag], spent)
+        assert milestone == guard.push_milestone(pushed)
+        assert outcome is None
+
+    def test_a_spent_text_milestone_does_not_mask_a_push(self):
+        text_at = guard.parse_timestamp(AFTER_PUSH)
+        blocked = _push_record(result="blocked")
+        milestone, outcome = guard.choose_milestone(
+            ("x", "t1"), text_at, [blocked], ["t1"])
+        assert milestone == guard.push_milestone(blocked)
+        assert outcome == "blocked"
+
+    def test_each_record_has_its_own_key(self):
+        one = guard.push_milestone(_push_record())[1]
+        two = guard.push_milestone(_push_record(ts=AFTER_PUSH))[1]
+        tag = guard.push_milestone(_push_record(ref="refs/tags/v1"))[1]
+        assert len({one, two, tag}) == 3
+
+    @pytest.mark.parametrize("result", ["blocked", "failed"])
+    def test_a_push_that_did_not_push_outranks_newer_milestones(self, result):
+        # The turn gets one reminder; only this one stops a false report.
+        blocked = _push_record(result=result)
+        pushed = _push_record(ref="refs/heads/other", ts=AFTER_PUSH)
+        text_at = guard.parse_timestamp("2026-11-13T22:02:00.000Z")
+        milestone, outcome = guard.choose_milestone(
+            ("x", "t1"), text_at, [blocked, pushed])
+        assert milestone == guard.push_milestone(blocked)
+        assert outcome == result
+
+
+class TestNotPushedReason:
+    def test_blocked_says_nothing_was_pushed(self):
+        reason = guard.build_not_pushed_reason("gate-push BLOCKED x", "blocked")
+        assert "nothing was pushed" in reason
+
+    def test_failed_does_not_claim_nothing_was_pushed(self):
+        reason = guard.build_not_pushed_reason("gate-push FAILED x", "failed")
+        assert "nothing was pushed" not in reason
+        assert "git ls-remote" in reason
+
+    @pytest.mark.parametrize("result", ["blocked", "failed"])
+    def test_an_operator_refusal_is_left_to_the_operator(self, result):
+        reason = guard.build_not_pushed_reason("gate-push x", result)
+        assert "allow list" in reason and "do not change it yourself" in reason
+
+    def test_a_channel_signal_does_not_suppress_it(self):
+        verdict = evaluate(transcript_milestone=("gate-push BLOCKED", "push:k"),
+                           fact_milestone=None, question_seen=False, signal_seen=True,
+                           push_outcome="blocked")
+        assert verdict["reason"] and verdict["accounted_key"] is None
+
+
+class TestMainPushRecords:
+    """The hook reads gate-push's records, so a blocked push piped through
+    `tail` (exit 0 as far as the transcript knows) is reported as blocked."""
+
+    PIPED_PUSH = [
+        _at(_assistant_bash("gate-push 2>&1 | tail -5", tool_id="p1"), BEFORE_PUSH),
+        _tool_result("GATE-PUSH: BLOCKED (checks failed: Python Tests)", tool_use_id="p1"),
+    ]
+
+    def _env(self, tmp_path, session, empty_bin, records=()):
+        results = tmp_path / "push-results"
+        results.mkdir(mode=0o700, exist_ok=True)
+        if records:
+            (results / guard.PUSH_RESULT_FILE_TEMPLATE.format(session=session)).write_text(
+                "".join(json.dumps(r) + "\n" for r in records))
+        env = _guard_env(empty_bin, session, _channel_dir(tmp_path))
+        env[guard.PUSH_RESULTS_DIR_ENV] = str(results)
+        return env
+
+    def test_a_blocked_push_is_reported_as_blocked(self, tmp_path, session, empty_bin):
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH)
+        env = self._env(tmp_path, session, empty_bin, [
+            _push_record(result="blocked", detail="checks failed: Python Tests")])
+        out = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert out["decision"] == "block"
+        assert "gate-push BLOCKED" in out["reason"]
+        assert "nothing was pushed" in out["reason"]
+        assert "completed reportable work" not in out["reason"]
+
+    def test_a_blocked_push_is_nudged_once(self, tmp_path, session, empty_bin):
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH)
+        env = self._env(tmp_path, session, empty_bin, [_push_record(result="blocked")])
+        assert _run_hook({"transcript_path": transcript}, env).stdout.strip()
+        assert _run_hook({"transcript_path": transcript}, env).stdout.strip() == ""
+
+    def test_the_command_alone_is_not_a_push(self, tmp_path, session, empty_bin):
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH)
+        r = _run_hook({"transcript_path": transcript},
+                      self._env(tmp_path, session, empty_bin))
+        assert r.stdout.strip() == ""
+
+    def test_a_mention_in_a_brief_is_not_a_push(self, tmp_path, session, empty_bin):
+        transcript = _write_transcript(tmp_path, [
+            _assistant_bash("lmer-signal post --stdin <<EOF\nthen gate-push the branch\nEOF",
+                            tool_id="b1"),
+            _tool_result("ok", tool_use_id="b1"),
+        ])
+        r = _run_hook({"transcript_path": transcript},
+                      self._env(tmp_path, session, empty_bin))
+        assert r.stdout.strip() == ""
+
+    def test_a_push_from_a_slash_command_is_seen(self, tmp_path, session, empty_bin):
+        # /gate-push leaves no Bash tool_use; only the record knows it ran.
+        transcript = _write_transcript(tmp_path, [_user_text("/gate-push")])
+        env = self._env(tmp_path, session, empty_bin, [_push_record()])
+        out = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "completed reportable work (gate-push PUSHED refs/heads/feature" in out["reason"]
+
+    def test_a_signal_after_the_push_accounts_for_it(self, tmp_path, session, empty_bin):
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH + _signal_at(AFTER_PUSH))
+        env = self._env(tmp_path, session, empty_bin, [_push_record()])
+        assert _run_hook({"transcript_path": transcript}, env).stdout.strip() == ""
+
+    def test_a_signal_before_the_push_does_not(self, tmp_path, session, empty_bin):
+        transcript = _write_transcript(tmp_path, _signal_at(BEFORE_PUSH) + self.PIPED_PUSH)
+        env = self._env(tmp_path, session, empty_bin, [_push_record()])
+        out = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "gate-push PUSHED" in out["reason"]
+
+    @pytest.mark.parametrize("timestamp", [None, "", "not a time", "2026-11-13T22:01:00"])
+    def test_a_signal_without_a_usable_timestamp_does_not(
+            self, tmp_path, session, empty_bin, timestamp):
+        signal = _signal_at(AFTER_PUSH)
+        signal[0].pop("timestamp")
+        if timestamp is not None:
+            signal[0]["timestamp"] = timestamp
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH + signal)
+        env = self._env(tmp_path, session, empty_bin, [_push_record()])
+        out = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "gate-push PUSHED" in out["reason"]
+
+    def test_another_sessions_records_are_not_read(self, tmp_path, session, empty_bin):
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH)
+        env = self._env(tmp_path, "someone-else", empty_bin, [_push_record()])
+        env["LMER_SESSION_ID"] = session
+        assert _run_hook({"transcript_path": transcript}, env).stdout.strip() == ""
+
+    def test_a_signal_chained_after_the_push_accounts_for_it(
+            self, tmp_path, session, empty_bin):
+        # The tool_use is written before gate-push runs; the result after.
+        transcript = _write_transcript(tmp_path, [
+            _at(_assistant_bash('gate-push && lmer-signal "pushed"', tool_id="c1"),
+                BEFORE_PUSH),
+            _at(_tool_result("GATE-PUSH: PUSHED", tool_use_id="c1"), AFTER_PUSH),
+        ])
+        env = self._env(tmp_path, session, empty_bin, [_push_record()])
+        assert _run_hook({"transcript_path": transcript}, env).stdout.strip() == ""
+
+    def test_a_push_from_before_the_transcript_is_ignored(
+            self, tmp_path, session, empty_bin):
+        # /clear keeps the session id but starts a transcript without the
+        # signal that reported the push.
+        transcript = _write_transcript(tmp_path, [
+            _at(_user_text("next task"), AFTER_PUSH),
+            _assistant_text("on it"),
+        ])
+        env = self._env(tmp_path, session, empty_bin, [_push_record()])
+        assert _run_hook({"transcript_path": transcript}, env).stdout.strip() == ""
+
+    def test_a_spent_push_reminder_does_not_mask_a_newer_milestone(
+            self, tmp_path, session, empty_bin):
+        env = self._env(tmp_path, session, empty_bin, [_push_record(result="blocked")])
+        first = _write_transcript(tmp_path, self.PIPED_PUSH)
+        assert "gate-push BLOCKED" in json.loads(
+            _run_hook({"transcript_path": first}, env).stdout)["reason"]
+        later = _write_transcript(tmp_path, self.PIPED_PUSH + [
+            _assistant_bash(MILESTONE_CMD, tool_id="m1"),
+            _tool_result("created", tool_use_id="m1"),
+        ])
+        out = json.loads(_run_hook({"transcript_path": later}, env).stdout)
+        assert MILESTONE_LABEL in out["reason"]
+
+    def test_a_signal_after_a_blocked_push_does_not_clear_it(
+            self, tmp_path, session, empty_bin):
+        # The #706 shape one step on: the agent reads exit 0 and signals "pushed".
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH + _signal_at(AFTER_PUSH))
+        env = self._env(tmp_path, session, empty_bin, [_push_record(result="blocked")])
+        out = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "gate-push BLOCKED" in out["reason"]
+        assert "nothing was pushed" in out["reason"]
+
+    def test_a_later_push_of_the_same_ref_clears_the_blocked_one(
+            self, tmp_path, session, empty_bin):
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH + _signal_at(
+            "2026-11-13T22:02:00.000Z"))
+        env = self._env(tmp_path, session, empty_bin, [
+            _push_record(result="blocked"), _push_record(ts=AFTER_PUSH)])
+        assert _run_hook({"transcript_path": transcript}, env).stdout.strip() == ""
+
+    def test_a_failed_push_is_not_called_nothing_pushed(self, tmp_path, session, empty_bin):
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH)
+        env = self._env(tmp_path, session, empty_bin, [_push_record(result="failed")])
+        out = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "gate-push FAILED" in out["reason"]
+        assert "nothing was pushed" not in out["reason"]
+        assert "git ls-remote" in out["reason"]
+
+    def test_a_pushed_branch_is_reminded_after_a_newer_blocked_tag(
+            self, tmp_path, session, empty_bin):
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH)
+        env = self._env(tmp_path, session, empty_bin, [
+            _push_record(),
+            _push_record(result="blocked", ref="refs/tags/v1", ts=AFTER_PUSH)])
+        first = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "gate-push BLOCKED refs/tags/v1" in first["reason"]
+        second = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "completed reportable work (gate-push PUSHED refs/heads/feature" \
+            in second["reason"]
+
+    def test_a_blocked_push_outranks_a_newer_text_milestone(
+            self, tmp_path, session, empty_bin):
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH + [
+            _at(_assistant_bash(MILESTONE_CMD, tool_id="m1"), AFTER_PUSH),
+            _tool_result("created", tool_use_id="m1"),
+        ])
+        env = self._env(tmp_path, session, empty_bin, [_push_record(result="blocked")])
+        first = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "gate-push BLOCKED" in first["reason"]
+        second = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert MILESTONE_LABEL in second["reason"]
+
+    def test_a_refused_push_then_a_review_reply_in_one_turn(
+            self, tmp_path, session, empty_bin):
+        # Review round 2's probe. The stop after a block carries
+        # stop_hook_active and is never blocked, so the turn's first stop
+        # has to be the not-pushed reminder.
+        reply = [_at(_assistant_bash(
+            "gitlab-review group/proj 1 --reply-thread abc --comment-file r.md",
+            tool_id="r1"), AFTER_PUSH), _tool_result("replied", tool_use_id="r1")]
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH + reply)
+        env = self._env(tmp_path, session, empty_bin, [_push_record(result="blocked")])
+        first = json.loads(_run_hook(
+            {"transcript_path": transcript, "stop_hook_active": False}, env).stdout)
+        assert "gate-push BLOCKED" in first["reason"]
+        assert "nothing was pushed" in first["reason"]
+        signalled = _write_transcript(
+            tmp_path, self.PIPED_PUSH + reply + _signal_at("2026-11-13T22:02:00.000Z"))
+        second = _run_hook(
+            {"transcript_path": signalled, "stop_hook_active": True}, env)
+        assert second.stdout.strip() == ""
+
+    @pytest.mark.parametrize("newer", ["pushed", "text"])
+    def test_a_new_channel_signal_does_not_silence_an_open_blocked_push(
+            self, tmp_path, session, empty_bin, newer):
+        events = list(self.PIPED_PUSH)
+        records = [_push_record(result="blocked")]
+        if newer == "pushed":
+            records.append(_push_record(ref="refs/heads/other", ts=AFTER_PUSH))
+        else:
+            events += [_at(_assistant_bash(MILESTONE_CMD, tool_id="m1"), AFTER_PUSH),
+                       _tool_result("created", tool_use_id="m1")]
+        env = self._env(tmp_path, session, empty_bin, records)
+        _channel_dir(tmp_path, ["000001" + SIGNAL_SUFFIX])
+        transcript = _write_transcript(tmp_path, events)
+        out = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "gate-push BLOCKED refs/heads/feature" in out["reason"]
+
+    @pytest.mark.parametrize("newer", ["pushed", "text"])
+    def test_the_channel_signal_still_covers_what_it_could_clear(
+            self, tmp_path, session, empty_bin, newer):
+        # The signal could not silence the blocked push, but the stop after it
+        # must not remind about the milestone the signal did report.
+        events = list(self.PIPED_PUSH)
+        records = [_push_record(result="blocked")]
+        if newer == "pushed":
+            records.append(_push_record(ref="refs/heads/other", ts=AFTER_PUSH))
+        else:
+            events += [_at(_assistant_bash(MILESTONE_CMD, tool_id="m1"), AFTER_PUSH),
+                       _tool_result("created", tool_use_id="m1")]
+        env = self._env(tmp_path, session, empty_bin, records)
+        _channel_dir(tmp_path, ["000001" + SIGNAL_SUFFIX])
+        transcript = _write_transcript(tmp_path, events)
+        first = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "gate-push BLOCKED refs/heads/feature" in first["reason"]
+        assert _run_hook({"transcript_path": transcript}, env).stdout.strip() == ""
+
+    def test_retries_on_one_target_owe_one_reminder(self, tmp_path, session, empty_bin):
+        # Review round 2's probe: three refusals must not spend the cap that a
+        # later real milestone needs.
+        records = [_push_record(result="blocked", ts=at, detail="checks failed: Python Tests")
+                   for at in ("2026-11-13T22:00:00.000Z", "2026-11-13T22:10:00.000Z",
+                              "2026-11-13T22:20:00.000Z")]
+        env = self._env(tmp_path, session, empty_bin, records)
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH)
+        first = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "gate-push BLOCKED" in first["reason"]
+        assert _run_hook({"transcript_path": transcript}, env).stdout.strip() == ""
+        assert _run_hook({"transcript_path": transcript}, env).stdout.strip() == ""
+        env = self._env(tmp_path, session, empty_bin, records + [
+            _push_record(ref="refs/tags/v1", ts="2026-11-13T22:30:00.000Z")])
+        out = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "gate-push PUSHED refs/tags/v1" in out["reason"]
+
+    def test_a_refusal_after_the_reminder_is_a_new_attempt(
+            self, tmp_path, session, empty_bin):
+        # It may have failed for another reason, so it gets its own reminder.
+        first = _push_record(result="blocked")
+        env = self._env(tmp_path, session, empty_bin, [first])
+        transcript = _write_transcript(tmp_path, self.PIPED_PUSH)
+        assert _run_hook({"transcript_path": transcript}, env).stdout.strip()
+        env = self._env(tmp_path, session, empty_bin, [first, _push_record(
+            result="blocked", ts=AFTER_PUSH, detail="push target not on the allow list")])
+        out = json.loads(_run_hook({"transcript_path": transcript}, env).stdout)
+        assert "not on the allow list" in out["reason"]

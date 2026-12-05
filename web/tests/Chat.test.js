@@ -4,7 +4,7 @@ import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 import Chat from '../src/components/Chat.vue'
-import { fetchSessionMessages } from '../src/api.js'
+import { fetchSessionMessages, sendSessionInput } from '../src/api.js'
 import { deferred, mountPane } from './mount.js'
 import { chatScrollLongMessages, chatTintOperator } from '../src/operatorChat.js'
 import { blend, contrastRatio, projectColors } from '../src/projects.js'
@@ -622,6 +622,81 @@ it.each(['conversation', 'session'])('never draws an older connector\'s retry bl
   wrapper.unmount()
 })
 
+// #724 item 2: the retry note arrived alone and was drawn; once its recovery
+// arrives the server flags both, but a pane that only appends (the session view,
+// or a retry older than the window a poll re-reads) still holds the retry as drawn.
+it('draws the recovery of a retry note it already drew, and neither after a reload', async () => {
+  vi.useFakeTimers()
+  const note = (seq, text, extra = {}) => fromParty('platform', {
+    seq, id: `note-${seq}`, source: { channel: 'slack' }, comms_kind: 'note', text, ...extra,
+  })
+  const retry = 'inbound connector delivery is retrying after an error'
+  const recovered = 'inbound connector delivery recovered'
+  let rows = [note(0, retry)]
+  fetchSessionMessages.mockImplementation(async (_id, { since, limit }) => {
+    const start = since < 0 ? Math.max(0, rows.length + since) : Math.min(since, rows.length)
+    const messages = rows.slice(start, start + limit)
+    return { messages, from: start, total: rows.length, cursor: start + messages.length, live: true }
+  })
+  let wrapper = mountPane(Chat, { sessionId: 's-1', view: 'session' })
+  try {
+    await flushPromises()
+    expect(wrapper.findAll('.turn').map((entry) => entry.text())).toEqual([expect.stringContaining(retry)])
+    rows = [note(0, retry, { blip: true, blip_of: 'note-1' }), note(1, recovered, { blip: true, blip_of: 'note-0' })]
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(wrapper.findAll('.turn').map((entry) => entry.text()))
+      .toEqual([expect.stringContaining(retry), expect.stringContaining(recovered)])
+    wrapper.unmount()
+    wrapper = mountPane(Chat, { sessionId: 's-1', view: 'session' })
+    await flushPromises()
+    expect(wrapper.findAll('.turn')).toHaveLength(0)
+  } finally {
+    wrapper.unmount()
+    vi.useRealTimers()
+  }
+})
+
+// Issue 724 item 3: a long message is drawn from its opening, collapsed, and the
+// rest is shown in place; the terminal is named only when the server cut it.
+it('draws a long message from its opening and shows the rest in place', async () => {
+  const lines = Array.from({ length: 400 }, (_, index) => `line ${index} of the spec, which goes on for a while.`)
+  const text = ['# The opening a reader needs first', ...lines, 'THE CONCLUSION'].join('\n')
+  const { wrapper } = await conversation([fromParty('agent', { id: 'long', text })])
+  const turn = wrapper.get('.turn')
+  expect(turn.text()).toContain('The opening a reader needs first')
+  expect(turn.text()).not.toContain('THE CONCLUSION')
+  expect(turn.text()).not.toContain('the terminal has all of it')
+  const toggle = turn.get('.long-toggle')
+  expect(toggle.text()).toBe(`show all ${text.length.toLocaleString('en-US')} characters`)
+  expect(toggle.attributes('aria-expanded')).toBe('false')
+  await toggle.trigger('click')
+  await flushPromises()
+  expect(wrapper.get('.turn').text()).toContain('THE CONCLUSION')
+  expect(wrapper.get('.long-toggle').text()).toBe('show less')
+  wrapper.unmount()
+})
+
+it('says the rest was cut, after the text, only for a message the server cut', async () => {
+  const { wrapper } = await conversation([
+    fromParty('agent', { id: 'cut', seq: 0, text: 'the opening survives', truncated: true }),
+    fromParty('agent', { id: 'short', seq: 1, text: 'a short reply' }),
+  ])
+  const [cut, short] = wrapper.findAll('.turn')
+  expect(cut.text()).toMatch(/the opening survives[\s\S]*the rest of this message was cut/)
+  expect(cut.find('.long-toggle').exists()).toBe(false)
+  expect(short.text()).not.toContain('was cut')
+  wrapper.unmount()
+})
+
+it('a long watch firing is drawn whole and offers no expand control', async () => {
+  const text = `watch fired: ${'x'.repeat(7000)} END`
+  const { wrapper } = await conversation([{ id: 'w', seq: 0, role: 'monitor', kind: 'said', text, tools: [] }], { view: 'session' })
+  expect(wrapper.find('.long-toggle').exists()).toBe(false)
+  expect(wrapper.text()).toContain(' END')
+  wrapper.unmount()
+})
+
 const peerFrom = (color, seq = 0) => fromParty('peer', {
   seq, id: `peer-${seq}`, source: { channel: 'peer-ul', author: 'Beta' },
   peer: { project_id: `p-${seq}`, project_name: 'Beta', ...(color ? { project_color: color } : {}) },
@@ -673,4 +748,33 @@ it('caps a long message only while scrolling long messages is on', async () => {
     chatScrollLongMessages.value = false
     wrapper.unmount()
   }
+})
+
+it('counts only the messages it shows, not the hidden connector blips among them', async () => {
+  const wrapper = await open([
+    turn({ id: 'a', seq: 0, text: 'First', tools: [] }),
+    turn({ id: 'b', seq: 1, role: 'system', text: 'slack connector delivery is retrying after an error', tools: [], blip: true }),
+    turn({ id: 'c', seq: 2, role: 'system', text: 'slack connector delivery recovered', tools: [], blip: true }),
+    turn({ id: 'd', seq: 3, text: 'Last', tools: [] }),
+  ])
+  expect(wrapper.findAll('.turn')).toHaveLength(2)
+  expect(wrapper.text()).toContain('2 messages')
+  expect(wrapper.text()).not.toContain('4 messages')
+  expect(wrapper.vm.total).toBe(2)
+})
+
+it('does not settle a pending operator bubble on a hidden blip that carries its words', async () => {
+  const words = 'Please look at this'
+  const blip = turn({ id: 'blip', seq: 0, role: 'user', text: words, tools: [], blip: true })
+  fetchSessionMessages.mockResolvedValue({ messages: [], total: 0, cursor: 0, live: true })
+  sendSessionInput.mockResolvedValue({ sent: true })
+  const wrapper = mountPane(Chat, { sessionId: 's-blip' })
+  await flushPromises()
+  await wrapper.get('textarea').setValue(words)
+  fetchSessionMessages.mockResolvedValue({ messages: [blip], total: 1, cursor: 1, live: true })
+  await wrapper.findAll('button').find((button) => button.text().trim() === 'send').trigger('click')
+  await flushPromises()
+  // The blip is never drawn, so the one bubble on screen is the operator's own, still waiting.
+  expect(wrapper.findAll('.turn').filter((row) => row.text().includes(words))).toHaveLength(1)
+  wrapper.unmount()
 })

@@ -40,18 +40,25 @@ RULE_MODULES = {
 
 def verify_rules_read(rule_module=None):
     """Verify that rules were actually read."""
-    # Try to find global rules in order of preference
-    # LMER_GLOBAL_DIR env var takes priority (used in tests and claude-runner.sh)
+    # Try to find global rules in order of preference. LMER_RESOURCES_DIR is
+    # the explicit override and wins, as in every other resource lookup; then
+    # LMER_GLOBAL_DIR (set by claude-runner.sh and tests).
     env_global = os.environ.get("LMER_GLOBAL_DIR")
+    env_resources = os.environ.get("LMER_RESOURCES_DIR", "").strip()
     lmer_global = Path("/home/developer/.lmer")
     agents_global = Path("/Agents/global")
+    sibling_root = Path(__file__).resolve().parent.parent
 
-    if env_global and Path(env_global).exists():
+    if env_resources and Path(env_resources).exists():
+        base_path = Path(env_resources)
+    elif env_global and Path(env_global).exists():
         base_path = Path(env_global)
     elif lmer_global.exists():
         base_path = lmer_global
     elif agents_global.exists():
         base_path = agents_global
+    elif (sibling_root / "AGENTS.md").is_file():
+        base_path = sibling_root
     else:
         # Fallback to old path for compatibility
         base_path = Path.home() / "Agents/global"

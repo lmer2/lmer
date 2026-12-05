@@ -458,6 +458,117 @@ HARNESSES: dict[str, Harness] = {
         # pi 0.84.1: one subdirectory per project, one JSONL per session.
         session_dir="/home/developer/.pi/agent/sessions",
     ),
+    "agy": Harness(
+        name="agy",
+        binary="agy",
+        runner_command="agy-runner",
+        runner_script="agy-runner.sh",
+        credential_mounts=(
+            # File-based Google OAuth token (used by agy whenever no D-Bus
+            # keyring is present — headless hosts or desktop hosts after
+            # `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy`). Mounted at a side path
+            # so agy can refresh/rename its working copy without EBUSY.
+            CredentialMount(
+                ".gemini/antigravity-cli/antigravity-oauth-token",
+                "/home/developer/.gemini/antigravity-cli/antigravity-oauth-token.host",
+                mode="ro",
+            ),
+            # User settings (permissions, colorScheme, model, modelProvider,
+            # trustedWorkspaces, etc.). Mounted at a side path because agy
+            # writes settings.json via write-temp + atomic rename(), which
+            # fails with EBUSY on any single-file bind mount.
+            CredentialMount(
+                ".gemini/antigravity-cli/settings.json",
+                "/home/developer/.gemini/antigravity-cli/settings.host.json",
+                mode="ro",
+            ),
+            # Onboarding / migration completion state so agy does not re-run
+            # its interactive onboarding wizard on every ephemeral session.
+            CredentialMount(
+                ".gemini/antigravity-cli/jetski_state.pbtxt",
+                "/home/developer/.gemini/antigravity-cli/jetski_state.host.pbtxt",
+                mode="ro",
+            ),
+            # Mounted under ~/.gemini/antigravity-cli/ (pre-created developer-owned in
+            # Containerfile) rather than cache/, because bind-mounting into a missing
+            # subdirectory causes Podman to auto-create cache/ as root:root 0755 and
+            # blocks developer from writing cache/onboarding.json.
+            CredentialMount(
+                ".gemini/antigravity-cli/cache/onboarding.json",
+                "/home/developer/.gemini/antigravity-cli/onboarding.host.json",
+                mode="ro",
+            ),
+            CredentialMount(
+                ".gemini/antigravity-cli/installation_id",
+                "/home/developer/.gemini/antigravity-cli/installation_id.host",
+                mode="ro",
+            ),
+            # Shared Gemini config (plugins, userSettings.enableAdc) and MCP.
+            CredentialMount(
+                ".gemini/config/config.json",
+                "/home/developer/.gemini/config/config.host.json",
+                mode="ro",
+            ),
+            CredentialMount(
+                ".gemini/config/mcp_config.json",
+                "/home/developer/.gemini/config/mcp_config.host.json",
+                mode="ro",
+            ),
+            # Antigravity auth scope and file-based plugin secrets. Mounted
+            # under ~/.gemini/antigravity-cli/ (not ~/.config) so mounting does
+            # not plant empty .host mountpoints inside container-home/.config.
+            CredentialMount(
+                ".config/antigravity/credential-user-scope",
+                "/home/developer/.gemini/antigravity-cli/credential-user-scope.host",
+                mode="ro",
+            ),
+            CredentialMount(
+                ".config/antigravity/plugin-secrets.json",
+                "/home/developer/.gemini/antigravity-cli/plugin-secrets.host.json",
+                mode="ro",
+            ),
+            # Google Cloud Application Default Credentials (used with AGY_ADC_AUTH=true).
+            CredentialMount(
+                ".config/gcloud/application_default_credentials.json",
+                "/home/developer/.config/gcloud/application_default_credentials.json",
+                mode="ro",
+            ),
+        ),
+        # Probed on agy 1.5.18: `? for shortcuts` appears in the footer only once
+        # the interactive composer is ready (absent during onboarding and folder-trust
+        # modals); cold start (auth token validation + backend init) can exceed 15s.
+        supervisor=SupervisorProfile(
+            ready_marker=b"? for shortcuts",
+            start_command=GENERIC_START_COMMAND,
+            quit_sequence=(b"/quit\r",),
+            ready_timeout=60.0,
+        ),
+        cache_bust_arg="AGY_CACHE_BUST",
+        exec_profile=ExecProfile(
+            base_args=("-p",),
+            permission_bypass_args=("--dangerously-skip-permissions",),
+            model_args=("--model", "{model}"),
+            effort_args=("--effort", "{effort}"),
+            effort_max_value="max",
+            dashdash_before_prompt=True,
+        ),
+        description="Google Antigravity CLI (agy) — core feature tier",
+        # Session containers mount /opt/addons/agy read-only and lack D-Bus keyrings.
+        extra_env=(
+            ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
+            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
+        ),
+        credential_env=(
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "AGY_ADC_AUTH",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_QUOTA_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+            "GOOGLE_GEMINI_BASE_URL",
+        ),
+        session_dir="/home/developer/.gemini/antigravity-cli/conversations",
+    ),
 }
 
 

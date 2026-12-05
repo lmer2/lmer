@@ -1,40 +1,16 @@
-#!/Agents/global/.venv/bin/python3
-"""
-GitLab Pipeline Monitor - Watch and debug CI/CD pipelines.
+#!/usr/bin/env python3
+"""Quiet legacy shim for ``gitlab-pipeline`` -> ``lmer gitlab pipeline``."""
 
-Usage:
-    gitlab-pipeline <project> <pipeline_id|mr_id> [--mr] [--watch] [--trace JOB_ID] [--expect-status STATUS]
-
-Examples:
-    # Watch a pipeline
-    gitlab-pipeline group/project 229 --watch
-
-    # Watch pipeline for MR
-    gitlab-pipeline group/project 9 --mr --watch
-
-    # Get trace for a specific job
-    gitlab-pipeline group/project 921 --trace
-
-    # Exit non-zero unless the pipeline is green (receipt-friendly)
-    gitlab-pipeline group/project 229 --expect-status success
-
-Environment:
-    GITLAB_HOST: GitLab instance hostname (e.g. gitlab.example.com)
-    GITLAB_TOKEN_<sanitized_host>: API token for a specific host (host name
-        lowercased, dots replaced by "_" and hyphens by "__", e.g.
-        GITLAB_TOKEN_gitlab_example_com, GITLAB_TOKEN_my__gitlab_example_com
-        for my-gitlab.example.com). Always applies to that host.
-    GITLAB_TOKEN: Fallback API token, used ONLY for the host that issued it
-        (LMER_GITLAB_TOKEN_HOST, defaulting to the LMER_WORK_REPO host)
-"""
-
-import argparse
 import os
 import sys
 
-# Add src directory to path for container compatibility
 src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, src_dir)
+
+if __name__ == "__main__":
+    from lmer_cli.venv_bootstrap import ensure_repo_venv
+
+    ensure_repo_venv(__file__, probe_module="lmer_cli.gitlab_pipeline")
 
 from lmer_cli.gitlab_pipeline import (
     GitLabPipelineClient,
@@ -42,73 +18,12 @@ from lmer_cli.gitlab_pipeline import (
     ProjectNotFoundError,
     check_expected_status,
     get_token,
+    main,
     resolve_pipeline_id,
     show_status,
     show_trace,
     watch_pipeline,
 )
 
-
-def main():
-    parser = argparse.ArgumentParser(
-        description="GitLab Pipeline Monitor",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=__doc__,
-    )
-    parser.add_argument("project", help="Project path (e.g., group/project)")
-    parser.add_argument("id", type=int, help="Pipeline ID, MR ID, or Job ID")
-    parser.add_argument("--mr", action="store_true", help="ID is a merge request ID")
-    parser.add_argument("--watch", "-w", action="store_true", help="Watch until complete")
-    parser.add_argument("--trace", "-t", action="store_true", help="Get job trace (ID is job ID)")
-    parser.add_argument(
-        "--host",
-        default=os.environ.get("GITLAB_HOST"),
-        help="GitLab host (default: $GITLAB_HOST)",
-    )
-    parser.add_argument(
-        "--expect-status",
-        metavar="STATUS",
-        help="Exit non-zero unless the (final) pipeline status equals STATUS "
-        "(e.g. success); applies to status and --watch modes",
-    )
-
-    args = parser.parse_args()
-
-    if not args.host:
-        parser.error("--host is required (or set GITLAB_HOST)")
-
-    try:
-        token = get_token(args.host)
-        client = GitLabPipelineClient(args.host, token)
-
-        # Get project ID
-        project_id = client.get_project_id(args.project)
-        if not project_id:
-            raise ProjectNotFoundError(args.project)
-
-        # Handle trace mode
-        if args.trace:
-            show_trace(client, project_id, args.id)
-            return
-
-        # Resolve pipeline ID (handles MR lookup)
-        pipeline_id = resolve_pipeline_id(client, project_id, args.id, is_mr=args.mr)
-
-        # Watch or show status
-        if args.watch:
-            status = watch_pipeline(client, project_id, pipeline_id)
-        else:
-            pipeline = show_status(client, project_id, pipeline_id)
-            status = pipeline.get("status")
-
-        # --expect-status: the exit code carries the verdict (raises a
-        # GitLabPipelineError on mismatch -> exit 1 below)
-        check_expected_status(status, args.expect_status)
-
-    except GitLabPipelineError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
-
-
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

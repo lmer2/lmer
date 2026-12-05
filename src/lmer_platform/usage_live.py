@@ -186,7 +186,14 @@ class UsageLive:
                 self._state.pop(sid, None)
         for sid in gone:
             try:
-                self._store_path(sid).unlink(missing_ok=True)
+                path = self._store_path(sid)
+                path.unlink(missing_ok=True)
+                # The snapshot's cross-process lock file (store.lock_path) goes
+                # with it, or every pruned session would leave one behind. Not
+                # held while unlinked: the snapshot is a blind atomic write with
+                # no read to lose, so a writer racing this can only recreate it,
+                # as it could before the lock existed.
+                store.lock_path(path).unlink(missing_ok=True)
             except (OSError, ValueError) as exc:
                 logger.warning("platform_usage_cache_remove_failed session=%s error=%s", sid, exc)
 

@@ -439,6 +439,13 @@ ROUTE_TABLE = [
     (["handoff", "set", "two runs in flight"], "POST",
      "/api/assistant/handoff", None, {"handoff": "two runs in flight"}),
     (["pending", "take"], "POST", "/api/assistant/pending", None, {}),
+    (["task", "list"], "GET", "/api/assistant/tasks", None, None),
+    (["task", "add", "Merge !12", "--kind", "merge", "--state", "reviewed · green", "--description", "Closes #34."],
+     "POST", "/api/assistant/tasks", None,
+     {"title": "Merge !12", "kind": "merge", "state": "reviewed · green", "description": "Closes #34."}),
+    (["task", "update", "t-0a1b2c3d", "--state", "pipeline green"],
+     "PATCH", "/api/assistant/tasks/t-0a1b2c3d", None, {"state": "pipeline green"}),
+    (["task", "done", "t-0a1b2c3d"], "DELETE", "/api/assistant/tasks/t-0a1b2c3d", None, None),
     (["runs", "candidates"], "GET", "/api/runs/candidates", None, None),
     (["runs", "adopt", RUN_KEY], "POST", "/api/runs/adopt", None, RUN_FIELDS),
     (["runs", "adopt", RUN_KEY, "--note", "the operator's own run"], "POST",
@@ -478,6 +485,9 @@ ROUTE_TABLE = [
      None, None),
     (["runs", "unmute", "--session", "s-chat"], "POST",
      "/api/sessions/s-chat/unmute", None, None),
+    # #631: a card with no run identity is forgotten by its session.
+    (["runs", "forget", "--session", "s-chat"], "POST",
+     "/api/sessions/s-chat/forget", None, None),
     # #604: no verb takes a person — the daemon resolves who asked.
     (["time", "status"], "GET", "/api/time/status", {}, None),
     (["time", "status", "--record", "s-a/000004", "--project", "w-1"], "GET",
@@ -491,6 +501,19 @@ ROUTE_TABLE = [
       "fields": {"task_id": "abc123", "note": "a=b"}}),
     (["time", "stop"], "POST", "/api/time/stop", None, {}),
     (["time", "stop", "--record", "s-a/000004"], "POST", "/api/time/stop", None,
+     {"record": "s-a/000004"}),
+    (["task", "add", "Merge !12", "--run", "forge.test/team/app/fix-12"], "POST", "/api/assistant/tasks",
+     None, {"title": "Merge !12", "run": "forge.test/team/app/fix-12"}),
+    (["task", "update", "t-1", "--run", ""], "PATCH", "/api/assistant/tasks/t-1", None, {"run": ""}),
+    # #753: the working-away hold.
+    (["time", "away", "--note", "reviewing PRs", "--for", "1h"], "POST", "/api/time/away", None,
+     {"note": "reviewing PRs", "minutes": 60}),
+    (["time", "away", "--note", "call", "--for", "15m", "--project", "w-1", "--field", "task_id=abc",
+      "--record", "s-a/000004"], "POST", "/api/time/away", None,
+     {"note": "call", "minutes": 15, "project": "w-1", "record": "s-a/000004",
+      "fields": {"task_id": "abc"}}),
+    (["time", "back"], "DELETE", "/api/time/away", None, {}),
+    (["time", "back", "--record", "s-a/000004"], "DELETE", "/api/time/away", None,
      {"record": "s-a/000004"}),
     (["time", "set", "--title", "#604 now"], "PATCH", "/api/time/current", None,
      {"title": "#604 now"}),
@@ -514,9 +537,16 @@ ROUTE_TABLE = [
     (["time", "person", "set", "sam", "--add", "slack:U0NEW", "--clear-matrix"], "PATCH",
      "/api/time/people/sam", None, {"matrix": [], "add": ["slack:U0NEW"]}),
     (["time", "person", "remove", "sam"], "DELETE", "/api/time/people/sam", None, None),
+    # #777: the operator's track-time flag.
+    (["time", "person", "add", "sam", "--track"], "POST", "/api/time/people", None,
+     {"key": "sam", "track_time": True}),
+    (["time", "person", "set", "sam", "--no-track"], "PATCH", "/api/time/people/sam", None,
+     {"track_time": False}),
     (["time", "defaults", "set", "--tracking", "off", "--idle-grace-minutes", "20",
       "--default-person", ""], "PATCH", "/api/time/defaults", None,
      {"tracking": False, "idle_grace_minutes": "20", "default_person": ""}),
+    (["time", "defaults", "set", "--count-actions", "off"], "PATCH", "/api/time/defaults", None,
+     {"count_actions": False}),
     (["time", "me", "--key", "sam", "--name", "Sam"], "POST", "/api/time/me", None,
      {"key": "sam", "name": "Sam"}),
     (["time", "me"], "POST", "/api/time/me", None, {}),
@@ -536,6 +566,17 @@ def test_a_verb_is_one_route_and_the_arguments_it_was_given(
     assert (call.method, call.path) == (method, path)
     assert call.params == params
     assert call.body == body
+
+
+@pytest.mark.parametrize("argv", [
+    ["time", "away", "--note", "x", "--for", "45m"],
+    ["time", "away", "--for", "1h"],
+])
+def test_a_hold_needs_a_note_and_one_of_the_lengths(configured, capsys, argv):
+    transport = Recorder()
+    with pytest.raises(SystemExit):
+        ctl.main(argv, transport=transport)
+    assert transport.calls == []
 
 
 def test_time_set_with_nothing_to_change_is_refused_before_the_request(configured, capsys):
@@ -1038,6 +1079,25 @@ def test_spawn_accepts_repeatable_thread_targets():
     assert "targets" not in build("spawn", "develop", "issue").body
 
 
+def test_send_declares_a_scope_only_when_given():
+    call = build("send", "s-1", "address the review", "--scope", "steer,confirm")
+    assert call.body == {"kind": "message", "text": "address the review", "scope": "steer,confirm"}
+    assert "scope" not in build("send", "s-1", "fyi").body
+    with pytest.raises(ctl.CtlError, match="raw keystrokes"):
+        build("send", "s-1", "1", "--no-newline", "--scope", "confirm")
+
+
+def test_spawn_sends_a_scope_override_or_its_deprecated_level_alias():
+    call = build("spawn", "develop", "issue", "--supervisor-scopes", "answer,steer")
+    assert call.body["supervisor_scopes"] == "answer,steer"
+    assert build("spawn", "develop", "issue", "--supervisor-scopes", "").body["supervisor_scopes"] == ""
+    assert build("spawn", "develop", "issue", "--supervisor-authority", "approvals").body["supervisor_authority"] == "approvals"
+    plain = build("spawn", "develop", "issue").body
+    assert "supervisor_scopes" not in plain and "supervisor_authority" not in plain
+    with pytest.raises(SystemExit):
+        build("spawn", "develop", "issue", "--supervisor-scopes", "answer", "--supervisor-authority", "full")
+
+
 class Script:
     """A transport answering each request with the next reply; the last repeats."""
 
@@ -1112,7 +1172,7 @@ def test_spawn_resends_a_rate_limited_launch_within_its_budget(configured, monke
 
 
 def test_only_spawn_resends_a_503(configured, monkeypatch, capsys):
-    """Every other verb reports the daemon's 503 as it came."""
+    """Every other verb reports a rate-limited thread check's 503 as it came."""
     monkeypatch.setattr(ctl, "_sleep", lambda seconds: pytest.fail(f"slept {seconds}s"))
     transport = Script(Limited("1"), Reply())
 
@@ -1234,3 +1294,19 @@ def test_the_help_says_the_call_does_not_return():
     text = rotate.format_help()
     assert "DOES NOT RETURN" in text
     assert "breakpoint" in text
+
+
+def test_task_add_reads_a_description_file_and_refuses_both_sources(tmp_path):
+    body = tmp_path / "body.md"
+    body.write_text("Merging closes `#34`.\n")
+    call = build("task", "add", "Merge !12", "--description-file", str(body))
+    assert call.body == {"title": "Merge !12", "description": "Merging closes `#34`.\n"}
+    with pytest.raises(SystemExit):
+        build("task", "add", "Merge !12", "--description", "x", "--description-file", str(body))
+
+
+def test_track_and_no_track_cannot_be_given_together(configured, capsys):
+    transport = Recorder()
+    with pytest.raises(SystemExit):
+        ctl.main(["time", "person", "set", "sam", "--track", "--no-track"], transport=transport)
+    assert transport.calls == []

@@ -15,7 +15,7 @@ vi.mock('../src/api.js', async importOriginal => ({
   ...await importOriginal(), fetchState: vi.fn(), fetchProjects: vi.fn(), fetchAssistantConfig: vi.fn(),
   fetchAssistantInstructions: vi.fn(), fetchChannelRoutes: vi.fn(), updateProject: vi.fn(),
   fetchTimeStatus: vi.fn(), startTime: vi.fn(), stopTime: vi.fn(), updateTime: vi.fn(),
-  setTimeAutomatic: vi.fn(), fetchTimeEntries: vi.fn(),
+  setTimeAutomatic: vi.fn(), fetchTimeEntries: vi.fn(), holdTime: vi.fn(), releaseHold: vi.fn(),
 }))
 
 const board = {
@@ -58,6 +58,11 @@ function running(overrides = {}) {
     elapsed_seconds: 65, idle_at: null, ...overrides }
 }
 
+// The fleet payload says whether the daemon runs time tracking; the app reads time status only then.
+const fleet = (running = true) => ({
+  runs: [], attention: [], totals: {}, relations: [], config: { time_tracking_running: running },
+})
+
 const refusal = (status, code, message) => Object.assign(new Error(message), { status, code })
 
 const phoneWidth = window.innerWidth
@@ -85,7 +90,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   window.history.replaceState({}, '', '/')
   window.localStorage.clear()
-  api.fetchState.mockResolvedValue({ runs: [], attention: [], totals: {}, relations: [] })
+  api.fetchState.mockResolvedValue(fleet())
   api.fetchProjects.mockResolvedValue({ projects: structuredClone(projects) })
   api.fetchAssistantConfig.mockResolvedValue({})
   api.fetchAssistantInstructions.mockResolvedValue({ instructions: null })
@@ -97,6 +102,8 @@ beforeEach(() => {
   api.updateTime.mockResolvedValue({ ok: true, outcome: 'updated' })
   api.setTimeAutomatic.mockResolvedValue({ ok: true, outcome: 'updated' })
   api.fetchTimeEntries.mockResolvedValue({ person: 'pat', rows: [], count: 0, filters: {}, problems: [] })
+  api.holdTime.mockResolvedValue({ ok: true, outcome: 'held' })
+  api.releaseHold.mockResolvedValue({ ok: true, outcome: 'released' })
 })
 
 it('opens and closes the time-tracking bar from the clock in the header', async () => {
@@ -345,7 +352,7 @@ it('shows why entries are held in the bar and opens the entries filtered to them
 it('opens the entries in a named dialog over the run being read, which a followed run link closes', async () => {
   const run = { host: 'forge.test', project: 'team/app', slug: 'fix-login', label: 'fix-login',
     workspace_id: 'alpha', state: 'running', live: true, attention: null, questions: [] }
-  api.fetchState.mockResolvedValue({ runs: [run], attention: [], totals: {}, relations: [] })
+  api.fetchState.mockResolvedValue({ runs: [run], attention: [], totals: {}, relations: [], config: { time_tracking_running: true } })
   window.innerWidth = 1440
   window.history.replaceState({}, '', '/?workspace=alpha')
   const wrapper = mountPane(App, {}, { global: { stubs: { AssistantChat: true, RunDetail: true } } })
@@ -712,13 +719,15 @@ it('hides the time section of project settings while tracking is off', async () 
   expect(wrapper.find('.project-time').exists()).toBe(false)
 })
 
-it('renders nothing and logs nothing while time tracking is off', async () => {
+it('renders nothing, logs nothing and asks nothing while the fleet says time tracking is off', async () => {
   const logged = vi.spyOn(console, 'error')
-  api.fetchTimeStatus.mockRejectedValue(refusal(503, 'time_tracking_off', 'Time tracking is not running.'))
+  api.fetchState.mockResolvedValue(fleet(false))
   const wrapper = mountApp()
   await flushPromises()
   await poll()
-  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(2)
+  await poll()
+  expect(api.fetchState.mock.calls.length).toBeGreaterThan(2)
+  expect(api.fetchTimeStatus).not.toHaveBeenCalled()
   expect(wrapper.find('.time-indicator').exists()).toBe(false)
   expect(wrapper.find('.time-toggle').exists()).toBe(false)
   expect(wrapper.find('.time-hint').exists()).toBe(false)
@@ -726,6 +735,90 @@ it('renders nothing and logs nothing while time tracking is off', async () => {
   expect(wrapper.find('.project-tracking').exists()).toBe(false)
   expect(wrapper.find('main .v-alert').exists()).toBe(false)
   expect(logged).not.toHaveBeenCalled()
+})
+
+it('treats a daemon whose fleet payload does not mention time tracking as off, without asking', async () => {
+  api.fetchState.mockResolvedValue({ runs: [], attention: [], totals: {}, relations: [] })
+  const wrapper = mountApp()
+  await flushPromises()
+  await poll()
+  expect(api.fetchTimeStatus).not.toHaveBeenCalled()
+  expect(wrapper.find('.time-toggle').exists()).toBe(false)
+})
+
+it('shows the timer on the refresh after tracking comes on, and drops it when tracking goes off', async () => {
+  api.fetchState.mockResolvedValue(fleet(false))
+  const wrapper = mountApp()
+  await flushPromises()
+  expect(wrapper.find('.time-toggle').exists()).toBe(false)
+  api.fetchState.mockResolvedValue(fleet(true))
+  await poll()
+  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(1)
+  expect(wrapper.find('.time-toggle').exists()).toBe(true)
+  api.fetchState.mockResolvedValue(fleet(false))
+  await poll()
+  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(1)
+  expect(wrapper.find('.time-toggle').exists()).toBe(false)
+})
+
+it('hides a shown timer when a read answers 503 or 404 although the fleet says tracking runs', async () => {
+  const wrapper = mountApp()
+  await flushPromises()
+  expect(wrapper.find('.time-toggle').exists()).toBe(true)
+  for (const refused of [refusal(503, 'time_tracking_off', 'Time tracking is not running.'),
+    refusal(404, 'not_found', 'Not Found')]) {
+    api.fetchTimeStatus.mockResolvedValue(status())
+    await poll()
+    expect(wrapper.find('.time-toggle').exists()).toBe(true)
+    const reads = api.fetchTimeStatus.mock.calls.length
+    api.fetchTimeStatus.mockRejectedValue(refused)
+    await poll()
+    expect(api.fetchTimeStatus.mock.calls.length).toBe(reads + 1)
+    expect(wrapper.find('.time-toggle').exists()).toBe(false)
+    expect(wrapper.find('.time-hint').exists()).toBe(false)
+  }
+})
+
+it('reads the time status when the fleet read fails after tracking was seen running', async () => {
+  api.fetchTimeStatus.mockResolvedValue(status({ running: running() }))
+  const wrapper = mountApp()
+  await flushPromises()
+  expect(shown(bar(wrapper))).toBe(true)
+  api.fetchState.mockRejectedValue(new Error('fleet unavailable'))
+  api.fetchTimeStatus.mockResolvedValue(status())
+  await poll()
+  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(2)
+  expect(shown(bar(wrapper))).toBe(false)
+})
+
+it('asks no time status when the fleet read fails and tracking was never seen running', async () => {
+  api.fetchState.mockRejectedValue(new Error('fleet unavailable'))
+  mountApp()
+  await flushPromises()
+  await poll()
+  expect(api.fetchTimeStatus).not.toHaveBeenCalled()
+})
+
+it('does not put the timer back with a read that was already in flight when the fleet said off', async () => {
+  const pending = deferred()
+  api.fetchTimeStatus.mockReturnValueOnce(pending.promise)
+  const wrapper = mountApp()
+  await flushPromises()
+  api.fetchState.mockResolvedValue(fleet(false))
+  await poll()
+  pending.resolve(status())
+  await flushPromises()
+  expect(wrapper.find('.time-toggle').exists()).toBe(false)
+  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(1)
+})
+
+it('sends no second read for a change the fresh read already covered', async () => {
+  const wrapper = mountApp()
+  await flushPromises()
+  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(1)
+  wrapper.getComponent(TimeTrackingBar).vm.$emit('changed')
+  await flushPromises()
+  expect(api.fetchTimeStatus).toHaveBeenCalledTimes(2)
 })
 
 it('hints in the header, with no controls, when the operator credential acts for nobody', async () => {
@@ -748,14 +841,15 @@ it('drops the hint, the indicator and the settings time section once tracking is
   const wrapper = mountApp()
   await flushPromises()
   expect(wrapper.get('header .time-hint').text()).toBe('time: no default person')
-  api.fetchTimeStatus.mockRejectedValue(refusal(503, 'time_tracking_off', 'Time tracking is not running.'))
+  api.fetchState.mockResolvedValue(fleet(false))
   await poll()
   expect(wrapper.find('header .time-hint').exists()).toBe(false)
   expect(wrapper.find('header .time-indicator').exists()).toBe(false)
   await chooseProject(wrapper, 'Project settings for Alpha')
   expect(wrapper.getComponent(ProjectSettings).props('project').id).toBe('alpha')
   expect(wrapper.find('.project-time').exists()).toBe(false)
-  // The section is there while tracking runs, so its absence above is the 503's.
+  // The section is there while tracking runs, so its absence above is the fleet flag's.
+  api.fetchState.mockResolvedValue(fleet(true))
   api.fetchTimeStatus.mockResolvedValue(status())
   await poll()
   expect(wrapper.find('.project-time').exists()).toBe(true)
@@ -918,4 +1012,161 @@ it('flags an unassigned running timer in the header', async () => {
   const wrapper = mountApp()
   await flushPromises()
   expect(wrapper.get('#time-tracking-bar .time-chip-missing_field').text()).toBe('needs Board task')
+})
+
+it('says beside the slim Start why it is greyed out', async () => {
+  const wrapper = mountPane(TimeTrackingBar, { status: status(), defaultProject: 'alpha' })
+  await flushPromises()
+  const start = wrapper.get('.time-start-slim')
+  expect(start.attributes('disabled')).toBeDefined()
+  expect(wrapper.get('.time-start-blocked').text()).toBe('needs Board task')
+  expect(start.attributes('aria-describedby')).toBe('time-start-blocked')
+  wrapper.getComponent('.time-field').vm.$emit('update:modelValue', 'AB-1')
+  await flushPromises()
+  expect(wrapper.get('.time-start-blocked').text()).toBe('a field is not valid')
+  wrapper.getComponent('.time-field').vm.$emit('update:modelValue', 'abc123x')
+  await flushPromises()
+  expect(wrapper.find('.time-start-blocked').exists()).toBe(false)
+  expect(wrapper.get('.time-start-slim').attributes('aria-describedby')).toBeUndefined()
+})
+
+it('sends a prompt answer\'s deliberate pick of the value it was seeded with', async () => {
+  const handler = { ...board, fields: [{ ...board.fields[0], per_issue: true },
+    { key: 'activity', label: 'Activity', required: true }] }
+  const current = status({ prompts: [prompt13] })
+  current.projects.alpha = option(projects[0], handler, ['acme'],
+    { titles: [], clients: ['acme'], fields: { task_id: ['abc123x'], activity: ['dev', 'support'] } })
+  api.fetchTimeStatus.mockResolvedValue(current)
+  const wrapper = mountApp()
+  await flushPromises()
+  await wrapper.get('#time-tracking-bar .time-chip-prompt').trigger('click')
+  await flushPromises()
+  await bar(wrapper).get('.time-field[data-field="task_id"] input').setValue('zzz999q')
+  bar(wrapper).getComponent('.time-field[data-field="activity"]').vm.$emit('update:modelValue', 'dev')
+  await flushPromises()
+  await button(bar(wrapper), 'Start').trigger('click')
+  await flushPromises()
+  expect(api.startTime.mock.calls.at(-1)[0]).toEqual({ prompt: 6, fields: { task_id: 'zzz999q', activity: 'dev' } })
+})
+
+it('shows the answered field once the running timer\'s own prompt is answered', async () => {
+  const own = { ...prompt13, id: 7, work_key: ISSUE, label: '#12', issues: [ISSUE] }
+  const before = running({ mode: 'auto', fields: {}, unassigned: ['task_id'], issues: [ISSUE], work_key: ISSUE })
+  api.fetchTimeStatus.mockResolvedValue(status({ prompts: [own], running: before }))
+  const wrapper = mountApp()
+  await flushPromises()
+  await wrapper.get('#time-tracking-bar .time-chip-prompt').trigger('click')
+  await flushPromises()
+  await bar(wrapper).get('.time-field[data-field="task_id"] input').setValue('zzz999q')
+  await flushPromises()
+  api.startTime.mockResolvedValue({ ok: true, outcome: 'updated' })
+  api.fetchTimeStatus.mockResolvedValue(status({ running: { ...before, fields: { task_id: 'zzz999q' }, unassigned: [] } }))
+  await button(bar(wrapper), 'Start').trigger('click')
+  await flushPromises()
+  expect(bar(wrapper).get('.time-field[data-field="task_id"] input').element.value).toBe('zzz999q')
+  expect(button(bar(wrapper), 'Update')).toBeUndefined()
+})
+
+it('keeps what is typed when a poll changes the running timer\'s unassigned fields', async () => {
+  const timer = running({ mode: 'auto', fields: {}, unassigned: ['task_id'], issues: [ISSUE], work_key: ISSUE })
+  const wrapper = mountPane(TimeTrackingBar, { status: status({ running: timer }), defaultProject: 'alpha' })
+  await flushPromises()
+  await wrapper.get('.time-title input').setValue('Renamed')
+  await flushPromises()
+  // Answered elsewhere (another tab, chat, a key-memory fill).
+  await wrapper.setProps({ status: status({ running: { ...timer, fields: { task_id: 'abc123x' }, unassigned: [] } }) })
+  await flushPromises()
+  expect(wrapper.getComponent('.time-title').props('modelValue')).toBe('Renamed')
+
+  // The same for an answer being typed into a prompt while the timer changes.
+  await wrapper.setProps({ status: status({ prompts: [prompt13], running: timer }), focus: { id: 'alpha', nonce: 1, prompt: prompt13 } })
+  await flushPromises()
+  await wrapper.get('.time-field[data-field="task_id"] input').setValue('zzz999q')
+  await flushPromises()
+  await wrapper.setProps({ status: status({ prompts: [prompt13], running: { ...timer, unassigned: [] } }) })
+  await flushPromises()
+  expect(wrapper.get('.time-field[data-field="task_id"] input').element.value).toBe('zzz999q')
+})
+
+
+// --- working away (issue #753) -------------------------------------------------------
+
+const dialog = () => document.querySelector('.time-away-dialog .v-card')
+async function openAway(wrapper) {
+  await wrapper.get('.time-away').trigger('click')
+  await flushPromises()
+  return dialog()
+}
+function typeNote(text) {
+  const input = dialog().querySelector('.time-away-note input')
+  input.value = text
+  input.dispatchEvent(new Event('input'))
+}
+const chip = (label) => [...dialog().querySelectorAll('.time-away-lengths .v-chip')].find(item => item.textContent.trim() === label)
+const confirmButton = () => dialog().querySelector('.time-away-confirm')
+
+it('holds the running entry with a note and a length picked in one dialog', async () => {
+  const wrapper = mountPane(TimeTrackingBar, { status: status({ running: running({ mode: 'auto' }) }), defaultProject: 'alpha' })
+  await flushPromises()
+  const card = await openAway(wrapper)
+  expect(card.textContent).toContain('Working away')
+  expect([...card.querySelectorAll('.time-away-lengths .v-chip')].map(item => item.textContent.trim()))
+    .toEqual(['15m', '30m', '1h', '2h'])
+  expect(chip('30m').classList.contains('text-primary')).toBe(true)
+  expect(confirmButton().disabled).toBe(true)
+  typeNote('reviewing PRs')
+  chip('1h').click()
+  await flushPromises()
+  confirmButton().click()
+  await flushPromises()
+  expect(api.holdTime).toHaveBeenCalledWith({ note: 'reviewing PRs', minutes: 60, project: 'alpha' })
+  expect(wrapper.emitted('changed')).toHaveLength(1)
+  wrapper.unmount()
+})
+
+it('shows a held entry as away until its limit, and Back ends the hold', async () => {
+  const hold = { start: '2026-10-29T09:00:00Z', until: '2026-10-29T10:00:00Z', note: 'reviewing PRs' }
+  const wrapper = mountPane(TimeTrackingBar, { status: status({ running: running({ mode: 'auto', hold }) }),
+    defaultProject: 'alpha' })
+  await flushPromises()
+  expect(wrapper.get('.time-away-line').text()).toMatch(/^Away: reviewing PRs · until \d\d?:\d\d/)
+  expect(wrapper.get('.time-bar-slim').attributes('aria-label')).toContain('away: reviewing PRs')
+  expect(wrapper.find('.time-away').exists()).toBe(false)
+  await wrapper.get('.time-back').trigger('click')
+  await flushPromises()
+  expect(api.releaseHold).toHaveBeenCalledWith({ project: 'alpha' })
+  expect(wrapper.emitted('changed')).toHaveLength(1)
+})
+
+it('starts a held entry on the bar\'s project when nothing runs', async () => {
+  const wrapper = mountPane(TimeTrackingBar, { status: status(), defaultProject: 'beta' })
+  await flushPromises()
+  await openAway(wrapper)
+  typeNote('call with acme')
+  await flushPromises()
+  confirmButton().click()
+  await flushPromises()
+  expect(api.holdTime).toHaveBeenCalledWith({ note: 'call with acme', minutes: 30, project: 'beta',
+    client: undefined, title: undefined, fields: {} })
+  wrapper.unmount()
+})
+
+it('says why a held entry cannot start while a required field is empty', async () => {
+  const wrapper = mountPane(TimeTrackingBar, { status: status(), defaultProject: 'alpha' })
+  await flushPromises()
+  const card = await openAway(wrapper)
+  typeNote('reviewing PRs')
+  await flushPromises()
+  expect(card.querySelector('.time-away-blocked').textContent).toContain('needs Board task')
+  expect(confirmButton().disabled).toBe(true)
+  wrapper.unmount()
+})
+
+it('offers Away in the slim bar on a phone', async () => {
+  api.fetchTimeStatus.mockResolvedValue(status({ running: running() }))
+  const wrapper = mountApp({ width: 390 })
+  await flushPromises()
+  await poll()
+  expect(bar(wrapper).find('.time-bar-slim .time-away').exists()).toBe(true)
+  wrapper.unmount()
 })

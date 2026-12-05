@@ -49,7 +49,7 @@ class TestRegistryShape:
         assert DEFAULT_HARNESS in HARNESSES
 
     def test_expected_harnesses_present(self):
-        assert set(HARNESSES) >= {"claude", "codex", "pi"}
+        assert set(HARNESSES) >= {"claude", "codex", "pi", "agy"}
 
     @pytest.mark.parametrize("name", sorted(HARNESSES))
     def test_entry_is_consistent(self, name):
@@ -98,9 +98,15 @@ class TestRegistryShape:
         assert hosts == [".claude/.credentials.json", ".claude.json"]
 
     def test_non_claude_harnesses_use_generic_start_command(self):
-        for name in ("codex", "pi"):
+        for name in ("codex", "pi", "agy"):
             assert HARNESSES[name].supervisor.start_command == GENERIC_START_COMMAND
         assert "/Agents/global/hooks/start.sh" in GENERIC_START_COMMAND
+
+    def test_agy_supervisor_profile_waits_for_composer_ready_marker(self):
+        h = HARNESSES["agy"]
+        assert h.supervisor.ready_marker == b"? for shortcuts"
+        assert h.supervisor.ready_timeout == 60.0
+        assert h.supervisor.quit_sequence == (b"/quit\r",)
 
 
 class TestResolution:
@@ -295,7 +301,7 @@ class TestCredentialMounts:
 
     def test_default_harness_mounts_claude_credentials(self, tmp_path, monkeypatch):
         self._fake_home(tmp_path, monkeypatch, [".claude/.credentials.json", ".claude.json"])
-        args, _ = build_user_mounts("docker")
+        args, _ = build_user_mounts("podman")
         joined = " ".join(args)
         assert ".claude/.credentials.json:/home/developer/.claude/.credentials.json" in joined
         assert ".claude.json:/home/developer/.claude.json" in joined
@@ -305,20 +311,20 @@ class TestCredentialMounts:
             tmp_path, monkeypatch,
             [".claude/.credentials.json", ".codex/auth.json"],
         )
-        args, _ = build_user_mounts("docker", get_harness("codex"))
+        args, _ = build_user_mounts("podman", get_harness("codex"))
         joined = " ".join(args)
         assert ".codex/auth.json:/home/developer/.codex/auth.json" in joined
         assert ".claude" not in joined.replace(".codex", "")
 
     def test_missing_host_files_are_skipped(self, tmp_path, monkeypatch):
         self._fake_home(tmp_path, monkeypatch, [])
-        args, ssh = build_user_mounts("docker", get_harness("pi"))
+        args, ssh = build_user_mounts("podman", get_harness("pi"))
         assert args == []
         assert ssh is False
 
     def test_pi_auth_path(self, tmp_path, monkeypatch):
         self._fake_home(tmp_path, monkeypatch, [".pi/agent/auth.json"])
-        args, _ = build_user_mounts("docker", get_harness("pi"))
+        args, _ = build_user_mounts("podman", get_harness("pi"))
         assert any(
             ".pi/agent/auth.json:/home/developer/.pi/agent/auth.json" in a
             for a in args
@@ -332,7 +338,7 @@ class TestCredentialMounts:
         # config pi only reads, so it mounts ro (auth.json stays rw for
         # token refresh).
         self._fake_home(tmp_path, monkeypatch, [".pi/agent/models.json"])
-        args, _ = build_user_mounts("docker", get_harness("pi"))
+        args, _ = build_user_mounts("podman", get_harness("pi"))
         assert any(
             ".pi/agent/models.json:/home/developer/.pi/agent/models.host.json:ro" in a
             for a in args
@@ -344,11 +350,113 @@ class TestCredentialMounts:
 
     def test_pi_auth_json_stays_read_write(self, tmp_path, monkeypatch):
         self._fake_home(tmp_path, monkeypatch, [".pi/agent/auth.json"])
-        args, _ = build_user_mounts("docker", get_harness("pi"))
+        args, _ = build_user_mounts("podman", get_harness("pi"))
         assert any(
             ".pi/agent/auth.json:/home/developer/.pi/agent/auth.json:rw" in a
             for a in args
         )
+
+    def test_agy_mounts_config_state_and_auth_at_side_paths(self, tmp_path, monkeypatch):
+        files = [
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity-cli/jetski_state.pbtxt",
+            ".gemini/antigravity-cli/cache/onboarding.json",
+            ".gemini/antigravity-cli/installation_id",
+            ".gemini/config/config.json",
+            ".gemini/config/mcp_config.json",
+            ".config/antigravity/credential-user-scope",
+            ".config/antigravity/plugin-secrets.json",
+            ".config/gcloud/application_default_credentials.json",
+        ]
+        self._fake_home(tmp_path, monkeypatch, files)
+        agy = get_harness("agy")
+        args, _ = build_user_mounts("podman", agy)
+        expected = [
+            ".gemini/antigravity-cli/antigravity-oauth-token:/home/developer/.gemini/antigravity-cli/antigravity-oauth-token.host:ro",
+            ".gemini/antigravity-cli/settings.json:/home/developer/.gemini/antigravity-cli/settings.host.json:ro",
+            ".gemini/antigravity-cli/jetski_state.pbtxt:/home/developer/.gemini/antigravity-cli/jetski_state.host.pbtxt:ro",
+            ".gemini/antigravity-cli/cache/onboarding.json:/home/developer/.gemini/antigravity-cli/onboarding.host.json:ro",
+            ".gemini/antigravity-cli/installation_id:/home/developer/.gemini/antigravity-cli/installation_id.host:ro",
+            ".gemini/config/config.json:/home/developer/.gemini/config/config.host.json:ro",
+            ".gemini/config/mcp_config.json:/home/developer/.gemini/config/mcp_config.host.json:ro",
+            ".config/antigravity/credential-user-scope:/home/developer/.gemini/antigravity-cli/credential-user-scope.host:ro",
+            ".config/antigravity/plugin-secrets.json:/home/developer/.gemini/antigravity-cli/plugin-secrets.host.json:ro",
+            ".config/gcloud/application_default_credentials.json:/home/developer/.config/gcloud/application_default_credentials.json:ro",
+        ]
+        for target in expected:
+            assert any(target in a for a in args), f"missing mount {target!r} in {args}"
+        # settings.json must NOT bind-mount directly so atomic rename() never hits EBUSY.
+        assert not any(
+            ".gemini/antigravity-cli/settings.json:/home/developer/.gemini/antigravity-cli/settings.json:" in a
+            for a in args
+        )
+        # No mount may target cache/ directly or Podman will auto-create it root-owned.
+        assert not any(
+            "/home/developer/.gemini/antigravity-cli/cache/" in a
+            for a in args
+        )
+        # Every agy mount destination parent must be pre-created developer-owned in Containerfile.
+        precreated_parents = {
+            "/home/developer/.gemini/antigravity-cli",
+            "/home/developer/.gemini/config",
+            "/home/developer/.config/gcloud",
+        }
+        for cred in agy.credential_mounts:
+            assert str(Path(cred.container_path).parent) in precreated_parents
+        assert dict(agy.extra_env) == {
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+        }
+
+    def test_agy_prefers_platform_managed_token_over_host_file(self, tmp_path, monkeypatch):
+        self._fake_home(
+            tmp_path,
+            monkeypatch,
+            [
+                ".gemini/antigravity-cli/antigravity-oauth-token",
+                ".lmer/harness-auth/agy/.gemini/antigravity-cli/antigravity-oauth-token",
+            ],
+        )
+        args, _ = build_user_mounts("podman", get_harness("agy"))
+        token_mounts = [
+            a
+            for a in args
+            if "/home/developer/.gemini/antigravity-cli/antigravity-oauth-token.host:" in a
+        ]
+        assert len(token_mounts) == 1
+        assert ".lmer/harness-auth/agy/.gemini/antigravity-cli/antigravity-oauth-token:" in token_mounts[0]
+
+    def test_claude_and_codex_prefer_platform_managed_credentials_over_host_files(
+        self, tmp_path, monkeypatch
+    ):
+        self._fake_home(
+            tmp_path,
+            monkeypatch,
+            [
+                ".claude/.credentials.json",
+                ".claude.json",
+                ".codex/auth.json",
+                ".lmer/harness-auth/claude/.claude/.credentials.json",
+                ".lmer/harness-auth/claude/.claude.json",
+                ".lmer/harness-auth/codex/.codex/auth.json",
+            ],
+        )
+        claude_args, _ = build_user_mounts("podman", get_harness("claude"))
+        claude_creds = [a for a in claude_args if "/home/developer/.claude/.credentials.json:" in a]
+        claude_state = [a for a in claude_args if "/home/developer/.claude.json:" in a]
+        assert len(claude_creds) == 1
+        assert ".lmer/harness-auth/claude/.claude/.credentials.json:" in claude_creds[0]
+        assert claude_creds[0].split(":")[-1].split(",")[0] == "rw"
+        assert len(claude_state) == 1
+        assert ".lmer/harness-auth/claude/.claude.json:" in claude_state[0]
+        assert claude_state[0].split(":")[-1].split(",")[0] == "rw"
+
+        codex_args, _ = build_user_mounts("podman", get_harness("codex"))
+        codex_creds = [a for a in codex_args if "/home/developer/.codex/auth.json:" in a]
+        assert len(codex_creds) == 1
+        assert ".lmer/harness-auth/codex/.codex/auth.json:" in codex_creds[0]
+        assert codex_creds[0].split(":")[-1].split(",")[0] == "rw"
 
     def test_extra_harnesses_union_credential_mounts(self, tmp_path, monkeypatch):
         # --agents fan-out (issue #131): a codex-routed child from a claude
@@ -359,7 +467,7 @@ class TestCredentialMounts:
             [".claude/.credentials.json", ".claude.json", ".codex/auth.json"],
         )
         args, _ = build_user_mounts(
-            "docker", get_harness("claude"), [get_harness("codex")]
+            "podman", get_harness("claude"), [get_harness("codex")]
         )
         joined = " ".join(args)
         assert ".claude/.credentials.json:/home/developer/.claude/.credentials.json" in joined
@@ -368,7 +476,7 @@ class TestCredentialMounts:
     def test_extra_harnesses_missing_host_files_skipped(self, tmp_path, monkeypatch):
         self._fake_home(tmp_path, monkeypatch, [".claude/.credentials.json"])
         args, _ = build_user_mounts(
-            "docker", get_harness("claude"), [get_harness("codex")]
+            "podman", get_harness("claude"), [get_harness("codex")]
         )
         joined = " ".join(args)
         assert ".claude/.credentials.json" in joined
@@ -377,7 +485,7 @@ class TestCredentialMounts:
     def test_duplicate_harness_mounts_credentials_once(self, tmp_path, monkeypatch):
         self._fake_home(tmp_path, monkeypatch, [".codex/auth.json"])
         codex = get_harness("codex")
-        args, _ = build_user_mounts("docker", codex, [codex, codex])
+        args, _ = build_user_mounts("podman", codex, [codex, codex])
         assert len([a for a in args if ".codex/auth.json" in a]) == 1
 
     def test_no_extra_harnesses_matches_session_only_behavior(self, tmp_path, monkeypatch):
@@ -385,8 +493,8 @@ class TestCredentialMounts:
             tmp_path, monkeypatch,
             [".claude/.credentials.json", ".claude.json", ".codex/auth.json"],
         )
-        baseline, _ = build_user_mounts("docker", get_harness("claude"))
-        with_empty_extra, _ = build_user_mounts("docker", get_harness("claude"), [])
+        baseline, _ = build_user_mounts("podman", get_harness("claude"))
+        with_empty_extra, _ = build_user_mounts("podman", get_harness("claude"), [])
         assert with_empty_extra == baseline
         assert ".codex" not in " ".join(baseline)
 
@@ -607,7 +715,7 @@ class TestBuildCacheBust:
     def _build_cmd(self, tmp_path, **kwargs):
         with patch("lmer_cli.build.subprocess.call", return_value=0) as call, \
              patch("lmer_cli.build._build_provenance", return_value="test"):
-            build_image_local("docker", "img:v1", tmp_path, pull=False, **kwargs)
+            build_image_local("podman", "img:v1", tmp_path, pull=False, **kwargs)
             return call.call_args[0][0]
 
     def test_no_bust_args_by_default(self, tmp_path):
@@ -650,8 +758,9 @@ class TestHandleBuildUpdateHarnessCli:
         from lmer_cli import cli
 
         monkeypatch.setenv("LMER_IMAGE", "img:test")
-        with patch.object(cli, "detect_runtime", return_value="docker"), \
-             patch.object(cli, "build_image", return_value=True) as build:
+        with patch.object(cli, "detect_runtime", return_value="podman"), \
+             patch.object(cli, "build_image", return_value=True) as build, \
+             patch.object(cli, "build_addons", return_value=True):
             rc = cli._handle_build(["--update-harness", "all"])
 
         assert rc == 0
@@ -661,8 +770,9 @@ class TestHandleBuildUpdateHarnessCli:
         from lmer_cli import cli
 
         monkeypatch.setenv("LMER_IMAGE", "img:test")
-        with patch.object(cli, "detect_runtime", return_value="docker"), \
-             patch.object(cli, "build_image", return_value=True) as build:
+        with patch.object(cli, "detect_runtime", return_value="podman"), \
+             patch.object(cli, "build_image", return_value=True) as build, \
+             patch.object(cli, "build_addons", return_value=True):
             rc = cli._handle_build(["--update-claude"])
 
         assert rc == 0
@@ -696,6 +806,9 @@ class TestExecProfile:
             "--dangerously-bypass-approvals-and-sandbox",
         )
         assert HARNESSES["pi"].exec_profile.permission_bypass_args == ("--no-approve",)
+        assert HARNESSES["agy"].exec_profile.permission_bypass_args == (
+            "--dangerously-skip-permissions",
+        )
 
     @pytest.mark.parametrize("name", sorted(HARNESSES))
     def test_no_bypass_flags_hide_in_base_args(self, name):
@@ -709,6 +822,7 @@ class TestExecProfile:
         assert "-p" in HARNESSES["claude"].exec_profile.base_args
         assert HARNESSES["codex"].exec_profile.base_args[0] == "exec"
         assert "-p" in HARNESSES["pi"].exec_profile.base_args
+        assert "-p" in HARNESSES["agy"].exec_profile.base_args
 
     def test_stateless_children_leave_no_sessions(self):
         assert "--no-session-persistence" in HARNESSES["claude"].exec_profile.base_args
@@ -732,9 +846,10 @@ class TestMapExecEffort:
         assert warning is None
 
     def test_max_maps_per_harness(self):
-        # claude accepts max natively; codex tops out at xhigh; pi mirrors
+        # claude and agy accept max natively; codex tops out at xhigh; pi mirrors
         # its interactive runner's conservative max→xhigh mapping.
         assert harness_mod.map_exec_effort(HARNESSES["claude"], "max") == ("max", None)
+        assert harness_mod.map_exec_effort(HARNESSES["agy"], "max") == ("max", None)
         assert harness_mod.map_exec_effort(HARNESSES["pi"], "max") == ("xhigh", None)
         assert harness_mod.map_exec_effort(HARNESSES["codex"], "max") == ("xhigh", None)
 
@@ -840,11 +955,29 @@ class TestBuildExecArgv:
         assert argv == [h.binary, *h.exec_profile.base_args, "--", "p"]
         assert len(warnings) == 1 and "turbo" in warnings[0]
 
-    @pytest.mark.parametrize("name", ["claude", "codex"])
+    @pytest.mark.parametrize("name", ["claude", "codex", "agy"])
     def test_dash_prompt_protected_by_sentinel(self, name):
         # A prompt starting with '-' must never be parsed as child flags.
         argv, _ = harness_mod.build_exec_argv(HARNESSES[name], "--version")
         assert argv[-2:] == ["--", "--version"]
+
+    def test_agy_full_invocation(self):
+        argv, warnings = harness_mod.build_exec_argv(
+            HARNESSES["agy"], "review this", model="gemini-3.1-pro", effort="max",
+            unattended=True,
+        )
+        assert argv == [
+            "agy",
+            "-p",
+            "--dangerously-skip-permissions",
+            "--model",
+            "gemini-3.1-pro",
+            "--effort",
+            "max",
+            "--",
+            "review this",
+        ]
+        assert warnings == []
 
     def test_dash_prompt_rejected_without_sentinel(self):
         # pi's parser has no documented '--' handling; fail instead of

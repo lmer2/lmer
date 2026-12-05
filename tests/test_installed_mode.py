@@ -94,14 +94,14 @@ class TestInstalledModeNoMounts:
         with tempfile.TemporaryDirectory() as tmpdir:
             # Use an empty dir (no bin/, src/, etc.) to simulate missing assets
             empty_root = Path(tmpdir)
-            args = build_global_mount("docker", empty_root)
+            args = build_global_mount("podman", empty_root)
             assert args == []
 
     def test_no_lmer_docs_mount_when_repo_root_none(self):
         """build_lmer_docs_mount should return empty for missing lmer-docs"""
         with tempfile.TemporaryDirectory() as tmpdir:
             empty_root = Path(tmpdir)
-            args = build_lmer_docs_mount("docker", empty_root)
+            args = build_lmer_docs_mount("podman", empty_root)
             assert args == []
 
 

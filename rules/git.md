@@ -2,13 +2,15 @@
 
 ## 🚨 MANDATORY Gate Commands
 **ONLY use gate commands for git operations:**
-- `gate-check` - Run all checks without committing
-- `gate-commit -m "message"` - Check and commit if passes
-- `gate-push` - Check repository allowlist and push if allowed
+- `lmer gate check` (`gate-check`) - Run all checks without committing
+- `lmer gate commit -m "message"` (`gate-commit`) - Check and commit if passes
+- `lmer gate push` (`gate-push`) - Check repository allowlist and push if allowed
 - **NEVER use direct git commands for commit/push operations**
 
-### Command form: bare `gate-*`, not `bin/gate-*`
-The gate commands are on `$PATH` (installed at `/Agents/global/bin/`). **Always invoke them bare** — `gate-check`, not `bin/gate-check`. The `bin/` prefix is a historical form that only works in **self-development mode** (when `LMER_SELF_DEV=1`, i.e. editing the lmer repo itself), where it resolves to the in-workspace development copy of the gate scripts. Outside of self-dev, `bin/gate-*` will fail because there is no `bin/` directory in arbitrary project repositories.
+### Command form: `lmer gate *` or bare `gate-*`, not `bin/gate-*`
+The gate commands are on `$PATH` (installed at `/Agents/global/bin/`). **Always invoke them via `lmer gate *` or bare `gate-*`** — `gate-check`, not `bin/gate-check`. The `bin/` prefix is a historical form that only works in **self-development mode** (when `LMER_SELF_DEV=1`, i.e. editing the lmer repo itself), where it resolves to the in-workspace development copy of the gate scripts. Outside of self-dev, `bin/gate-*` will fail because there is no `bin/` directory in arbitrary project repositories.
+
+Outside containers (host mode, unless `LMER_ENV_ISOLATED=1`), `lmer gate push` and the `.git/hooks/pre-push` hook also fall back to `~/.lmer/.env` for `LMER_PUSH_ALLOW_LIST` when it is not already exported in the environment.
 
 ### Timeouts: use at least 5 minutes
 Gate commands run the full test suite and pre-commit hooks, and routinely take several minutes. When invoking a gate command through the Bash tool, **always set `timeout` to at least `300000` (5 minutes)**. Do not rely on the default 2-minute timeout — it will kill long-running gate checks partway through and produce misleading failures.
@@ -110,6 +112,13 @@ gate-push --tag v1.2.3                  # refs/tags/v1.2.3 -> origin
 gate-push --tag v1.2.3 --remote github  # same tag -> the GitHub mirror remote
 ```
 
+**Skipping commit-gate checks on push (`--bypass`)**:
+`gate-push --bypass` skips the working-tree commit-gate checks (tests,
+documentation, code quality, staged files) but still runs the secret and
+permission scans, and the allow-list and refspec checks, before anything is
+pushed. Use it only when the operator asked for it; it is never a way past a
+failing gate. See [docs/GATE-PUSH.md](../docs/GATE-PUSH.md).
+
 **Publishing an authorized rebased branch**:
 First obtain explicit human operator permission for the specific history
 rewrite. Only then set the approval variable for that command and use an
@@ -149,6 +158,24 @@ The selected remote's custom service selectors (`receivepack`, `uploadpack`,
 hooks, proxies and SSH programs retain their existing trust boundary.
 See [gate-push usage and guarantees](../docs/GATE-PUSH.md) for source locking,
 Git compatibility, credential routing and receipt semantics.
+
+**Reading a push result**:
+- A pipe hides the exit status. Never pipe `gate-commit` or `gate-push` through
+  `tail`/`head` or anything else: a blocked push piped through `tail` exits 0,
+  and a background job reports that 0 as "completed". To keep the output short,
+  redirect it to a file and read the end of the file, which keeps the gate's
+  own exit status.
+- `gate-push` ends with a `GATE-PUSH: PUSHED|BLOCKED|FAILED …` line. Read
+  it, not the exit status of a pipeline. `BLOCKED` means nothing was sent.
+  `FAILED` means the push did not complete, but part of it may have reached
+  the remote. No `GATE-PUSH:` line at all (the command was killed, or its
+  output was cut) means the outcome is unknown.
+- Before reporting a push as done, or as not done after `FAILED` or no
+  verdict, check the remote: `git ls-remote <remote> <ref>`. The sha on a
+  `PUSHED` line is the local commit gate-push sent, so the remote should show
+  that sha.
+- A refusal that only the operator can clear (the push allow list,
+  force-push approval) is reported as blocked. Do not change it yourself.
 
 **Pre-push Checklist**:
 1. Use `gate-push` command

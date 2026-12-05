@@ -449,9 +449,9 @@ class TestRegistryIntegration:
         from lmer_cli import cli
 
         monkeypatch.setenv("LMER_IMAGE", "img:test")
-        with patch.object(cli, "detect_runtime", return_value="docker"), patch.object(
+        with patch.object(cli, "detect_runtime", return_value="podman"), patch.object(
             cli, "build_image", return_value=True
-        ) as build:
+        ) as build, patch.object(cli, "build_addons", return_value=True):
             rc = cli._handle_build(["--update-harness", "all"])
         assert rc == 0
         assert build.call_args.kwargs["update_harnesses"] == sorted(HARNESSES)
@@ -522,11 +522,11 @@ class TestUserHarnessMounts:
 
     def test_no_dir_no_mounts(self, monkeypatch, tmp_path):
         monkeypatch.setenv(HARNESSES_DIR_ENV, str(tmp_path / "nope"))
-        assert build_user_harness_mounts("docker", HARNESSES["claude"]) == ([], False)
+        assert build_user_harness_mounts("podman", HARNESSES["claude"]) == ([], False)
 
     def test_definitions_dir_mounted_ro(self, monkeypatch, tmp_path):
         root, _ = self._acme(monkeypatch, tmp_path)
-        args, cache_mounted = build_user_harness_mounts("docker", HARNESSES["claude"])
+        args, cache_mounted = build_user_harness_mounts("podman", HARNESSES["claude"])
         assert args == ["-v", f"{root}:{CONTAINER_HARNESSES_DIR}:ro"]
         assert cache_mounted is False
 
@@ -534,7 +534,7 @@ class TestUserHarnessMounts:
         root, acme = self._acme(monkeypatch, tmp_path)
         cache = tmp_path / "cache"
         monkeypatch.setattr(user_harnesses_mod, "DEFAULT_HARNESS_CACHE_DIR", cache)
-        args, cache_mounted = build_user_harness_mounts("docker", acme)
+        args, cache_mounted = build_user_harness_mounts("podman", acme)
         assert args == [
             "-v",
             f"{root}:{CONTAINER_HARNESSES_DIR}:ro",
@@ -549,14 +549,14 @@ class TestUserHarnessMounts:
         cache = tmp_path / "cache"
         monkeypatch.setattr(user_harnesses_mod, "DEFAULT_HARNESS_CACHE_DIR", cache)
         args, cache_mounted = build_user_harness_mounts(
-            "docker", HARNESSES["claude"], extra_harnesses=(acme,)
+            "podman", HARNESSES["claude"], extra_harnesses=(acme,)
         )
         assert f"{cache}:{CONTAINER_HARNESS_CACHE_DIR}:rw" in args
         assert cache_mounted is True
 
     def test_no_cache_for_builtin_only_session(self, monkeypatch, tmp_path):
         root, _ = self._acme(monkeypatch, tmp_path)
-        args, cache_mounted = build_user_harness_mounts("docker", HARNESSES["codex"])
+        args, cache_mounted = build_user_harness_mounts("podman", HARNESSES["codex"])
         assert not any(CONTAINER_HARNESS_CACHE_DIR in a for a in args)
         assert cache_mounted is False
 
@@ -567,7 +567,7 @@ class TestUserHarnessMounts:
         monkeypatch.setattr(
             user_harnesses_mod, "DEFAULT_HARNESS_CACHE_DIR", blocker / "cache"
         )
-        args, cache_mounted = build_user_harness_mounts("docker", acme)
+        args, cache_mounted = build_user_harness_mounts("podman", acme)
         # The definitions mount survives; the cache mount is skipped and the
         # flag says so — LMER_HARNESS_CACHE must not be exported (cli.py).
         assert cache_mounted is False
@@ -602,7 +602,7 @@ class TestUserHarnessCredentialFileOnly:
             from lmer_cli.runtime import _is_selinux_enforcing
 
             _is_selinux_enforcing.cache_clear()
-            args, _ = build_user_mounts("docker", acme)
+            args, _ = build_user_mounts("podman", acme)
         joined = " ".join(args)
         assert ".acme/auth.json" in joined
         assert ".ssh" not in joined
@@ -631,7 +631,7 @@ class TestUserHarnessCredentialFileOnly:
             from lmer_cli.runtime import _is_selinux_enforcing
 
             _is_selinux_enforcing.cache_clear()
-            args, _ = build_user_mounts("docker", acme)
+            args, _ = build_user_mounts("podman", acme)
         assert not any("link.json" in a for a in args)
         assert "not a regular file under the host home" in capsys.readouterr().err
 
@@ -655,7 +655,7 @@ class TestUserHarnessCredentialFileOnly:
             from lmer_cli.runtime import _is_selinux_enforcing
 
             _is_selinux_enforcing.cache_clear()
-            args, _ = build_user_mounts("docker", acme)
+            args, _ = build_user_mounts("podman", acme)
         assert any("auth.json" in a for a in args)
 
     def test_builtin_file_mounts_unchanged(self, monkeypatch, tmp_path):
@@ -669,7 +669,7 @@ class TestUserHarnessCredentialFileOnly:
             from lmer_cli.runtime import _is_selinux_enforcing
 
             _is_selinux_enforcing.cache_clear()
-            args, _ = build_user_mounts("docker", HARNESSES["claude"])
+            args, _ = build_user_mounts("podman", HARNESSES["claude"])
         assert any(".credentials.json" in a for a in args)
 
     def test_announce_and_mount_agree_dedup(self, monkeypatch, tmp_path):
@@ -702,7 +702,7 @@ class TestUserHarnessCredentialFileOnly:
             "acme", True, ".acme/auth.json", home / ".acme/auth.json",
             "/home/developer/.acme/auth.json", "rw",
         )
-        args, _ = build_user_mounts("docker", HARNESSES["claude"], plan=([sentinel], []))
+        args, _ = build_user_mounts("podman", HARNESSES["claude"], plan=([sentinel], []))
         # The sentinel came only from the passed plan — a recompute would
         # have found nothing (no files on disk).
         assert any(str(sentinel.host_file) in a for a in args)

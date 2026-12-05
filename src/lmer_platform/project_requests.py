@@ -5,9 +5,10 @@ import hashlib
 import json
 import re
 
-from lmer_cli import thread_access, thread_posts
+from lmer_cli import person_scopes, thread_access, thread_posts
+from lmer_cli.comms import assistant_display_name
 from lmer_cli.threads import ThreadError, parse_thread
-from . import assistant, channel_routes, project_context as scope, project_threads, projects, session_threads, store
+from . import assistant, channel_routes, grants, project_context as scope, project_threads, projects, session_threads, store
 from .transcripts import scrub_credentials
 from . import assistant_conversation
 
@@ -18,10 +19,22 @@ OWNERSHIP_CHANGED = (
     "or use the operator's Release blocked request control. Keep completed action receipts; "
     "ask for a new request in the source thread instead of repeating completed work."
 )
+#: How many requests :func:`listing` returns, newest first.
+_LISTING_LIMIT = 200
+#: The state of a request whose sender's grants do not reach its project (#754).
+REFUSED = "refused"
+MENTION, DM_REPLY = "mention", "dm"
+
+
 #: The thread release route: it settles the bound request itself, so receipts and rechecks skip it.
 THREAD_RELEASE = "/api/threads/release"
 #: Fields tied to one destination — what :func:`_queue` adds, and a DM reply's parent session.
-_QUEUED_FIELDS = ("workspace_id", "request_id", "instruction", "actions", "handoff", "parent")
+_QUEUED_FIELDS = ("workspace_id", "request_id", "instruction", "actions", "handoff", "parent", "person", "scopes",
+                  "choices")
+_BOUND = "SELECT request_id FROM request_context WHERE project_id=?"
+_NEXT_OPEN = ("SELECT id FROM requests WHERE project_id=? AND state IN "
+              "('queued','delivered','reply_sending','reply_uncertain') "
+              "AND id NOT IN (SELECT request_id FROM request_parking) ORDER BY rowid LIMIT 1")
 
 
 def preflight():
@@ -44,6 +57,12 @@ def effect():
         action["effect"] = True
 
 
+def acting_request():
+    """The conversation request the current action serves, or ``None``."""
+    action = _ACTION.get()
+    return action["row"] if action is not None else None
+
+
 def refused_before_effect():
     action = _ACTION.get()
     if action is not None:
@@ -53,13 +72,20 @@ def refused_before_effect():
 
 
 def active(workspace_id):
+    """The project's bound request, binding the oldest open one when none is."""
+    # Decided on a reader first (#744): only a bind needs the write lock, and
+    # the write transaction decides again so two callers cannot bind two requests.
+    with projects.reader() as db:
+        db.execute("BEGIN")
+        row = db.execute(_BOUND, (workspace_id,)).fetchone()
+        if row:
+            return row[0]
+        if not db.execute(_NEXT_OPEN, (workspace_id,)).fetchone():
+            return None
     with projects.database() as db:
-        row = db.execute("SELECT request_id FROM request_context WHERE project_id=?", (workspace_id,)).fetchone()
+        row = db.execute(_BOUND, (workspace_id,)).fetchone()
         if not row:
-            row = db.execute("SELECT id FROM requests WHERE project_id=? AND state IN "
-                             "('queued','delivered','reply_sending','reply_uncertain') "
-                             "AND id NOT IN (SELECT request_id FROM request_parking) ORDER BY rowid LIMIT 1",
-                             (workspace_id,)).fetchone()
+            row = db.execute(_NEXT_OPEN, (workspace_id,)).fetchone()
             if row:
                 db.execute("INSERT INTO request_context VALUES (?,?)", (workspace_id, row[0]))
         return row[0] if row else None
@@ -79,6 +105,10 @@ def _decode(row):
     result = dict(row)
     for field in ("payload", "ownership"):
         result[field] = json.loads(result[field])
+    # ``None`` for a request admitted before grants were active: no scopes were
+    # recorded and none are enforced. ``[]`` is a refused request.
+    scopes = result.get("scopes")
+    result["scopes"] = json.loads(scopes) if scopes is not None else None
     return result
 
 
@@ -92,9 +122,15 @@ def get(identity):
     return _decode(row)
 
 
-def listing(workspace_id=None):
-    with projects.database() as db:
-        rows = [_decode(row) for row in db.execute("SELECT * FROM requests ORDER BY rowid DESC LIMIT 200")]
+def listing(workspace_id=None, *, include_refused=False):
+    """The latest requests; refused ones only in the operator's view (#754)."""
+    with projects.reader() as db:
+        db.execute("BEGIN")
+        # Filtered before the limit: a burst of refused mentions must not push a
+        # live request out of the assistant's view.
+        where = "" if include_refused else "WHERE state<>'refused' "
+        rows = [_decode(row) for row in db.execute(f"SELECT * FROM requests {where}ORDER BY rowid DESC LIMIT ?",
+                                                 (_LISTING_LIMIT,))]
         for row in rows:
             parked = db.execute("SELECT at,by,reason FROM request_parking WHERE request_id=?", (row["id"],)).fetchone()
             row["parking"] = dict(parked) if parked else None
@@ -147,7 +183,7 @@ def _parkable(row):
 
 
 def _uncertain_actions(identity):
-    with projects.database() as db:
+    with projects.reader() as db:
         return [dict(action) for action in db.execute(
             "SELECT method,path,state FROM request_actions WHERE request_id=? AND state IN ('sending','uncertain')",
             (identity,))]
@@ -159,7 +195,7 @@ def _uncertain_effect(row):
 
 
 def _parked(identity):
-    with projects.database() as db:
+    with projects.reader() as db:
         return db.execute("SELECT 1 FROM request_parking WHERE request_id=?", (identity,)).fetchone() is not None
 
 
@@ -167,6 +203,9 @@ def authorize(identity, workspace_id):
     row = get(identity)
     if row["project_id"] != workspace_id:
         raise projects.ProjectError("This request belongs to another project.", code="project_changed", status=409)
+    if row["state"] == REFUSED:
+        raise projects.ProjectError("This request was refused: its sender's grants do not reach this project.",
+                                    code="request_refused", status=403)
     if row["state"] in ("choice", "invalid", "choice_reply") or row["ownership"] != _current(row):
         with projects.database() as db:
             db.execute("UPDATE requests SET error=? WHERE id=?", (OWNERSHIP_CHANGED, identity))
@@ -187,7 +226,7 @@ def recovery(row):
     if row["state"] != "invalid" and row["ownership"] == _current(row):
         return None
     uncertain = _uncertain(row)
-    with projects.database() as db:
+    with projects.reader() as db:
         bound = db.execute("SELECT 1 FROM request_context WHERE request_id=?", (row["id"],)).fetchone()
     released = row["state"] == "invalid" and not bound
     return {"code": "request_ownership_changed", "reason": row["error"] or OWNERSHIP_CHANGED,
@@ -265,8 +304,16 @@ def _completed_attachment(action):
 
 def _queue(db, row, project_id, ownership):
     payload = {**row["payload"], "workspace_id": project_id, "request_id": row["id"]}
+    scopes = row.get("scopes")
+    if scopes is not None:
+        # The stamp in the form workers read (#754): who asked, and what the
+        # platform lets them ask for. Only this opening tag counts.
+        tag = f"{payload['source']['channel']} · {row['person']} · authority={person_scopes.stamp(scopes)}"
+        payload["person"], payload["scopes"] = row["person"], list(scopes)
+    else:
+        tag = f"{payload['source']['channel']} · {payload['sender']}"
     payload["instruction"] = (
-        f"[{payload['source']['channel']} · {payload['sender']}] Handle this request only in project {project_id}. "
+        f"[{tag}] Handle this request only in project {project_id}. "
         f"Use lmer-ctl --request-id {row['id']} for actions. Reply with "
         f"lmer-ctl requests reply {row['id']} TEXT; its destination is the original thread. "
         "On an ownership refusal, take pending to release safely before unrelated work or handoff/rotation. "
@@ -287,7 +334,8 @@ def _queue(db, row, project_id, ownership):
     raw = db.execute("SELECT assistant_state FROM projects WHERE id=?", (project_id,)).fetchone()
     state = assistant.AssistantState.from_dict(json.loads(raw[0]), memo_spool=project_id)
     note = assistant.PendingNote(at=store.utc_now_iso(), kind="conversation_request",
-                                 note="A conversation request is waiting for its owning project.", data=payload)
+                                 note="A conversation request is waiting for its owning project.",
+                                 data=payload)
     state = replace(state, pending=(*state.pending, note), pending_since=state.pending_since or note.at,
                     pending_seq=state.pending_seq + (not state.pending))
     db.execute("UPDATE projects SET assistant_state=? WHERE id=?", (json.dumps(state.to_dict()), project_id))
@@ -295,26 +343,27 @@ def _queue(db, row, project_id, ownership):
                (project_id, json.dumps(ownership), json.dumps(payload), row["id"]))
 
 
-def _reply_source(row, text, client=None, *, poster=None):
+def _reply_source(row, text, client=None, *, poster=None, speaker=None):
     payload = row["payload"]
     if client is None:
         ref, client, _ = thread_access.resolve_thread(payload["permalink"])
+    line = thread_posts.speaker_line(speaker, slack_markup=row["transport"] == "slack")
+    footer = scrub_credentials(line) or None
     if row["transport"] == "slack":
-        ts = client.post_message(row["conversation"], row["root"], text)
+        ts = client.post_message(row["conversation"], row["root"], text, footer=footer)
         if poster is not None:
             thread_posts.record(row["conversation"], ts, poster)
         return ts
     return client.send_thread_text(row["conversation"], row["root"], text,
-                                   extra=thread_posts.matrix_content(poster))
+                                   extra=thread_posts.matrix_content(poster), footer=footer)
 
 
 def _reply_as_assistant(row, text, client=None):
     """The project's assistant answering in the source thread, tagged and
     stamped like its ``lmer-ctl thread post`` (#574, #427)."""
     label = session_threads.assistant_label(row["project_id"])
-    tagged = thread_posts.tagged(label, text, slack_markup=row["transport"] == "slack")
-    return _reply_source(row, tagged, client,
-                         poster=thread_posts.Poster.for_platform(label))
+    return _reply_source(row, text, client, poster=thread_posts.Poster.for_platform(label),
+                         speaker=session_threads.on_this_host(label))
 
 
 def _notice(row, text, client=None):
@@ -340,8 +389,20 @@ def _named_projects(text):
             for end in re.finditer(r"\s+|$", text) if text[:end.start()].casefold() in names]
 
 
-def admit(identity, payload, client):
+def admit(identity, payload, client, *, access=None):
+    """Queue a conversation request for its project.
+
+    *access* is ``{"person", "kind"}`` once grants are active (#754): the
+    request is admitted only when the person's grants give scopes in the
+    project it lands in, and carries those scopes; otherwise it is stored
+    ``refused``. ``None`` admits as before grants, recording no scopes.
+    """
     with projects.operation(), assistant._LOCK:
+        if access is None and grants.active():
+            # Prepared before the first grant was saved: admitting it unscoped
+            # now would let it past enforcement. The ingress replays it.
+            raise ThreadError("Grants became active while this request was prepared; it will be retried.",
+                              status=503)
         with projects.database() as db:
             existing = _decode(db.execute("SELECT * FROM requests WHERE id=?", (identity,)).fetchone())
         if existing:
@@ -354,7 +415,7 @@ def admit(identity, payload, client):
         selected = next(iter(owners)) if len(owners) == 1 else None
         row = {"id": identity, "transport": payload["source"]["channel"], "conversation": payload["conversation"],
                "root": payload["root"], "sender": payload["sender"], "payload": assistant._scrubbed_data(payload),
-               "ownership": ownership}
+               "ownership": ownership, "person": access["person"] if access else None}
         if selection:
             original = get(selection[1])
             if ((original["transport"], original["conversation"], original["root"], original["sender"]) !=
@@ -364,12 +425,23 @@ def admit(identity, payload, client):
                 return {"status": "duplicate", "request_id": original["id"], "state": original["state"]}
             selected = selection[2]
             projects.get(selected, active=True)
+            if access is not None:
+                scopes = _access_scopes(access, original, selected)
+                if not scopes:
+                    # The original stays a choice: they may still pick a project they reach.
+                    with projects.database() as db:
+                        _insert(db, {**row, "payload": _without_content(row["payload"]), "scopes": ()}, REFUSED, selected)
+                    return _refuse_request(identity, access, client)
+                original["person"], original["scopes"] = access["person"], list(scopes)
             ownership = _current(original)
             if not ownership:
                 project_threads.choose_unbound(original["payload"]["permalink"], selected)
                 ownership = _current(original)
             with projects.database() as db:
                 _insert(db, row, "choice_reply", selected)
+                if access is not None:
+                    db.execute("UPDATE requests SET person=?,scopes=? WHERE id=?",
+                               (original["person"], json.dumps(original["scopes"]), original["id"]))
                 _queue(db, original, selected, ownership)
             return _accepted(original["id"], selected, original["payload"]["permalink"])
         text = row["payload"]["message"]["text"].lstrip()
@@ -392,7 +464,22 @@ def admit(identity, payload, client):
             routed = channel_routes.project_for(row["transport"], row["conversation"])
             selected = routed or projects.GENERAL
         state = "choice"
-        if selected:
+        if not selected and access is not None:
+            # A choice prompt names projects: only those this person reaches from
+            # here, and none at all is the wrong-place line instead.
+            reachable = [project["id"] for project in projects.listing(archived=False)
+                         if _access_scopes(access, row, project["id"])]
+            if reachable:
+                row["payload"]["choices"] = reachable
+            else:
+                state = REFUSED
+        if selected and access is not None:
+            # Decided before ownership is claimed below: a refused request must
+            # not take the thread for a project its sender cannot reach.
+            row["scopes"] = _access_scopes(access, row, selected)
+            if not row["scopes"]:
+                state = REFUSED
+        if selected and state != REFUSED:
             project = projects.get(selected)
             if project["archived"]:
                 state = "invalid"
@@ -403,10 +490,14 @@ def admit(identity, payload, client):
                 project_threads.choose_unbound(payload["permalink"], selected)
                 ownership = _current(row)
                 row["ownership"] = ownership
+        if state == REFUSED:
+            row["payload"] = _without_content(row["payload"])
         with projects.database() as db:
             _insert(db, row, state, selected)
-            if selected and state != "invalid":
+            if selected and state not in ("invalid", REFUSED):
                 _queue(db, row, selected, ownership)
+        if state == REFUSED:
+            return _refuse_request(identity, access, client)
         if state == "invalid":
             _pending_notice(get(identity), client)
             return {"status": "project_unavailable", "request_id": identity, "workspace_id": selected,
@@ -423,7 +514,9 @@ def _pending_notice(row, client):
     if row["prompt_state"] is not None:
         return
     if row["state"] == "choice":
-        options = "\n".join(f"{project['name']}: {project['id']}" for project in projects.listing(archived=False))
+        allowed = row["payload"].get("choices")
+        options = "\n".join(f"{project['name']}: {project['id']}" for project in projects.listing(archived=False)
+                            if allowed is None or project["id"] in allowed)
         reason = "This thread has conflicting project ownership." if row["ownership"] else "This request has no project ownership."
         _notice(row, (row["error"] or reason) +
                 "\nChoose a project for this request. Mention the bot in this thread with:\n"
@@ -440,10 +533,49 @@ def _pending_notice(row, client):
 
 
 def _insert(db, row, state, selected):
-    db.execute("INSERT INTO requests (id,transport,conversation,root,sender,payload,state,project_id,ownership,error) "
-               "VALUES (?,?,?,?,?,?,?,?,?,?)", (row["id"], row["transport"], row["conversation"], row["root"], row["sender"],
-                                               json.dumps(row["payload"]), state, selected,
-                                               json.dumps(row["ownership"]), row.get("error")))
+    scopes = row.get("scopes")
+    db.execute("INSERT INTO requests (id,transport,conversation,root,sender,payload,state,project_id,ownership,error,"
+               "person,scopes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+               (row["id"], row["transport"], row["conversation"], row["root"], row["sender"],
+                json.dumps(row["payload"]), state, selected, json.dumps(row["ownership"]), row.get("error"),
+                row.get("person"), json.dumps(list(scopes)) if scopes is not None else None))
+
+
+def _access_scopes(access, row, project_id):
+    """The scopes *access*'s person holds for *row* admitted to *project_id*."""
+    if access["kind"] == DM_REPLY:
+        return grants.scopes_in(access["person"], project_id)
+    return grants.scopes_for(access["person"], row["transport"], row["conversation"], project_id)
+
+
+def _place_label(label, transport):
+    return f"<#{label}>" if transport == "slack" and re.fullmatch(r"[CG][A-Z0-9]{6,}", label) else label
+
+
+def _refusal_text(access, transport):
+    """The one line a mention from outside the person's places gets (spec Q7)."""
+    places = [_place_label(label, transport) for label in grants.places_of(access["person"])]
+    if not places:
+        return "Your access does not reach this request here."
+    where = " and ".join([", ".join(places[:-1]), places[-1]] if len(places) > 1 else places)
+    return f"Your access does not reach this request here. You can reach {assistant_display_name()} in {where}."
+
+
+def _without_content(payload):
+    """A refused request's payload, ids only: the text and backlog of a place the
+    sender holds no grant for are not kept."""
+    message = {key: value for key, value in (payload.get("message") or {}).items()
+               if key not in ("text", "original_text")}
+    return {**payload, "message": {**message, "text": ""}, "backlog": []}
+
+
+def _refuse_request(identity, access, client):
+    """Close out a refused request: one line in the thread for a mention, silence for a DM reply."""
+    row = get(identity)
+    if access["kind"] == MENTION:
+        _notice(row, _refusal_text(access, row["transport"]), client)
+    return {"status": REFUSED, "reason": "no_scope_here", "request_id": identity,
+            "workspace_id": row["project_id"]}
 
 
 def recover(project_id):
@@ -582,7 +714,7 @@ def drain(state):
 
 
 def _unavailable(row, reason):
-    with projects.database() as db:
+    with projects.reader() as db:
         receipts = [dict(action) for action in db.execute(
             "SELECT method,path,state,result,error FROM request_actions WHERE request_id=?", (row["id"],))]
     return {"at": store.utc_now_iso(), "kind": "request_unavailable", "note": reason,
@@ -626,9 +758,10 @@ def reply(identity, text, *, workspace_id, session_id):
 
 def _for_thread(thread, workspace_id):
     """*workspace_id*'s requests for a thread, newest first."""
-    with projects.database() as db:
+    with projects.reader() as db:
         rows = [_decode(row) for row in db.execute(
-            "SELECT * FROM requests WHERE project_id=? AND state NOT IN ('choice','choice_reply') ORDER BY rowid DESC",
+            "SELECT * FROM requests WHERE project_id=? AND state NOT IN ('choice','choice_reply','refused') "
+            "ORDER BY rowid DESC",
             (workspace_id,))]
     return [row for row in rows if project_threads.key(row["payload"]["permalink"]) == thread]
 
@@ -670,12 +803,34 @@ def _handoff_ids(base, workspace_id, target_id):
     new request instead of matching the first one.
     """
     previous, index = None, 0
-    with projects.database() as db:
+    with projects.reader() as db:
+        db.execute("BEGIN")
         while True:
             identity = hashlib.sha256(json.dumps([base, workspace_id, "handoff", target_id, index]).encode()).hexdigest()
             if not db.execute("SELECT 1 FROM requests WHERE id=?", (identity,)).fetchone():
                 return previous, identity
             previous, index = identity, index + 1
+
+
+def _handoff_access(source, target, by):
+    """``(person, scopes)`` a handoff carries into *target*, or ``None`` for unscoped (#754).
+
+    *source* is the request being served (else the thread's newest). A handoff
+    never widens it: the person's scopes in the target, cut to what *source*
+    already carried. With no person behind it, or a request from before grants,
+    it is unscoped as before. One that would carry nothing is refused, unless the
+    operator made it: then it is stamped ``authority=none`` and the target may only
+    reply in the thread to say so.
+    """
+    if not grants.active() or source is None or source.get("scopes") is None or not source.get("person"):
+        return None
+    person = source["person"]
+    scopes = tuple(name for name in grants.scopes_in(person, target["id"]) if name in source["scopes"])
+    if not scopes and by != "operator":
+        raise projects.ProjectError(
+            f"{person} has no access in project {target['name']}, so this handoff was refused and changed "
+            "nothing. The operator grants access in Platform settings.", code="handoff_refused", status=403)
+    return person, scopes
 
 
 def release_thread(permalink, *, workspace_id, to=None, reason=None, by="assistant", bound=None):
@@ -700,12 +855,20 @@ def release_thread(permalink, *, workspace_id, to=None, reason=None, by="assista
         target = _handoff_target(to, workspace_id) if to is not None else None
         requests = _for_thread(thread, workspace_id)
         old = requests[0] if requests else None
+        # The request a handoff carries on. Once grants are active it is the one
+        # being served, and its person, scopes, message, sender and id all come
+        # from it, never mixed with another requester's. Before grants nothing is
+        # stamped, and the thread's newest request goes on as it always did.
+        served = get(bound) if bound and grants.active() else old
         current = project_threads.ownership(permalink)
         claimed = any(row["project_id"] == workspace_id for row in current)
         unchanged = {"permalink": permalink, "workspace_id": workspace_id, "released": [],
                      "to": target["id"] if target else None, "duplicate": True}
         handoff_id = None
         if target:
+            # Keyed on the thread's newest request, not the served one: the id names this
+            # thread-to-target step, and a repeat after the first one cleared the
+            # binding must still find it.
             previous_id, handoff_id = _handoff_ids(old["id"] if old else thread, workspace_id, target["id"])
             if previous_id and not claimed and {row["project_id"] for row in current} == {target["id"]}:
                 return {**unchanged, "request_id": previous_id}
@@ -721,6 +884,8 @@ def release_thread(permalink, *, workspace_id, to=None, reason=None, by="assista
             if not released_before:
                 raise projects.ProjectError(f"Project {source['name']} holds no claim on this thread.", status=403)
             return {**unchanged, "request_id": None}
+        # Decided before anything changes, so a refusal leaves the thread where it is.
+        carried = _handoff_access(served, target, by) if target else None
         owners = project_threads.releasable(permalink, workspace_id)
         note = f"Handed off to project {target['name']}." if target else "Thread released by its project."
         # Every open request on the thread, not only the newest: the assistant may be bound to an older one.
@@ -758,10 +923,12 @@ def release_thread(permalink, *, workspace_id, to=None, reason=None, by="assista
             if target:
                 # Exactly what ownership() reads after drop(): releasable() refused any other owner.
                 ownership = [{"owner": "choice", "project_id": target["id"], "run_key": None, "revision": None}]
-                payload = _handoff_payload(old, permalink, source, reason, by, uncertain)
+                payload = _handoff_payload(served, permalink, source, reason, by, uncertain)
                 row = {"id": handoff_id, "transport": payload["source"]["channel"],
                        "conversation": payload["conversation"], "root": payload["root"], "sender": payload["sender"],
                        "payload": payload, "ownership": ownership}
+                if carried is not None:
+                    row["person"], row["scopes"] = carried
                 _insert(db, row, "queued", target["id"])
                 _queue(db, row, target["id"], ownership)
         store.append_event("thread_released", data={**result, "reason": reason, "by": by})

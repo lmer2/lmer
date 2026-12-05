@@ -66,6 +66,8 @@ TIME_ROUTES = [
     ("PATCH", "/api/time/current"),
     ("PUT", "/api/time/auto"),
     ("GET", "/api/time/entries"),
+    ("POST", "/api/time/away"),
+    ("DELETE", "/api/time/away"),
 ]
 #: The settings routes (issue #668): they work while tracking is off, so they
 #: are not in the 503 sweep below; tests/test_platform_time_settings_api.py.
@@ -1089,3 +1091,65 @@ def test_status_lists_prompts_with_ids_and_handlers_name_per_issue(client, track
 def test_the_index_names_prompt_and_base(client):
     index = client.get("/api").text
     assert "prompt?" in index and "base?" in index
+
+
+# --- the working-away hold (issue #753, D31) -----------------------------------------
+
+def test_away_with_nothing_running_starts_a_held_entry_and_back_ends_the_hold(client, tracker, docs, clock):
+    held = client.post("/api/time/away", json={"project": docs, "note": "reviewing PRs", "minutes": 30})
+    assert held.status_code == 200, held.text
+    body = held.json()
+    assert body["outcome"] == "started" and body["acting"]["person"] == PERSON
+    assert body["timer"]["hold"] == {"start": "2026-10-01T09:00:00Z", "until": "2026-10-01T09:30:00Z",
+                                     "note": "reviewing PRs"}
+    status = client.get("/api/time/status").json()["running"]
+    assert status["hold"]["note"] == "reviewing PRs" and status["idle_at"] == "2026-10-01T09:45:00Z"
+    clock.now = T0 + timedelta(minutes=10)
+    back = client.request("DELETE", "/api/time/away", json={})
+    assert back.status_code == 200, back.text
+    assert back.json()["outcome"] == "released"
+    assert back.json()["timer"]["away"] == [{"start": "2026-10-01T09:00:00Z", "end": "2026-10-01T09:10:00Z",
+                                             "note": "reviewing PRs"}]
+
+
+@pytest.mark.parametrize("payload, status, code", [
+    ({"note": "x", "minutes": "30"}, 400, "time_invalid"),
+    ({"note": "x", "minutes": True}, 400, "time_invalid"),
+    ({"minutes": 30}, 400, "time_invalid"),
+    ({"note": "x", "minutes": 45}, 422, "time_refused"),
+    ({"note": "x", "minutes": 30}, 422, "time_refused"),
+])
+def test_away_refusals(client, tracker, payload, status, code):
+    assert _detail(client.post("/api/time/away", json=payload), status)["code"] == code
+    assert _timer_person() == []
+
+
+def test_away_needs_a_projects_required_fields_when_it_starts_one(client, tracker, webshop):
+    detail = _detail(client.post("/api/time/away", json={"project": webshop, "note": "x", "minutes": 15}), 422)
+    assert detail["missing"] == ["task_id"]
+    ok = client.post("/api/time/away", json={"project": webshop, "note": "x", "minutes": 15,
+                                             "fields": {"task_id": "abc"}})
+    assert ok.status_code == 200, ok.text
+
+
+def test_an_assistant_cannot_hold_a_timer_on_another_project(client, tracker, ratchet, docs):
+    headers, session = ratchet
+    _journal(session, _record(session))
+    assert client.post("/api/time/start", json={"project": docs}).status_code == 200
+    refused = client.post("/api/time/away", headers=headers, json={"note": "x", "minutes": 15})
+    detail = _detail(refused, 422)
+    assert detail["timer"] is None and detail["reasons"] == ["a timer is running on another project"]
+    assert projects.project_key(docs) not in refused.text
+    assert client.get("/api/time/status").json()["running"]["hold"] is None
+
+
+def test_ratchets_edit_keeps_the_hold_and_the_operators_ends_it(client, tracker, ratchet, webshop):
+    headers, session = ratchet
+    _journal(session, _record(session))
+    held = client.post("/api/time/away", json={"project": webshop, "note": "reviewing PRs", "minutes": 60,
+                                               "fields": {"task_id": "abc123"}})
+    assert held.status_code == 200, held.text
+    assert client.patch("/api/time/current", headers=headers, json={"title": "#604"}).status_code == 200
+    assert client.get("/api/time/status").json()["running"]["hold"]["note"] == "reviewing PRs"
+    assert client.patch("/api/time/current", json={"title": "#605"}).status_code == 200
+    assert client.get("/api/time/status").json()["running"]["hold"] is None

@@ -127,6 +127,21 @@
       "Bash(./claude-container:*)",
       "Bash(./lmer:*)",
       "Bash(./setup-container-home.sh:*)",
+      "Bash(lmer gate:*)",
+      "Bash(lmer work:*)",
+      "Bash(lmer schema:*)",
+      "Bash(lmer gitlab:*)",
+      "Bash(lmer github:*)",
+      "Bash(lmer signal:*)",
+      "Bash(lmer ask:*)",
+      "Bash(lmer session:*)",
+      "Bash(lmer target:*)",
+      "Bash(lmer chrome:*)",
+      "Bash(lmer slack:*)",
+      "Bash(lmer matrix:*)",
+      "Bash(lmer doctor)",
+      "Bash(lmer doctor:*)",
+      "Bash(lmer ctl:*)",
       "Bash(/Agents/global/bin/gate-check:*)",
       "Bash(/Agents/global/bin/gate-commit:*)",
       "Bash(/Agents/global/bin/gate-push:*)",
@@ -192,6 +207,11 @@
           {
             "type": "command",
             "command": "python3 /Agents/global/hooks/signal_guard.py"
+          },
+          {
+            "type": "command",
+            "command": "python3 /Agents/global/hooks/activity.py",
+            "timeout": 5
           }
         ]
       }
@@ -222,6 +242,80 @@
           {
             "type": "command",
             "command": "python3 /Agents/global/hooks/slack_reply_guard.py"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Agents/global/hooks/activity.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Agents/global/hooks/activity.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Agents/global/hooks/activity.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Agents/global/hooks/activity.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "permission_prompt|worker_permission_prompt",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Agents/global/hooks/activity.py waiting-approval",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "elicitation_dialog|elicitation_url_dialog",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Agents/global/hooks/activity.py waiting-input",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "idle_prompt",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Agents/global/hooks/activity.py idle",
+            "timeout": 5
           }
         ]
       }

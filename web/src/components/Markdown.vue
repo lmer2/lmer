@@ -120,41 +120,131 @@ const markdown = new MarkdownIt({
   breaks: true,
 })
 
-// The one markdown construct that fetches something by itself. Disabled at the
-// parser rather than stripped afterwards, so there is no arrangement of layers in
-// which an <img> gets built at all.
-markdown.disable(['image'])
+// A document a run offers (issue 702) is a file, not a chat turn: CommonMark
+// line breaks, and fences highlighted by whatever the viewer passed in. The
+// highlighter is set only for the length of one synchronous render, so the
+// chat's parser and every other render never see it.
+let activeHighlight = null
+const documentMarkdown = new MarkdownIt({
+  html: false,
+  linkify: true,
+  typographer: false,
+  breaks: false,
+  highlight: (code, language) => (activeHighlight ? activeHighlight(code, language) : ''),
+})
 
-markdown.validateLink = LINK_OK
+// HTML comments in a document (issue 724). `html: false` escapes them, so a run's
+// stamp line `<!-- spec-for-approval … -->` opened the page as a paragraph of
+// punctuation. Dropped here at block and inline level, and only here: the rules
+// emit no token at all, so nothing in a comment can become markup, and they run
+// after the fence, indented-code and backtick rules, so a comment in code stays
+// code. A comment ends at the first `-->`, as in HTML and CommonMark, and `<!-->`
+// is an empty one. The source view and the chat parser are untouched.
 
-// A bare filename is not a hostname (issue #616). linkify's default fuzzy mode
-// reads any `name.<tld>` as a domain, and a lot of file extensions are country
-// TLDs — `.md`, `.py`, `.sh`, `.rs`, `.ai`, `.io`, `.so` — so an agent's
-// `checklist.md` became a link to a host of that name, which passes the scheme
-// allowlist above and goes nowhere. Off, so a link needs an explicit scheme or an
-// email address. It also stops `www.example.com` auto-linking, which is the same
-// switch: linkify-it has no www-only mode, and agent prose carries full URLs.
-markdown.linkify.set({ fuzzyLink: false })
+// The next `-->` at or after `from`, remembered on the parser state: queries only
+// move forward, so a document full of unclosed `<!--` costs one search, not one
+// per opener (review of !513: 80 KB of them took nine seconds).
+function nextCommentClose(state, from) {
+  const known = state.lmerCommentClose
+  if (known && from >= known.from && (known.at < 0 || known.at >= from)) return known.at
+  const at = state.src.indexOf('-->', from)
+  state.lmerCommentClose = { from, at }
+  return at
+}
 
-// A link the agent wrote leaves this page and cannot reach back into it:
-// `noopener` is the one that matters (window.opener is a live handle on this
-// document), `noreferrer` keeps the run's URL out of the other end's logs.
-const renderLinkOpen = markdown.renderer.rules.link_open
-  || ((tokens, index, options, env, self) => self.renderToken(tokens, index, options, env, self))
-markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
-  // Not for a run reference: `_blank` on a scheme the browser cannot open is a
-  // blank tab, and the click handler keeps that link on this page anyway.
-  if (!RUN_REF_RE.test((tokens[index].attrGet('href') || '').trim())) {
-    tokens[index].attrSet('target', '_blank')
-    tokens[index].attrSet('rel', 'noopener noreferrer')
+// Where a close sits and whether text follows it on its line depend on the close
+// alone, so they are worked out once per close: many openers sharing one `-->`
+// with a long padded tail otherwise trimmed that tail once each (review of !513).
+function commentCloseLine(state, close) {
+  const known = state.lmerCommentLine
+  if (known && known.close === close) return known
+  let line = 0
+  let last = state.lineMax - 1
+  while (line < last) {
+    const middle = (line + last) >> 1
+    if (state.eMarks[middle] < close) line = middle + 1
+    else last = middle
   }
-  return renderLinkOpen(tokens, index, options, env, self)
+  // Text after the comment on its closing line makes the whole thing a paragraph,
+  // where the inline rule below takes the comment out.
+  const trailing = /\S/.test(state.src.slice(close + 3, state.eMarks[line]))
+  state.lmerCommentLine = { close, line, trailing }
+  return state.lmerCommentLine
+}
+
+documentMarkdown.block.ruler.before('html_block', 'document_comment', (state, startLine, endLine, silent) => {
+  const start = state.bMarks[startLine] + state.tShift[startLine]
+  if (state.sCount[startLine] - state.blkIndent >= 4 || !state.src.startsWith('<!--', start)) return false
+  const close = nextCommentClose(state, start + 2)
+  if (close < 0 || close > state.eMarks[endLine - 1]) return false
+  const { line, trailing } = commentCloseLine(state, close)
+  if (trailing || line < startLine) return false
+  if (!silent) state.line = line + 1
+  return true
+}, { alt: ['paragraph', 'reference', 'blockquote'] })
+documentMarkdown.inline.ruler.before('html_inline', 'document_comment', (state) => {
+  if (!state.src.startsWith('<!--', state.pos)) return false
+  const close = nextCommentClose(state, state.pos + 2)
+  if (close < 0) return false
+  state.pos = close + 3
+  return true
+})
+
+// Which source lines each block of a document came from (issue 770), so a comment
+// on rendered text can say where it sits. markdown-it's `map` is 0-based and
+// end-exclusive; the attribute is 1-based and inclusive, "start-end".
+const SOURCE_LINES = 'data-source-lines'
+const SOURCE_LINES_VALUE = /^\d{1,7}-\d{1,7}$/
+const LINED_TOKENS = new Set(['fence', 'code_block', 'hr'])
+documentMarkdown.core.ruler.push('document_source_lines', (state) => {
+  // A list's last item, among others, takes the blank line after it into its map.
+  const blank = state.src.split('\n').map((line) => !/\S/.test(line))
+  for (const token of state.tokens) {
+    if (!token.map || !(token.nesting === 1 || LINED_TOKENS.has(token.type))) continue
+    let end = token.map[1]
+    while (end - 1 > token.map[0] && blank[end - 1]) end -= 1
+    token.attrSet(SOURCE_LINES, `${token.map[0] + 1}-${end}`)
+  }
+})
+
+// Every safety setting goes on both parsers, here, so a document cannot be
+// rendered by a parser that missed one.
+for (const parser of [markdown, documentMarkdown]) {
+  // The one markdown construct that fetches something by itself. Disabled at the
+  // parser rather than stripped afterwards, so there is no arrangement of layers
+  // in which an <img> gets built at all.
+  parser.disable(['image'])
+
+  parser.validateLink = LINK_OK
+
+  // A bare filename is not a hostname (issue #616). linkify's default fuzzy mode
+  // reads any `name.<tld>` as a domain, and a lot of file extensions are country
+  // TLDs — `.md`, `.py`, `.sh`, `.rs`, `.ai`, `.io`, `.so` — so an agent's
+  // `checklist.md` became a link to a host of that name, which passes the scheme
+  // allowlist above and goes nowhere. Off, so a link needs an explicit scheme or
+  // an email address. It also stops `www.example.com` auto-linking, which is the
+  // same switch: linkify-it has no www-only mode, and agent prose carries full URLs.
+  parser.linkify.set({ fuzzyLink: false })
+
+  // A link the agent wrote leaves this page and cannot reach back into it:
+  // `noopener` is the one that matters (window.opener is a live handle on this
+  // document), `noreferrer` keeps the run's URL out of the other end's logs.
+  const renderLinkOpen = parser.renderer.rules.link_open
+    || ((tokens, index, options, env, self) => self.renderToken(tokens, index, options, env, self))
+  parser.renderer.rules.link_open = (tokens, index, options, env, self) => {
+    // Not for a run reference: `_blank` on a scheme the browser cannot open is a
+    // blank tab, and the click handler keeps that link on this page anyway.
+    if (!RUN_REF_RE.test((tokens[index].attrGet('href') || '').trim())) {
+      tokens[index].attrSet('target', '_blank')
+      tokens[index].attrSet('rel', 'noopener noreferrer')
+    }
+    return renderLinkOpen(tokens, index, options, env, self)
+  }
 }
 
 // Layer 2, as an allowlist: everything markdown-it is meant to emit and nothing
-// else. `class` is left out on purpose — the language name on a fence buys
-// nothing without a highlighter, and allowing it would let agent output name any
-// class in the app. `style` likewise, which costs table alignment and no more.
+// else. `class` is left out on purpose — allowing it would let agent output name
+// any class in the app. `style` likewise, which costs table alignment and no more.
 const SANITIZE = {
   ALLOWED_TAGS: [
     'p', 'br', 'hr', 'strong', 'em', 'del', 's', 'code', 'pre', 'blockquote',
@@ -171,6 +261,37 @@ const SANITIZE = {
   ADD_URI_SAFE_ATTR: ['target', 'rel'],
   ALLOW_DATA_ATTR: false,
   ALLOW_ARIA_ATTR: false,
+}
+
+// The document shape adds what a highlighter emits and nothing else: <span>, and
+// `class` — whose values the hook below cuts down to highlight.js's own names,
+// on <span> and <code> only. In the other shapes `class` is not allowed at all,
+// so the hook narrows a value that is then dropped anyway.
+const SANITIZE_DOCUMENT = {
+  ...SANITIZE,
+  ADD_TAGS: ['span'],
+  ADD_ATTR: ['class', SOURCE_LINES],
+  // Its value is a line range, not a URL; the hook below holds it to that shape.
+  ADD_URI_SAFE_ATTR: [...SANITIZE.ADD_URI_SAFE_ATTR, SOURCE_LINES],
+}
+const HIGHLIGHT_CLASS = /^(?:hljs(?:-[a-z0-9_]+)*|language-[a-z0-9_+-]+|[a-z]+_{1,3})$/
+// This renderer's own instance, so the hook below applies to its output alone. On
+// the shared default instance it also stripped the classes from the SVG mermaid
+// sanitises, and every chart in the document viewer lost its styles (issue 724).
+const purify = typeof window === 'undefined' ? DOMPurify : DOMPurify(window)
+if (typeof purify.addHook === 'function') {
+  purify.addHook('uponSanitizeAttribute', (node, data) => {
+    if (data.attrName === SOURCE_LINES) {
+      if (!SOURCE_LINES_VALUE.test(data.attrValue)) data.keepAttr = false
+      return
+    }
+    if (data.attrName !== 'class') return
+    const kept = ['SPAN', 'CODE'].includes(node.nodeName)
+      ? data.attrValue.split(/\s+/).filter((name) => HIGHLIGHT_CLASS.test(name))
+      : []
+    if (kept.length) data.attrValue = kept.join(' ')
+    else data.keepAttr = false
+  })
 }
 
 // Memoised on the text, across instances. The computed below already covers one
@@ -305,8 +426,8 @@ function renderMarkdown(text, files) {
   // against. There always is one here — this only ever runs in a browser — so the
   // branch is not about a case that happens; it is about the belt never quietly
   // becoming a decoration if that stops being true.
-  const html = DOMPurify.isSupported
-    ? DOMPurify.sanitize(markdown.render(text, { runFiles: lookup }), SANITIZE)
+  const html = purify.isSupported
+    ? purify.sanitize(markdown.render(text, { runFiles: lookup }), SANITIZE)
     : `<p>${markdown.utils.escapeHtml(text)}</p>`
   if (renderCache.size >= RENDER_CACHE_MAX) renderCache.clear()
   renderCache.set(key, html)
@@ -338,11 +459,33 @@ function renderMarkdownInline(text, files) {
   if (hit !== undefined) return hit
   // No <p> around the fallback, unlike the block path: this output goes inside a
   // sentence, and a paragraph would break the line it was put in.
-  const html = DOMPurify.isSupported
-    ? DOMPurify.sanitize(markdown.renderInline(text, { runFiles: lookup }), SANITIZE_INLINE)
+  const html = purify.isSupported
+    ? purify.sanitize(markdown.renderInline(text, { runFiles: lookup }), SANITIZE_INLINE)
     : markdown.utils.escapeHtml(text)
   if (inlineCache.size >= RENDER_CACHE_MAX) inlineCache.clear()
   inlineCache.set(key, html)
+  return html
+}
+// A whole file, so a cache of a few: the viewer shows one at a time and toggles
+// between rendered and source.
+const DOCUMENT_CACHE_MAX = 4
+const documentCache = new Map()
+
+function renderDocument(text, highlight) {
+  const key = `${highlight ? 'highlighted' : 'plain'}\u0000${text}`
+  const hit = documentCache.get(key)
+  if (hit !== undefined) return hit
+  let html
+  activeHighlight = highlight || null
+  try {
+    html = purify.isSupported
+      ? purify.sanitize(documentMarkdown.render(text), SANITIZE_DOCUMENT)
+      : `<pre>${documentMarkdown.utils.escapeHtml(text)}</pre>`
+  } finally {
+    activeHighlight = null
+  }
+  if (documentCache.size >= DOCUMENT_CACHE_MAX) documentCache.clear()
+  documentCache.set(key, html)
   return html
 }
 // --- end of render path ------------------------------------------------------
@@ -360,7 +503,16 @@ const props = defineProps({
   // the run view passes this, and only a name in the list becomes a link
   // (issue #616); everything else renders exactly as before.
   files: { type: Array, default: () => [] },
+  // A document a run offers (issue 702), rendered as a file rather than a chat
+  // turn. `highlight(code, language)` returns highlight.js markup for a fence, or
+  // '' to leave it plain; the viewer passes it so the library stays in its chunk.
+  document: { type: Boolean, default: false },
+  highlight: { type: Function, default: null },
 })
+
+// After each render, with the element the markup went into: the document viewer
+// draws charts into it (issue 724).
+const emit = defineEmits(['rendered'])
 
 const body = ref(null)
 const copyHosts = []
@@ -387,14 +539,21 @@ function addCodeButtons() {
   }
 }
 
-onMounted(addCodeButtons)
+function decorate() {
+  addCodeButtons()
+  emit('rendered', body.value)
+}
+
+onMounted(decorate)
 onBeforeUnmount(clearCodeButtons)
 
-const rendered = computed(() => (props.inline
-  ? renderMarkdownInline(props.text, props.files)
-  : renderMarkdown(props.text, props.files)))
+const rendered = computed(() => (props.document
+  ? renderDocument(props.text, props.highlight)
+  : props.inline
+    ? renderMarkdownInline(props.text, props.files)
+    : renderMarkdown(props.text, props.files)))
 
-watch(rendered, addCodeButtons, { flush: 'post' })
+watch(rendered, decorate, { flush: 'post' })
 
 // Delegated, because the markup is injected: one listener per rendered block,
 // which also covers text that arrives later. `preventDefault` runs for any run

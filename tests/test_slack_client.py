@@ -131,6 +131,97 @@ class TestPostMessage:
         else:
             assert "blocks" not in body
 
+    def _posted(self, monkeypatch, **kwargs):
+        client = SlackClient(bot_token=BOT_TOKEN)
+        bodies = []
+
+        def fake_request(method, url, **request):
+            bodies.append(request.get("json"))
+            return _make_response({"ok": True, "ts": "1.2", "channel": "C1"})
+
+        monkeypatch.setattr(client.session, "request", fake_request)
+        client.post_message(channel="C1", thread_ts="1.0", **kwargs)
+        body, = bodies
+        return body
+
+    @pytest.mark.parametrize("connection_notice", [False, True])
+    def test_a_footer_is_a_muted_context_block_under_the_text(self, monkeypatch, connection_notice):
+        """#626: the speaker goes under the post, small and grey; notifications
+        and history readers get the plain text, which ends with the same line."""
+        body = self._posted(monkeypatch, text="Pushed *MR*", footer="Sent by run · box/1a2b",
+                            connection_notice=connection_notice)
+        assert body["text"] == "Pushed *MR*\nSent by run · box/1a2b"
+        *sections, context = body["blocks"]
+        assert [block["text"] for block in sections] == [{"type": "mrkdwn", "text": "Pushed *MR*"}]
+        assert context == {"type": "context", "elements": [{"type": "mrkdwn", "text": "Sent by run · box/1a2b"}]}
+        assert sections[0].get("block_id", "").startswith("lmer-connection-status:") is connection_notice
+
+    def test_a_long_text_is_split_into_sections_at_line_ends(self, monkeypatch):
+        """Slack refuses a section over 3000 characters; a thread post may run to 3500."""
+        lines = [f"{index:04d} " + "x" * 95 for index in range(35)]
+        body = self._posted(monkeypatch, text="\n".join(lines), footer="Sent by run")
+        sections = [block["text"]["text"] for block in body["blocks"] if block["type"] == "section"]
+        assert len(sections) == 2
+        assert all(len(text) <= 3000 for text in sections)
+        assert "\n".join(sections) == "\n".join(lines)
+        assert body["blocks"][-1]["type"] == "context"
+
+    # Without footer or notice no blocks are sent: plain text, which Slack shows in full.
+    @pytest.mark.parametrize("footer, connection_notice", [
+        ("Sent by run", False), ("Sent by run", True), (None, True),
+    ])
+    @pytest.mark.parametrize("lines", [1, 35], ids=["one section", "split sections"])
+    def test_every_section_block_expands(self, monkeypatch, footer, connection_notice, lines):
+        """#748: without `expand` Slack folds a section behind "Show more" after about two lines."""
+        text = "\n".join(f"{index:04d} " + "x" * 95 for index in range(lines))
+        body = self._posted(monkeypatch, text=text, footer=footer, connection_notice=connection_notice)
+        sections = [block for block in body["blocks"] if block["type"] == "section"]
+        assert len(sections) == (2 if lines > 1 else 1)
+        assert all(block["expand"] is True for block in sections)
+
+    def _sections(self, monkeypatch, text):
+        body = self._posted(monkeypatch, text=text, footer="Sent by run")
+        return [block["text"]["text"] for block in body["blocks"] if block["type"] == "section"]
+
+    def test_a_single_over_long_line_is_cut(self, monkeypatch):
+        sections = self._sections(monkeypatch, "y" * 3500)
+        assert all(len(text) <= 3000 for text in sections)
+        assert "".join(sections) == "y" * 3500
+
+    def test_a_cut_never_lands_inside_an_entity_or_a_link(self, monkeypatch):
+        text = "x" * 2988 + "&amp;" + "<https://example.org|a link>" + "z" * 600
+        sections = self._sections(monkeypatch, text)
+        assert "".join(sections) == text
+        assert sections[0].endswith("x") and sections[1].startswith("&amp;<https://example.org|a link>")
+
+    def test_a_code_fence_cut_in_two_is_closed_and_reopened(self, monkeypatch):
+        code = "\n".join(f"line {index:04d} " + "c" * 80 for index in range(40))
+        sections = self._sections(monkeypatch, f"before\n```\n{code}\n```\nafter")
+        assert len(sections) == 2
+        assert all(text.count("```") % 2 == 0 for text in sections)
+        assert all(len(text) <= 3000 for text in sections)
+        assert sections[0].endswith("\n```") and sections[1].startswith("```\n")
+
+    @pytest.mark.parametrize("text, second", [
+        ("x" * 2964 + "<https://e.com/search?a=1&b=2&c=3|results>", "<https://e.com/search?a=1&b=2&c=3|results>"),
+        ("x" * 2850 + "<https://example.org/" + "a" * 150 + "|label>", "<https://example.org/" + "a" * 150 + "|label>"),
+        ("z" * 2991 + "```code```", "```code```"),
+        ("z" * 2985 + "`abcdefghij` tail", "`abcdefghij` tail"),
+        ("it`s fine " + "z" * 2974 + " `abcdefghij` tail", "`abcdefghij` tail"),
+    ], ids=["raw-ampersand-in-link", "link-opened-far-back", "fence-delimiter", "inline-code-span",
+            "span-after-a-stray-backtick"])
+    def test_a_cut_keeps_a_link_or_a_backtick_run_whole(self, monkeypatch, text, second):
+        """Review of !490: a ``&`` inside a link, a link opened long before the
+        cut, and a cut through a fence delimiter each left raw characters."""
+        sections = self._sections(monkeypatch, text)
+        assert sections == [text[: -len(second)], second]
+
+    def test_a_post_that_fits_one_section_gains_no_fence(self, monkeypatch):
+        """An odd fence count in a short post is the author's: closing it here
+        would show part of the sentence as code the plain text does not."""
+        text = "wrap the output in ``` fences please"
+        assert self._sections(monkeypatch, text) == [text]
+
     def test_post_message_returns_ts(self, monkeypatch):
         """post_message returns the ts field from the Slack response."""
         _require_impl()
@@ -744,3 +835,146 @@ class TestRateLimitsAndVolume:
         assert client_module.recent_calls("auth.test") == 0
         clock[0] += 61
         assert client_module.recent_calls("conversations.replies") == 0
+
+
+class TestHostBudget:
+    """Every conversations.replies attempt draws on the token's host-wide budget (#687)."""
+
+    REPLY = {"ok": True, "messages": [{"ts": "1.0"}]}
+
+    @staticmethod
+    def _budget(tmp_path, limit, reserve=0):
+        from slack_chat import budget
+        return budget.Budget(BOT_TOKEN, environ={"LMER_SLACK_REPLIES_BUDGET": str(limit),
+                                                 "LMER_SLACK_REPLIES_RESERVE": str(reserve)},
+                             root=tmp_path, sleep=lambda s: pytest.fail("waited past the budget"))
+
+    def test_a_spent_budget_is_reported_as_slacks_rate_limit_without_a_request(self, tmp_path, monkeypatch):
+        shared = self._budget(tmp_path, 1)
+        client = SlackClient(bot_token=BOT_TOKEN, budget=shared)
+        request, calls = _sequence(self.REPLY)
+        monkeypatch.setattr(client.session, "request", request)
+
+        client.get_replies("C1", "1.0")
+        with pytest.raises(SlackError) as caught:
+            SlackClient(bot_token=BOT_TOKEN, budget=shared).get_replies("C1", "1.0")
+        assert len(calls) == 1, "the refused call never reached Slack"
+        assert caught.value.code == "ratelimited" and caught.value.transient
+        assert 59 <= caught.value.retry_after <= 60
+        assert "LMER_SLACK_REPLIES_BUDGET" in str(caught.value)
+
+    def test_each_429_retry_draws_too(self, tmp_path, monkeypatch):
+        shared = self._budget(tmp_path, 10)
+        client = SlackClient(bot_token=BOT_TOKEN, retries=2, budget=shared)
+        request, _ = _sequence(1, 1, self.REPLY)
+        monkeypatch.setattr(client.session, "request", request)
+        monkeypatch.setattr("time.sleep", lambda s: None)
+
+        client.get_replies("C1", "1.0")
+        assert shared.recent() == {"foreground": 3, "background": 0}
+
+    def test_only_the_budgeted_method_draws(self, tmp_path, monkeypatch):
+        shared = self._budget(tmp_path, 1)
+        client = SlackClient(bot_token=BOT_TOKEN, budget=shared)
+        request, calls = _sequence({"ok": True, "ts": "2.0", "channel": "C1"})
+        monkeypatch.setattr(client.session, "request", request)
+
+        for _ in range(3):
+            client.post_message("C1", "1.0", "hello")
+        assert len(calls) == 3 and shared.recent() == {"foreground": 0, "background": 0}
+
+    def test_a_background_client_leaves_the_reserve(self, tmp_path, monkeypatch):
+        shared = self._budget(tmp_path, 2, reserve=1)
+        poller = SlackClient(bot_token=BOT_TOKEN, budget=shared, budget_class="background",
+                             cancelled=lambda: True)
+        request, calls = _sequence(self.REPLY)
+        monkeypatch.setattr(poller.session, "request", request)
+
+        poller.get_replies("C1", "1.0")
+        with pytest.raises(SlackError) as caught:
+            poller.get_replies("C1", "1.0")
+        assert caught.value.code == client_module.BUDGET_WAIT_CANCELLED and len(calls) == 1
+        reader = SlackClient(bot_token=BOT_TOKEN, budget=shared)
+        monkeypatch.setattr(reader.session, "request", request)
+        reader.get_replies("C1", "1.0")
+        assert len(calls) == 2, "a foreground read still had the reserve"
+
+    def test_the_default_budget_is_the_tokens_host_wide_one(self, monkeypatch):
+        from slack_chat import budget
+        one, two = SlackClient(bot_token=BOT_TOKEN), SlackClient(bot_token=BOT_TOKEN)
+        assert one.budget.path == two.budget.path
+        assert one.budget.path.parent == budget.directory()
+        assert one.budget_class == budget.FOREGROUND
+
+
+class TestUploadTimeout:
+    def test_a_request_timeout_does_not_shorten_the_file_upload(self, monkeypatch):
+        client = SlackClient(bot_token=BOT_TOKEN, timeout=5.0)
+        replies = iter([
+            {"ok": True, "upload_url": "https://files.example.test/u", "file_id": "F1"},
+        ])
+        monkeypatch.setattr(client.session, "request",
+                            lambda method, url, **kwargs: _make_response(next(replies)))
+        seen = {}
+
+        def post(url, **kwargs):
+            seen["timeout"] = kwargs["timeout"]
+            return _make_response({})
+
+        monkeypatch.setattr(client_module.requests, "post", post)
+        assert client.upload_external(b"data", filename="a.txt") == "F1"
+        assert seen["timeout"] == client_module._UPLOAD_TIMEOUT
+
+
+class TestHostBudgetFailures:
+    REPLY = {"ok": True, "messages": [{"ts": "1.0"}]}
+
+    def test_an_unusable_budget_record_does_not_stop_the_read(self, monkeypatch, caplog):
+        from slack_chat import budget
+
+        class Broken(budget.Budget):
+            def try_take(self, priority=budget.FOREGROUND):
+                raise PermissionError("read-only state directory")
+
+        client = SlackClient(bot_token=BOT_TOKEN, budget=Broken(BOT_TOKEN))
+        request, calls = _sequence(self.REPLY)
+        monkeypatch.setattr(client.session, "request", request)
+        assert client.get_replies("C1", "1.0") == [{"ts": "1.0"}]
+        assert len(calls) == 1 and "slack_budget_unavailable" in caplog.text
+
+    def test_any_budget_failure_fails_open_and_is_logged_once_then_on_recovery(self, monkeypatch, caplog):
+        from slack_chat import budget
+        failure = [RecursionError("deeply nested record")]
+
+        class Flaky(budget.Budget):
+            def try_take(self, priority=budget.FOREGROUND):
+                if failure:
+                    raise failure[0]
+                return 0
+
+        client = SlackClient(bot_token=BOT_TOKEN, budget=Flaky(BOT_TOKEN))
+        request, calls = _sequence(*[self.REPLY] * 5)
+        monkeypatch.setattr(client.session, "request", request)
+        caplog.set_level("WARNING")
+        for _ in range(3):
+            assert client.get_replies("C1", "1.0") == [{"ts": "1.0"}]
+        failure.clear()
+        for _ in range(2):
+            client.get_replies("C1", "1.0")
+        assert len(calls) == 5
+        assert caplog.text.count("slack_budget_unavailable") == 1
+        assert caplog.text.count("slack_budget_recovered") == 1
+
+    def test_a_stop_during_a_budget_wait_says_so(self, tmp_path):
+        from slack_chat import budget
+        full = budget.Budget(BOT_TOKEN, environ={"LMER_SLACK_REPLIES_BUDGET": "1", "LMER_SLACK_REPLIES_RESERVE": "0"},
+                             root=tmp_path, sleep=lambda s: None)
+        full.acquire()
+        client = SlackClient(bot_token=BOT_TOKEN, budget=full, budget_class="background", cancelled=lambda: True)
+        with pytest.raises(SlackError) as caught:
+            client.get_replies("C1", "1.0")
+        assert caught.value.code == client_module.BUDGET_WAIT_CANCELLED
+
+    def test_stray_whitespace_does_not_split_the_tokens_budget(self):
+        from slack_chat import budget
+        assert budget.token_hash(BOT_TOKEN) == budget.token_hash(f" {BOT_TOKEN}\n")

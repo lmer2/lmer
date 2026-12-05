@@ -1,5 +1,5 @@
 <script setup>
-import { computed, defineAsyncComponent, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, provide, ref, watch } from 'vue'
 import {
   mdiRobot, mdiClipboardTextOutline, mdiClockAlertOutline,
   mdiClockOutline, mdiCommentQuestionOutline, mdiConsole, mdiExitRun,
@@ -10,6 +10,7 @@ import {
   mdiSourceRepository, mdiTextBoxOutline, mdiWeatherSunset,
 } from '@mdi/js'
 import AnswerBox from './AnswerBox.vue'
+import DocumentStrip from './DocumentStrip.vue'
 import AskChannel from './AskChannel.vue'
 import AskHistory from './AskHistory.vue'
 import Chat from './Chat.vue'
@@ -17,6 +18,7 @@ import RelatedRuns from './RelatedRuns.vue'
 import RunMeta from './RunMeta.vue'
 import SessionsPerTarget from './SessionsPerTarget.vue'
 import ThreadLinks from './ThreadLinks.vue'
+import ActivityChip from './ActivityChip.vue'
 import StatusStrip from './StatusStrip.vue'
 import UsageTab from './UsageTab.vue'
 import { forgetRun, muteRun, resumeRun, moveRun } from '../api.js'
@@ -29,6 +31,7 @@ import { rememberChoice, storedChoice } from '../preferences.js'
 import { projectColor, projectTextColor } from '../projects.js'
 import { runKey as composeRunKey } from '../runref.js'
 import { assistantName } from '../ratchet.js'
+import { DOCUMENT_CONTEXT } from '../documentViewer.js'
 
 // The emulator is over half the JS in the bundle and only this view opens one, so
 // it arrives as its own chunk. It is now deferred twice over: a tab panel renders
@@ -237,21 +240,16 @@ const status = computed(() => [
   props.run.stop_reason && `(${props.run.stop_reason})`,
 ].filter(Boolean).join(' ') || null)
 
-// How long the live session's harness has been quiet (T95), in the fleet row's
-// words and from the daemon's own measurement — one monotonic clock in the process
-// that saw the output (lmer_cli.supervisor), so nothing about this device's clock
-// can turn a busy session into an idle-looking one. The row already says it; this
-// view is where the operator lands from that row, and having to go back to the
-// list to find out whether the session is still doing anything is the trip the
-// fleet view exists to save.
-//
-// Absent renders nothing, and absent is ordinary: a session the platform cannot
-// reach and one whose image predates the fact both report nothing rather than an
-// idle of zero, which would read as "just did something".
+// Time since the session's terminal last drew anything, from the daemon's own
+// monotonic clock (see the fleet row). Shown only where the activity chip cannot
+// speak: while it reads "Activity unknown". Beside a chip that says "Idle 8s" it
+// would be a second idle measurement of something else.
 const idle = computed(() => {
   const label = duration(props.run.session?.activity?.idle_seconds)
   return label ? `idle ${label}` : null
 })
+const chipBlind = ref(false)
+const showIdle = computed(() => !!idle.value && (!props.run.live || chipBlind.value))
 
 // The issue/PR/MR the target names, in the words the fleet row already uses: a
 // run gets talked about as "MR #164", and that is also what fits a header line
@@ -326,6 +324,21 @@ function receiveOperatorEntries(page) {
 // it is looking at, and the fleet view is where that fact already lives — it is
 // also what decides whether the answer box is offered at all.
 const questionPending = computed(() => props.run.attention?.reason === 'question')
+
+// What the run's documents open as (issue 769) and where comments on them go: the
+// live session, or for a run stopped on a question the answer that restarts it.
+provide(DOCUMENT_CONTEXT, {
+  source: 'run',
+  // Drafts follow the run, not a session: answering a question starts another.
+  get key() { return `run:${runKey.value}` },
+  get owner() { return props.run.label || props.run.slug || 'this run' },
+  get workspace() { return props.run.workspace_id ?? null },
+  delivery: () => ({
+    target: props.run.live ? terminalSession.value : null,
+    live: !!props.run.live,
+    run: !props.run.live && questionPending.value ? props.run : null,
+  }),
+})
 
 // The other question case, and pointedly not the same one (T23): a session that
 // is *running* and waiting on its ask channel. Answering that one delivers a file
@@ -837,6 +850,10 @@ async function forget() {
          alert was the first of two copies of the same paragraph, with the copy that
          has a reply box under it. The label alone stays, because "why am I looking
          at this run" is what the alert is for. -->
+    <!-- What the run offers to be read (issue 702), above the reason it is
+         waiting: a spec waiting for approval sits right over the answer box. -->
+    <DocumentStrip v-if="terminalSession" :session-id="terminalSession" owner="this run" :now="now" />
+
     <v-alert
       v-if="run.attention"
       :type="run.attention.reason === 'crashed' ? 'error' : 'warning'"
@@ -1018,19 +1035,19 @@ async function forget() {
                 class="mt-3"
               />
 
-              <!-- How long the harness has been quiet (T95), in the fleet row's
-                   idiom: dimmed, subordinate, no chip and no colour. The state
-                   above is derived with liveness first (spec D24), so while the
-                   run is non-terminal it reads "running" from the moment a
-                   session starts until it exits — a session that finished its
-                   work and is sitting at its prompt looks exactly like one that
-                   is working, and this is the line that tells them apart. The tooltip is the moment the container
-                   dated the output to, because a rendered age would depend on
-                   this device's clock. Nothing at all when there is no reading. -->
+              <div v-if="run.live" class="mt-3">
+                <ActivityChip
+                  :activity="run.session?.activity"
+                  :session-id="run.session?.id"
+                  @blind="chipBlind = $event"
+                />
+              </div>
               <div
-                v-if="idle"
+                v-if="showIdle"
                 class="text-body-small text-medium-emphasis mt-2"
-                :title="session.activity?.last_output_at || ''"
+                :title="session.activity?.last_output_at
+                  ? `time since the terminal last drew output, at ${session.activity.last_output_at}`
+                  : 'time since the terminal last drew output'"
               >{{ idle }}</div>
             </v-card-text>
           </v-card>

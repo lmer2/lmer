@@ -45,9 +45,7 @@ def ensure_container_home(repo_root: Path) -> Path:
 
     if container_home.exists():
         # Ensure critical subdirectories exist even on subsequent runs
-        # (.config/mise is needed so the bind-mount doesn't shadow
-        #  the build-time mise config without a place for entrypoint to recreate it)
-        (container_home / ".config" / "mise").mkdir(parents=True, exist_ok=True)
+        (container_home / ".config").mkdir(parents=True, exist_ok=True)
         return container_home
 
     info("First run - setting up container home...")
@@ -56,7 +54,7 @@ def ensure_container_home(repo_root: Path) -> Path:
     ssh_path = container_home / ".ssh"
     ssh_path.mkdir(parents=True, exist_ok=True)
     ssh_path.chmod(0o700)  # SSH requires restrictive permissions
-    (container_home / ".config" / "mise").mkdir(parents=True, exist_ok=True)
+    (container_home / ".config").mkdir(parents=True, exist_ok=True)
     (container_home / ".local" / "share").mkdir(parents=True, exist_ok=True)
 
     host_home = Path.home()

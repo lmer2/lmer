@@ -213,6 +213,9 @@ class AnswerRequest:
     slot: Optional[str] = None
     uid: Optional[str] = None
     repo_url: Optional[str] = None
+    #: Carried to the respawn's :attr:`SpawnRequest.allow_unlisted_push` (#196),
+    #: so a run launched past the push allow list can be answered too.
+    allow_unlisted_push: bool = False
 
     def validate(self) -> "AnswerRequest":
         """Return a normalised copy, or raise :class:`AnswerError`.
@@ -274,6 +277,9 @@ class AnswerRequest:
             workspace_id=_clean_optional_text("workspace_id", self.workspace_id),
             home_revision=_clean_optional_int("home_revision", self.home_revision),
             confirm_project=_clean_flag("confirm_project", self.confirm_project),
+            allow_unlisted_push=_clean_flag(
+                "allow_unlisted_push", self.allow_unlisted_push
+            ),
             slot=_clean_optional_text("slot", self.slot),
             **fields,
         )
@@ -829,6 +835,7 @@ def answer_run(config: PlatformConfig, request: AnswerRequest) -> AnswerResult:
             ),
             source_session_id=source_session_id,
             allow_unsigned_source=unsigned_source_ack,
+            allow_unlisted_push=request.allow_unlisted_push,
             # The answering execution founds a new uid-keyed run, or for a
             # renamed legacy run files its session under the recorded slug; the
             # spawn mutes that key before it is published when this run is muted

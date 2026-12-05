@@ -14,11 +14,12 @@ import fnmatch
 import textwrap
 from pathlib import Path
 from dataclasses import InitVar, dataclass
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple, Optional, Dict, Any, Set
 from urllib.parse import urlsplit
 from enum import Enum
 import hashlib
 import time
+import tomllib
 
 import yaml
 
@@ -28,6 +29,111 @@ from lmer_cli.gitlab_pipeline import GitLabPipelineClient, GitLabPipelineError, 
 from lmer_cli.private_tmp import owned_dir, write_private
 from lmer_cli.util import get_bool_env
 from work_repo.utils import project_info_dir, redact_secrets, task_info_dir
+
+
+def _resolve_project_root() -> Path:
+    """Resolve git work-tree top-level directory, falling back to CWD (#378)."""
+    cwd = Path.cwd()
+    if "GIT_DIR" not in os.environ and "GIT_WORK_TREE" not in os.environ:
+        for candidate in (cwd, *cwd.parents):
+            if (candidate / ".git").exists():
+                return candidate
+        return cwd
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            check=False,
+        )
+    except OSError:
+        return cwd
+    raw = (proc.stdout or "").strip()
+    if proc.returncode == 0 and raw:
+        candidate = Path(raw)
+        if candidate.is_dir():
+            return candidate
+    return cwd
+
+
+def _is_lmer_self_repo(root: Path) -> bool:
+    """Return True when ``root`` is the ``lmer`` repository itself."""
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return False
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    return data.get("project", {}).get("name") == "lmer"
+
+
+def _is_lmer_configured(root: Path) -> bool:
+    """Return True when ``root`` opts into lmer documentation rules (#345)."""
+    return (
+        _is_lmer_self_repo(root)
+        or (root / "AGENTS.md").exists()
+        or (root / ".lmer-provisioned-docs").exists()
+        or (root / ".lmer").is_dir()
+    )
+
+
+def _has_python_test_project(root: Path) -> bool:
+    """Return True when ``root`` looks like a Python repository/test suite (#178)."""
+    markers = ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini")
+    if any((root / name).is_file() for name in markers):
+        return True
+    for dirname in ("tests", "test"):
+        test_dir = root / dirname
+        if test_dir.is_dir() and any(test_dir.rglob("*.py")):
+            return True
+    return False
+
+
+_SHELL_SIMPLE_REF = re.compile(r'\$(?:[A-Z_][A-Z0-9_]*|\{[A-Z_][A-Z0-9_]*\})')
+_SHELL_PARAM_OP = re.compile(r'^([A-Z_][A-Z0-9_]*)(:?[-+?])(.*)$', re.DOTALL)
+
+
+def _is_command_substitution(value: str) -> bool:
+    if not (value.startswith("$(") and value.endswith(")") and len(value) > 3):
+        return False
+    depth = 1
+    idx = 2
+    n = len(value)
+    while idx < n:
+        ch = value[idx]
+        if ch == "\\" and idx + 1 < n:
+            idx += 2
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx == n - 1 and bool(value[2:-1].strip())
+        idx += 1
+    return False
+
+
+def _is_shell_indirection(value: str) -> bool:
+    """Return True when *value* obtains a secret via shell indirection (#400)."""
+    if _SHELL_SIMPLE_REF.fullmatch(value):
+        return True
+    if _is_command_substitution(value):
+        return True
+    if value.startswith("${") and value.endswith("}"):
+        match = _SHELL_PARAM_OP.match(value[2:-1])
+        if match:
+            _name, op, rhs = match.groups()
+            if op in (":?", "?"):
+                # The word is an error message, never the assigned value.
+                return True
+            # ``:-``/``-`` substitute the word when VAR is unset and
+            # ``:+``/``+`` when it is set: either way the word can become the
+            # value, so it must itself be empty or an indirection.
+            return rhs == "" or _is_shell_indirection(rhs)
+    return False
 
 
 class CheckStatus(Enum):
@@ -377,7 +483,7 @@ class GateSystem:
         # Set only by a successful write_log_file: capped lists point at the
         # log only when it exists.
         self.log_path_written: Optional[Path] = None
-        self.project_root = Path.cwd()
+        self.project_root = _resolve_project_root()
         self.timestamp = time.time()
         # Push-gate context for the text-diff fast path (#269). run_push_gate
         # sets these before delegating to run_commit_gate: what a push changes
@@ -385,6 +491,11 @@ class GateSystem:
         # different question there.
         self.in_push_gate = False
         self.push_diff_base: Optional[str] = None
+        # What bin/gate-push's verdict line and result record name (#706).
+        self.push_target_ref: Optional[str] = None
+        self.push_refusal_detail: Optional[str] = None
+        self.push_remote_urls: Tuple[str, ...] = ()
+        self.push_remote: Optional[str] = None
         self._passing_suite: Optional[PassingSuite] = None
 
     def run_command(self, command: List[str], check: bool = True) -> Tuple[int, str, str]:
@@ -670,6 +781,26 @@ class GateSystem:
             scope=label,
         )
 
+    def _push_range_paths(self, *diff_args: str) -> Optional[List[str]]:
+        """Paths changed by the commits being pushed, or None for "cannot tell".
+
+        `diff_args` are extra `git diff` options (e.g. `--relative`). None when
+        there is no push base or it does not resolve to a commit.
+        """
+        if not self.push_diff_base:
+            return None
+        code, _, _ = self.run_command(
+            ["git", "rev-parse", "--verify", "--quiet",
+             f"{self.push_diff_base}^{{commit}}"], check=False)
+        if code != 0:
+            return None
+        code, stdout, _ = self.run_command(
+            ["git", "diff", "--name-only", "--no-renames", "-z", *diff_args,
+             f"{self.push_diff_base}..HEAD"], check=False)
+        if code != 0:
+            return None
+        return [p for p in stdout.split("\0") if p]
+
     def _changed_paths(self) -> Optional[List[str]]:
         """Repo-relative paths this gate is about, or None for "cannot tell".
 
@@ -695,19 +826,7 @@ class GateSystem:
         # path and hides that a module was removed. The classifier has to see
         # both sides of a rename or it classifies half the change.
         if self.in_push_gate:
-            if not self.push_diff_base:
-                return None
-            code, _, _ = self.run_command(
-                ["git", "rev-parse", "--verify", "--quiet",
-                 f"{self.push_diff_base}^{{commit}}"], check=False)
-            if code != 0:
-                return None
-            code, stdout, _ = self.run_command(
-                ["git", "diff", "--name-only", "--no-renames", "-z",
-                 f"{self.push_diff_base}..HEAD"], check=False)
-            if code != 0:
-                return None
-            return [p for p in stdout.split("\0") if p]
+            return self._push_range_paths()
 
         for probe in (["git", "diff", "--name-only", "-z"],
                       ["git", "ls-files", "--others", "--exclude-standard", "-z"]):
@@ -946,6 +1065,16 @@ class GateSystem:
                 scope_targets=list(targets),
                 cache_verdict=cache_verdict,
                 cache_reason=cache_reason,
+            )
+        elif code == 5 and not _has_python_test_project(self.project_root):
+            return CheckResult(
+                name="Python Tests",
+                status=CheckStatus.SKIPPED,
+                message="No Python tests in non-Python repository",
+                full_output=combined_output,
+                scope=scope,
+                scope_targets=list(targets),
+                is_critical=False,
             )
         else:
             # Look for failure patterns in output
@@ -1240,6 +1369,13 @@ class GateSystem:
 
     def check_precommit(self) -> CheckResult:
         """Run pre-commit hooks, optionally reusing an exact recent full pass."""
+        if not (self.project_root / ".pre-commit-config.yaml").is_file():
+            return CheckResult(
+                name="Pre-commit Hooks",
+                status=CheckStatus.SKIPPED,
+                message="No .pre-commit-config.yaml found; skipping pre-commit",
+                is_critical=False,
+            )
         precommit_cmd = self._resolve_precommit_command()
         argv = precommit_cmd + ["run", "--all-files"]
         reuse, _source = self._gate_config_lookup(
@@ -1412,34 +1548,102 @@ class GateSystem:
             return []
         return [str(p) for p in ignore if isinstance(p, str)]
 
+    # The assignment pattern is a guess about intent, so it stands down for
+    # comments and for values that are exactly one variable reference
+    # ('$VAR', "${VAR}") — the secret lives in the environment, not the file
+    # (#484). A command substitution is not exempt: its text can carry the
+    # secret. The key formats below are facts about the text and are flagged
+    # wherever they appear: a commented-out real key is still leaked.
+    _SECRET_ASSIGNMENT = re.compile(
+        r'(?:api_key|API_KEY|secret|SECRET|password|PASSWORD|token|TOKEN)'
+        r'\s*=\s*["\']([^"\']+)["\']')
+    # Upper-case identifiers only, so '$ecretValue' reads as the literal it
+    # is; `${VAR:-fallback}` is not a reference, since the fallback is literal.
+    _SHELL_REFERENCE = _SHELL_SIMPLE_REF
+    _SECRET_FORMATS = [
+        (re.compile(r'AKIA[0-9A-Z]{16}'), "AWS Access Key"),
+        (re.compile(r'BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY'), "Private Key"),
+        (re.compile(r'\bgh[pousr]_[A-Za-z0-9_]{10,}\b'), "GitHub Token"),
+        (re.compile(r'\bglpat-[A-Za-z0-9_-]{10,}\b'), "GitLab Token"),
+    ]
+
+    def _secret_findings(self, line: str) -> List[str]:
+        """Descriptions of what `line` looks like it leaks, if anything."""
+        found = [desc for pattern, desc in self._SECRET_FORMATS
+                 if pattern.search(line)]
+        if not line.lstrip().startswith(("#", "//")) and any(
+                not _is_shell_indirection(m.group(1))
+                for m in self._SECRET_ASSIGNMENT.finditer(line)):
+            found.append("Potential hardcoded secret")
+        return found
+
+    def _unpushed_commit_paths(self, *diff_args: str) -> Optional[List[str]]:
+        """Paths touched by commits on HEAD that no `push_remote` ref contains.
+
+        The first push of a branch has no remote-tracking ref to diff against;
+        whatever the branch forked from is already on the remote, so the
+        commits it does not have are the change being pushed.
+        """
+        if not self.push_remote:
+            return None
+        code, stdout, _ = self.run_command(
+            ["git", "log", "--format=", "--name-only", "--no-renames", "-z",
+             *diff_args, "HEAD", "--not", f"--remotes={self.push_remote}"],
+            check=False)
+        if code != 0:
+            return None
+        return [p for p in stdout.split("\0") if p.strip()]
+
+    def _secrets_scan_scope(self) -> Optional[Set[str]]:
+        """Paths the secrets scan covers, relative to project_root.
+
+        Commit gate: staged plus modified tracked files. Push gate: the paths
+        the pushed range touches; for a branch the remote does not have yet,
+        the paths touched by the commits no ref on that remote contains. None
+        when git cannot say (not a repo, push by URL) — the caller then scans
+        every tracked file, as before #484.
+        """
+        # `d` drops only deletions: a type change (symlink -> file) is new
+        # content too.
+        diff_args = ["--relative", "--diff-filter=d"]
+        if self.in_push_gate:
+            pushed = self._push_range_paths(*diff_args)
+            if pushed is None:
+                pushed = self._unpushed_commit_paths(*diff_args)
+            return None if pushed is None else set(pushed)
+
+        diff = ["git", "diff", "--name-only", "--no-renames", "-z", *diff_args]
+        paths: Set[str] = set()
+        for probe in (diff + ["--cached"], diff):
+            code, stdout, _ = self.run_command(probe, check=False)
+            if code != 0:
+                return None
+            paths.update(p for p in stdout.split("\0") if p)
+        return paths
+
     def check_secrets(self) -> CheckResult:
-        """Check for hardcoded secrets"""
-        patterns = [
-            (r'(api_key|API_KEY|secret|SECRET|password|PASSWORD|token|TOKEN)\s*=\s*["\'][^"\']+["\']',
-             "Potential hardcoded secret"),
-            (r'AKIA[0-9A-Z]{16}', "AWS Access Key"),
-            (r'BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY', "Private Key"),
-        ]
+        """Check the change for hardcoded secrets"""
 
         exclude_dirs = ['.git', '.venv', '__pycache__', 'node_modules', 'container-home']
         exclude_files = ['gates.py', 'test_*.py', 'pc.py', 'test_gates.py']
 
         ignore_patterns = self._load_secrets_ignore_patterns()
 
-        # Only scan files tracked by git. Untracked and git-ignored files will
-        # never be committed, so scanning them for to-be-committed secrets just
-        # produces false positives (e.g. vendored, git-ignored dependencies).
-        # If this is not a git repo, fall back to scanning everything.
+        # Only scan what this commit or push changes (#484); when git cannot
+        # say, every tracked file. Untracked and git-ignored files are never
+        # scanned: they are not committed, so they only produce false
+        # positives. If this is not a git repo, fall back to scanning everything.
         #
         # Use `-z` (NUL-separated, no quoting) so paths with non-ASCII bytes,
         # special characters, or embedded newlines match the raw paths produced
         # by os.walk below. Plain `git ls-files` would quote such paths (e.g.
         # "caf\303\251.py") and split on newlines, causing those tracked files
         # to be treated as untracked and silently skipped by the scan.
-        tracked_files = None
-        code, stdout, _ = self.run_command(["git", "ls-files", "-z"], check=False)
-        if code == 0:
-            tracked_files = set(p for p in stdout.split("\0") if p)
+        tracked_files = self._secrets_scan_scope()
+        if tracked_files is None:
+            code, stdout, _ = self.run_command(["git", "ls-files", "-z"], check=False)
+            if code == 0:
+                tracked_files = set(p for p in stdout.split("\0") if p)
 
         findings = []
 
@@ -1470,10 +1674,9 @@ class GateSystem:
 
                 try:
                     with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
-                        for pattern, desc in patterns:
-                            if re.search(pattern, content):
-                                findings.append(f"{relative_path}: {desc}")
+                        for lineno, line in enumerate(f, 1):
+                            for desc in self._secret_findings(line):
+                                findings.append(f"{relative_path}:{lineno}: {desc}")
                 except Exception:
                     continue
 
@@ -1542,12 +1745,31 @@ class GateSystem:
 
     def check_documentation(self) -> CheckResult:
         """Check documentation exists"""
-        required_docs = {
-            'README.md': True,
-            'AGENTS.md': True,
-            'rules/git.md': True,
-            'rules/testing.md': True,
-        }
+        provisioned = self._read_provisioned_docs()
+        self_repo = _is_lmer_self_repo(self.project_root)
+
+        if not _is_lmer_configured(self.project_root):
+            # Stranger repos without lmer agent config/docs only require README.md (#345).
+            required_docs = {
+                'README.md': True,
+            }
+        else:
+            required_docs = {
+                'README.md': True,
+                'AGENTS.md': True,
+                'rules/git.md': True,
+                'rules/testing.md': True,
+            }
+
+            # A repo's own AGENTS.md is a standalone agent config and stands in
+            # for rules/ (#484); lmer's provisioned copy (and lmer itself) links
+            # to rules/, so it waives nothing.
+            if (
+                not self_repo
+                and (self.project_root / 'AGENTS.md').exists()
+                and 'AGENTS.md' not in provisioned
+            ):
+                del required_docs['rules/git.md'], required_docs['rules/testing.md']
 
         missing = []
         for doc, critical in required_docs.items():
@@ -1573,7 +1795,6 @@ class GateSystem:
                 )
 
         # Check if any required docs were provisioned by lmer (not from the project itself)
-        provisioned = self._read_provisioned_docs()
         provisioned_required = [d for d in required_docs if d in provisioned]
         if provisioned_required:
             return CheckResult(
@@ -2313,37 +2534,10 @@ class GateSystem:
     def _parse_push_allow_entry(self, entry: str) -> Optional[Tuple[str, str]]:
         """Parse one allow-list entry into (repo, ref_pattern).
 
-        An entry is either a bare repo spec or ``repo|refpattern``:
-
-        - ``repo`` is matched by the :mod:`lmer_cli.push_allow` grammar —
-          exact repo, whole host, ``*.domain`` wildcard, host + project
-          prefix, or a legacy host-less project path (#107). It replaced
-          the original unanchored substring rule, which also matched a
-          host that merely EMBEDDED the allowed path. That module's
-          docstring is the authoritative statement of the repo half.
-        - ``refpattern`` is an fnmatch pattern tested against the
-          fully-qualified target ref, e.g. ``refs/tags/*`` or
-          ``refs/heads/main``.
-        - The delimiter is ``|`` (PUSH_ALLOW_REF_DELIMITER): ``:`` is
-          already taken inside the repo half by SSH remote URLs
-          (``git@host:group/proj``) and by ``https://host:port``, and ``,``
-          separates entries, so ``|`` is the unambiguous choice.
-
-        Backward-compatibility rule: a BARE entry authorizes branch refs
-        only (``refs/heads/*``). Tag pushes must be granted explicitly with
-        ``repo|refs/tags/*`` — no pre-existing allow list silently gains
-        tag-push rights.
-
-        Malformed entries — empty repo half, empty ref half, or more than
-        one delimiter — return None and are IGNORED by the caller: an
-        unparseable grant must never fail open and widen what is allowed.
+        See :func:`lmer_cli.push_allow.parse_allow_entry` for the full grammar
+        and fail-closed rules.
         """
-        if PUSH_ALLOW_REF_DELIMITER not in entry:
-            return (entry, "refs/heads/*")
-        parts = entry.split(PUSH_ALLOW_REF_DELIMITER)
-        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
-            return None
-        return parts[0].strip(), parts[1].strip()
+        return push_allow.parse_allow_entry(entry)
 
     def _normalize_remote_url(self, url: str) -> Optional[str]:
         """``host/path`` for a git remote URL, or None when it is not one.
@@ -2414,11 +2608,9 @@ class GateSystem:
                 # never ones sitting inside the path.
                 r"^(?:[^@/]+@)?([^:/]+):(.+)$", rest)
             if bracketed:
-                bracket = re.fullmatch(r"\[([^\[\]/]+)\](?:[:/](.*))?",
-                                       authority)
-                if bracket is None:
+                host, path = push_allow._split_bracketed(authority)
+                if not host:
                     return None
-                host, path = bracket.group(1), bracket.group(2) or ""
             elif match is not None:
                 host, path = match.group(1), match.group(2)
             else:
@@ -2646,7 +2838,12 @@ class GateSystem:
                       "git if that is really what you want.)")
         print("Get explicit permission before pushing.")
 
-    def run_push_gate(self, ref: Optional[str] = None, remote: str = "origin") -> bool:
+    def run_push_gate(
+        self,
+        ref: Optional[str] = None,
+        remote: str = "origin",
+        bypass: bool = False,
+    ) -> bool:
         """Run checks for push gate.
 
         ``ref`` is the ref being pushed. ``None`` means the current branch
@@ -2678,6 +2875,9 @@ class GateSystem:
         """
         self.authorized_push_urls = ()
         self.push_by_url = False
+        self.push_target_ref = None
+        self.push_refusal_detail = None
+        self.push_remote_urls = ()
 
         # `--push`, NOT the bare form: `git remote get-url <remote>` returns
         # the FETCH url, while `git push <remote>` uses
@@ -2714,7 +2914,9 @@ class GateSystem:
             # git's error) let `--remote <anything>` bypass the list.
             print(f"{Colors.RED}❌ Cannot resolve remote '{remote}' — "
                   f"refusing to push (fail closed){Colors.NC}")
+            self.push_refusal_detail = f"cannot resolve remote '{remote}'"
             return False
+        self.push_remote_urls = tuple(remote_urls)
 
         target_ref = ref
         if target_ref is None:
@@ -2733,6 +2935,7 @@ class GateSystem:
                       f"closed){Colors.NC}")
                 print("Push an explicit fully-qualified ref instead "
                       "(gate-push --ref refs/heads/<name>).")
+                self.push_refusal_detail = "cannot resolve the current branch"
                 return False
             target_ref = f"refs/heads/{branch}"
         else:
@@ -2745,12 +2948,14 @@ class GateSystem:
                       "refspecs with a fully-qualified dst; force-push (+), "
                       "deletion (:<dst>) and glob refspecs are never "
                       "authorized.")
+                self.push_refusal_detail = f"ref not authorizable: {target_ref}"
                 return False
             target_ref = resolved
+        self.push_target_ref = target_ref
 
-        env_entries = push_allow.env_allow_list()
+        env_entries, env_source_label = push_allow.env_allow_source()
         taskdef_entries, taskdef_manifest = push_allow.taskdef_allow_source()
-        sources = [(env_entries, "LMER_PUSH_ALLOW_LIST"),
+        sources = [(env_entries, env_source_label),
                    (taskdef_entries, f"task.yaml @ {taskdef_manifest}")]
 
         grants, denied = self._authorize_push_urls(
@@ -2760,6 +2965,7 @@ class GateSystem:
             self._report_push_refusal(remote, remote_urls, denied, target_ref,
                                       env_entries, taskdef_entries,
                                       taskdef_manifest)
+            self.push_refusal_detail = "push target not on the allow list"
             return False
 
         # Leased pushes pin these exact authorized URLs in the Git command.
@@ -2792,9 +2998,34 @@ class GateSystem:
         self.in_push_gate = True
         if ref is None and not by_url:
             self.push_diff_base = f"{remote}/{target_ref[len('refs/heads/'):]}"
+            self.push_remote = remote
 
-        # Run commit gate checks first
+        # Run commit gate checks first unless --bypass was requested (#560).
+        if bypass:
+            return self._run_bypass_push_checks()
         return self.run_commit_gate()
+
+    def _run_bypass_push_checks(self) -> bool:
+        """The checks ``gate push --bypass`` still runs (#560, MR !522 review).
+
+        ``--bypass`` skips the working-tree commit-gate checks (staged files,
+        documentation, code quality, tests, ...), but this is the last scan
+        before data leaves the machine, so the secret and permission scans
+        always run and still block the push.
+        """
+        print(
+            f"{Colors.YELLOW}⚠️  --bypass: skipping commit-gate checks except the "
+            f"secret and permission scans (allow-list & refspec safety still "
+            f"enforced){Colors.NC}"
+        )
+        for check in (self.check_secrets, self.check_permissions):
+            print(f"Running {check.__name__.replace('check_', '').replace('_', ' ').title()}...")
+            self.results.append(check())
+        log_path = self.write_log_file()
+        passed = self.print_results()
+        if log_path is not None:
+            print(f"\n{Colors.CYAN}📝 Full check log written to: {log_path}{Colors.NC}")
+        return passed
 
 
 def commit_gate(verbose: bool = False, debug: bool = False,
@@ -2814,7 +3045,11 @@ def commit_gate(verbose: bool = False, debug: bool = False,
         return 1
 
 
-def push_gate(verbose: bool = False, gate: Optional[GateSystem] = None) -> int:
+def push_gate(
+    verbose: bool = False,
+    gate: Optional[GateSystem] = None,
+    bypass: bool = False,
+) -> int:
     """Entry point for push gate.
 
     Like commit_gate, accepts a caller-owned GateSystem so bin/gate-push can
@@ -2822,7 +3057,7 @@ def push_gate(verbose: bool = False, gate: Optional[GateSystem] = None) -> int:
     """
     if gate is None:
         gate = GateSystem(verbose=verbose)
-    if gate.run_push_gate():
+    if gate.run_push_gate(bypass=bypass):
         print(f"\n{Colors.GREEN}You may proceed with push.{Colors.NC}")
         return 0
     else:

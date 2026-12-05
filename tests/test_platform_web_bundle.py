@@ -87,6 +87,10 @@ RENDERER_CSS = "Markdown.css"
 TERMINAL_JS = "Terminal.js"
 #: The sketch pad (issue 246), the third and smallest deliberate split.
 SKETCH_JS = "SketchPad.js"
+# The document viewer and highlight.js (issue 702).
+VIEWER_JS = "DocumentViewer.js"
+#: One-time-code enrollment and the QR encoder (issue 754).
+TOTP_JS = "TotpEnrollment.js"
 
 #: Strings that are in a chunk only if the renderer is: two of markdown-it's rule
 #: names, DOMPurify's trusted-types policy name, and two config keys that both
@@ -231,6 +235,18 @@ class Bundle:
         """Which emitted files contain *marker*."""
         return sorted(name for name, text in self.files.items() if marker in text)
 
+    def static_closure(self, name):
+        """*name* and every chunk it imports statically, transitively: what a
+        browser fetches together with it, as opposed to on a later ``import()``."""
+        seen, pending = set(), [name]
+        while pending:
+            current = pending.pop()
+            if current in seen or current not in self.files:
+                continue
+            seen.add(current)
+            pending.extend(re.findall(r'(?:from|import)\s*"\./([^"]+\.js)"', self.files[current]))
+        return seen
+
 
 def _locked_bundle(node):
     """Build ``dist/`` if it is stale, then read it, all under the web lock.
@@ -348,16 +364,55 @@ def test_the_renderer_is_deferred_and_not_deleted(bundle):
     A renderer nobody imports would satisfy the assertion above perfectly. So the
     chunk has to exist, carry the whole renderer, and be named by the entry in a
     dynamic import — which is what makes it arrive when a view first renders one.
+
+    "Carry" is the chunk and what it imports statically: since issue 724 mermaid
+    shares DOMPurify, so the build gives DOMPurify a chunk of its own that the
+    renderer imports. Whatever else carries a marker must still be off the first
+    load.
     """
+    # Every chunk imports the entry's shared runtime; what the renderer adds is the rest.
+    first_load = bundle.static_closure(ENTRY_JS)
+    renderer = bundle.static_closure(RENDERER_JS) - first_load
     for marker in RENDERER_MARKERS:
+        carriers = set(bundle.carriers(marker))
+        assert carriers & renderer, (
+            f"{marker!r} is in {sorted(carriers)}, none of which the renderer's chunk loads"
+        )
+        assert not carriers & first_load, (
+            f"{marker!r} is in {sorted(carriers & first_load)}, which the first load fetches"
+        )
+    for marker in RENDERER_MARKERS[:2]:
         assert bundle.carriers(marker) == [RENDERER_JS], (
-            f"{marker!r} is in {bundle.carriers(marker)}, not in the renderer's "
-            f"own chunk alone"
+            f"markdown-it's {marker!r} is in {bundle.carriers(marker)}, not in the "
+            "renderer's own chunk alone"
         )
     assert f'import("./{RENDERER_JS}")' in bundle.files[ENTRY_JS], (
         f"nothing in the entry chunk fetches assets/{RENDERER_JS}, so the views "
         "that need the renderer will never get one"
     )
+
+
+def test_mermaid_arrives_only_with_a_chart(bundle):
+    """Issue 724: mermaid is several hundred KiB, and most documents hold no chart.
+
+    It is neither in the first load nor fetched with the document viewer; the
+    viewer names it in a dynamic import, which runs when a document holds a block.
+    """
+    core = "mermaid.core.js"
+    assert core in bundle.files, "the build emitted no mermaid chunk"
+    assert core not in bundle.static_closure(ENTRY_JS)
+    assert core not in bundle.static_closure(VIEWER_JS), (
+        "opening any document now downloads mermaid"
+    )
+    assert f'import("./{core}")' in bundle.files[VIEWER_JS]
+
+
+def test_the_page_loads_images_from_its_own_origin_only(bundle):
+    """Issue 724: mermaid fetches an image a chart names while drawing it, so the
+    built page carries a policy that refuses images from any other origin."""
+    policies = re.findall(
+        r'<meta http-equiv="Content-Security-Policy" content="([^"]+)"', bundle.index)
+    assert policies == ["img-src 'self' data: blob:"], policies
 
 
 def test_the_markdown_stylesheet_travels_with_the_chunk(bundle):
@@ -405,16 +460,24 @@ def test_the_terminal_chunk_is_still_split(bundle):
 def test_the_only_deliberate_splits_are_the_named_ones(bundle):
     """Every chunk is a round trip somebody has to wait for.
 
-    All three are argued for — the terminal saves 90 kB gzipped, the renderer 59
-    kB, and the sketch pad is a canvas editor that opens only when an operator
-    taps "mark up" on an image they already attached (issue 246) — and the vite
-    config says as much. A fourth that nobody named is either an accident or a
+    All five are argued for — the terminal saves 90 kB gzipped, the renderer 59
+    kB, the sketch pad is a canvas editor that opens only when an operator taps
+    "mark up" on an image they already attached (issue 246), and the document
+    viewer carries highlight.js for the one view that opens a document a run
+    offers (issue 702), and the one-time-code enrollment carries the QR encoder for
+    the one panel that enrolls a person for the host unlock (issue 754) — and the
+    vite config says as much. A sixth that nobody named is either an accident or a
     decision that was never written down, and both are worth a failing test.
     """
     entry = bundle.files[ENTRY_JS]
     deferred = sorted(set(re.findall(r'import\("(\./[^"]+)"\)', entry)))
-    assert deferred == [f"./{RENDERER_JS}", f"./{SKETCH_JS}", f"./{TERMINAL_JS}"], (
+    assert deferred == [f"./{VIEWER_JS}", f"./{RENDERER_JS}", f"./{SKETCH_JS}", f"./{TERMINAL_JS}",
+                        f"./{TOTP_JS}"], (
         f"the entry chunk defers {deferred}"
+    )
+    # Ratchet's condition on the dependency: highlight.js only in the viewer's chunk.
+    assert bundle.carriers("registerLanguage") == [VIEWER_JS], (
+        f"highlight.js is in {bundle.carriers('registerLanguage')}"
     )
 
 

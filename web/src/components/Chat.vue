@@ -123,6 +123,7 @@ import { assistantName } from '../ratchet.js'
 // Send Privately (issue 510). Static: too small to earn a chunk of its own, and
 // mounted only while open, so its text exists only then.
 import PrivateSend from './PrivateSend.vue'
+import AttachmentCards from './AttachmentCards.vue'
 // The optional sketch phase (issue 246, slice 2). Its own chunk, like the
 // renderer and the terminal: it is a canvas and three tools that most sends
 // never open, and the fleet view must not pay for it on first paint.
@@ -533,19 +534,24 @@ function uploadUrl(name, message) {
 }
 
 // An older connector's retry blip is served in its place so that positions do
-// not move under a polling pane; it is never drawn, internal or not.
-const served = computed(() => messages.value.filter((message) => !message.blip))
+// not move under a polling pane, and is not drawn, internal or not — unless this
+// pane drew its other half before the pair closed: then the recovery is drawn
+// too, or the pane reads as an outage until it reloads (issue 724).
+const served = computed(() => {
+  const drawn = new Set(messages.value.filter((message) => !message.blip).map((message) => message.id))
+  return messages.value.filter((message) => !message.blip || drawn.has(message.blip_of))
+})
 
 const presented = computed(() => {
-  let shown
+  let inScope
   if (props.view === 'session') {
-    shown = showInjected.value
+    inScope = showInjected.value
       ? served.value
       : served.value.filter((message) => message.kind === 'said')
   } else {
-    shown = served.value.filter((message) => inView(props.view, message))
+    inScope = served.value.filter((message) => inView(props.view, message))
   }
-  const rows = props.assistantHistory ? historyWithoutOutboundCopies(shown) : withoutOutboundCopies(shown)
+  const rows = props.assistantHistory ? historyWithoutOutboundCopies(inScope) : withoutOutboundCopies(inScope)
   return rows.map((message) => ({
     ...message,
     // A private send is drawn from `private`: its text is instructions for the agent.
@@ -564,6 +570,10 @@ function emptyWrapper(message) {
 
 const visible = computed(() => presented.value.filter((message) => !emptyWrapper(message)))
 const wrappers = computed(() => presented.value.filter(emptyWrapper))
+
+// `total` is what the server counted, blips included; only the undrawn ones
+// loaded here can be taken off it.
+const shown = computed(() => Math.max(0, total.value - (messages.value.length - served.value.length)))
 
 const hiddenCount = computed(
   () => served.value.length - served.value.filter((m) => m.kind === 'said').length,
@@ -765,6 +775,30 @@ function toggleDigest(message) {
   openDigests.value = next
 }
 
+// A message is served whole up to the server's prose ceiling (issue 724), so a
+// spec posted into the chat arrives with its opening. Past this many characters
+// it is drawn as its opening, cut at a line, with a control that shows the rest
+// in place: the page stays light to render and the reader keeps their place.
+const LONG_CHARS = 6000
+const openLong = ref(new Set())
+
+// A watch firing is drawn whole on its own line, so it never collapses.
+function isLong(message) {
+  return message.role !== 'monitor' && (message.text?.length || 0) > LONG_CHARS
+}
+
+function opening(message) {
+  if (!isLong(message) || openLong.value.has(message.id)) return message.text
+  const line = message.text.lastIndexOf('\n', LONG_CHARS)
+  return message.text.slice(0, line > LONG_CHARS / 2 ? line : LONG_CHARS)
+}
+
+function toggleLong(message) {
+  const next = new Set(openLong.value)
+  if (!next.delete(message.id)) next.add(message.id)
+  openLong.value = next
+}
+
 function stale(mine) {
   return disposed || mine !== generation
 }
@@ -905,7 +939,7 @@ function comparable(text) {
 function settlePending() {
   if (!pending.value.length) return
   const said = messages.value.filter(
-    (message) => message.role === 'user' && message.kind === 'said',
+    (message) => message.role === 'user' && message.kind === 'said' && !message.blip,
   )
   pending.value = pending.value.filter((item) => {
     const words = comparable(item.text)
@@ -1443,7 +1477,7 @@ watch(rendererLoaded, () => {
   if (following.value) stickToBottom()
 }, { flush: 'post' })
 
-defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => composerMode.value === 'send') })
+defineExpose({ total: shown, canLoadEarlier, loadEarlier, composerOpen: computed(() => composerMode.value === 'send') })
 </script>
 
 <template>
@@ -1455,9 +1489,9 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
           reading the transcript…
         </span>
         <span
-          v-else-if="total && !fill"
+          v-else-if="shown && !fill"
           class="text-body-small text-medium-emphasis"
-        >{{ total }} messages<template v-if="assistantHistory"> loaded</template><template v-else-if="spansSessions"> across {{ sessions.length }} sessions</template></span>
+        >{{ shown }} messages<template v-if="assistantHistory"> loaded</template><template v-else-if="spansSessions"> across {{ sessions.length }} sessions</template></span>
         <!-- The conversation view says what it leaves out and where the switch
              is; the transcript view says why the muted rows look the way they do. -->
         <span
@@ -1612,16 +1646,6 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
                what makes the second one safe. Both carry `said`, because the cap
                that keeps one turn from filling the pane is a property of a turn,
                not of how it was rendered. -->
-          <!-- Above the text, because what was dropped is above it: the END of a
-               turn is kept, since that is where an agent says what it did and
-               what it wants. Trimming the tail instead left the preamble and cut
-               the conclusion, which made a shortened report a useless one. -->
-          <p
-            v-if="message.truncated && !message.private"
-            class="text-body-small text-medium-emphasis mb-1"
-          >
-            … earlier part of this message trimmed — the terminal has all of it
-          </p>
           <button
             v-if="message.text && message.digest"
             type="button"
@@ -1635,7 +1659,7 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
             )"
             class="text-body-medium said plain"
             v-show="!message.digest || openDigests.has(message.id)"
-          >{{ message.text }}</p>
+          >{{ opening(message) }}</p>
           <!-- A watch firing: the condition it was armed on and the line that
                fired it, which the server has already dug out of the harness's
                injection markup and decoded (lmer_platform.transcripts). Its own
@@ -1648,10 +1672,25 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
           >{{ message.text }}</p>
           <Markdown
             v-else-if="message.text"
-            :text="message.text"
+            :text="opening(message)"
             :files="files"
             class="text-body-medium said"
           />
+          <button
+            v-if="isLong(message) && (!message.digest || openDigests.has(message.id))"
+            type="button"
+            class="long-toggle text-body-small"
+            :aria-expanded="openLong.has(message.id)"
+            @click="toggleLong(message)"
+          >{{ openLong.has(message.id) ? 'show less' : `show all ${message.text.length.toLocaleString('en-US')} characters` }}</button>
+          <!-- After the text, because what was dropped is after it: a message
+               keeps its beginning, the part a reader needs first (issue 724). -->
+          <p
+            v-if="message.truncated && !message.private"
+            class="text-body-small text-medium-emphasis mt-1 mb-1"
+          >
+            … the rest of this message was cut — the terminal has all of it
+          </p>
 
           <!-- What you attached, from the session's own store — the same image
                the bubble showed locally while the turn was in flight, now
@@ -1669,6 +1708,13 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
               >
             </template>
           </div>
+
+          <!-- What the message carried on the bus (issue 702): every speaker's,
+               openable in the document viewer. -->
+          <AttachmentCards
+            v-if="message.attachments?.length"
+            :attachments="message.attachments"
+          />
 
           <!-- Tools are collapsed to a line each: name, what it acted on, and
                whether it failed. A wall of JSON is what the terminal is for.
@@ -1952,7 +1998,13 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
                 ><span class="private-label">private</span></v-btn>
               </template>
             </v-tooltip>
-            <v-spacer />
+            <v-spacer v-if="!$slots['composer-status']" />
+            <!-- What the session's harness is doing, beside the send it is about to
+                 receive. A slot, so the pane that knows the session decides what goes
+                 here; the run view's composer has none. It takes the spacer's place. -->
+            <span v-if="$slots['composer-status']" class="composer-status">
+              <slot name="composer-status" />
+            </span>
             <v-btn
               :prepend-icon="mdiSend"
               :loading="sending"
@@ -1985,6 +2037,13 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
 }
 .digest-run {
   text-decoration: underline;
+}
+.long-toggle {
+  background: transparent;
+  border: 0;
+  padding: 6px 0;
+  color: rgb(var(--v-theme-primary));
+  cursor: pointer;
 }
 /* Wrap between the header's parts, never inside one: a run label beside the
    kind chip otherwise squeezes "lmer platform" onto two lines. */
@@ -2210,6 +2269,21 @@ defineExpose({ total, canLoadEarlier, loadEarlier, composerOpen: computed(() => 
   .private-button :deep(.v-btn__prepend) {
     margin-inline: 0;
   }
+}
+
+/* Takes the row's spare width (the spacer's job) and holds the chip to its end, beside
+   send. The basis is fixed, so the label never decides where the row wraps: a flex
+   container breaks lines by each item's basis, and a basis taken from the label
+   would flip the row between one line and two, moving the input, whenever the label
+   changed. Within its line the chip grows into what is left and truncates when that is
+   short of its label. It does not shrink below the basis, which is room for the icon
+   and a time such as "12m 06s", the part of the label that must not be cut. */
+.composer-status {
+  display: flex;
+  flex: 1 0 5.5rem;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
 }
 
 .composer-drop {

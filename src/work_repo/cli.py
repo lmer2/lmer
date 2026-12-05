@@ -33,6 +33,7 @@ from .git_ops import (
     published_file,
     push_napkin_if_separate,
     report_uncommitted_work_items,
+    run_dir_link,
     run_dir_push_status,
     run_git_command,
     stageable_paths,
@@ -1359,7 +1360,7 @@ def _advise_unpushed_phase_end(rdir: Path, old_phase: str, new_phase: str) -> No
             f"run `work commit` so the step's deliverable is pushed and "
             f"linkable before starting '{new_phase}'"
         )
-        url = web_url_for(rdir)
+        url = run_dir_link(rdir, web_url_for)
         if url:
             print(f"   Run dir: {url}")
     except Exception:
@@ -2787,7 +2788,7 @@ def cmd_resume(as_json: bool = False, session: str | None = None) -> int:
             seed=os.environ.get("LMER_START_PROMPT") or None,
             # Web (tree) URL of the run dir (issue #104) — fail-soft None
             # keeps the brief byte-identical when no URL is derivable.
-            run_dir_url=web_url_for(rdir),
+            run_dir_url=run_dir_link(rdir, web_url_for),
             dir_name=rdir.name,
         ))
     return 0
@@ -4560,7 +4561,7 @@ def cmd_session_start(session: str | None = None) -> int:
             decision,
             seed=os.environ.get("LMER_START_PROMPT") or None,
             answered=answered,
-            run_dir_url=web_url_for(rdir),
+            run_dir_url=run_dir_link(rdir, web_url_for),
             dir_name=rdir.name,
         ))
     except Exception as exc:  # never break a session (spec §6)

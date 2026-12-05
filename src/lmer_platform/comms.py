@@ -595,12 +595,17 @@ class CommsHub:
         """Whether *session_id*'s supervisor keeps a bus (``/healthz`` carries
         ``comms``). Memoized per session; a ``False`` is re-probed every
         reconcile because the answer only turns true once."""
-        cached = self._supports.get(session_id)
-        if cached is True:
+        return self.bus_state(session_id) is True
+
+    def bus_state(self, session_id: str) -> Optional[bool]:
+        """:meth:`supports`, keeping apart the two ways of not being sure:
+        ``False`` when ``/healthz`` answered without ``comms`` (no bus), ``None``
+        when it did not answer at all (unknown)."""
+        if self._supports.get(session_id) is True:
             return True
         health = session_io.quiet_health(session_id)
         if health is None:
-            return False
+            return None
         supported = isinstance(health.get("comms"), dict)
         if supported:
             self._supports[session_id] = True
@@ -737,6 +742,8 @@ class CommsHub:
         meta: Optional[dict] = None,
         before_send: Optional[Callable] = None,
         authority: Optional[str] = None,
+        grant: Optional[Iterable[str]] = None,
+        scope: Optional[Iterable[str]] = None,
     ) -> dict:
         """Post one record on *session_id*'s bus and journal it at once.
 
@@ -757,6 +764,10 @@ class CommsHub:
         }
         if authority is not None:
             body["authority"] = authority
+        if grant is not None:
+            body["grant"] = list(grant)
+        if scope is not None:
+            body["scope"] = list(scope)
         # Hashed before the wire, like `session_io.send_input`: the durable
         # record of the attempt (#197, spec §5.2) is what answers "did my
         # message reach the session?", and the chat composer, `lmer-ctl send`

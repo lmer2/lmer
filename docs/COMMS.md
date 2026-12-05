@@ -105,7 +105,7 @@ line in the log and the same object on the wire.
 | `options` | [str] | Questions only. At most 12, each at most 200 characters. A hint, not a menu. |
 | `attachments` | [obj] | `{"name", "bytes", "media_type", "path"}` — references into the session's upload store. |
 | `local_only` | bool? | Supervisor-only routing field, absent by default. Terminal candidates carry `true`: retained locally and omitted from every HTTP bus read, including replay (§5). Callers cannot set it through `POST /messages`. |
-| `meta` | obj | Rendering and lifecycle status, never message routing. The supervisor sets `delivered` (`cli` or `pty`) on an accepted answer, `late: true` and `answered_by` on a late one, `option` on an answer that named its choice by index (§6), `session_origin` on a session's own record posted for it, `off_thread` on a question it keeps off the chat threads and on every answer or close to one (§6), and `authority` on an assistant record the daemon stamped with its delegated level (§4). Every key in that list is reserved: a caller's own copy of one is dropped rather than stored. The platform daemon stamps `credential` (`operator` or `connector`) on a record it posts through its API with that credential and drops a caller's own copy; a session's post cannot carry it onto a human channel, because the supervisor refuses a session post on any channel but `agent`. Any other key is kept as sent, `fidelity: "reconstructed"` from the terminal tracker included, `operator_only: true` on a question the agent asked with `lmer-signal ask --operator-only` (§6), and `poster` on a record a Slack or Matrix connector relayed: `human`, `bot`, or the `thread_posts` origin (`session` for another lmer run, `platform` for the daemon's post button). Only a connector can post on its channel, so `work decisions` reads a thread post as a human's only with `poster: human` (#674). |
+| `meta` | obj | Rendering and lifecycle status, never message routing. The supervisor sets `delivered` (`cli` or `pty`) on an accepted answer, `late: true` and `answered_by` on a late one, `option` on an answer that named its choice by index (§6), `session_origin` on a session's own record posted for it, `off_thread` on a question it keeps off the chat threads and on every answer or close to one (§6), and `authority` on an assistant record the daemon's grant stamped (its scopes, such as `steer` or `answer+confirm`, or `none`; §4). Every key in that list is reserved: a caller's own copy of one is dropped rather than stored. The platform daemon stamps `credential` (`operator` or `connector`) on a record it posts through its API with that credential and drops a caller's own copy; a session's post cannot carry it onto a human channel, because the supervisor refuses a session post on any channel but `agent`. Any other key is kept as sent, `fidelity: "reconstructed"` from the terminal tracker included, `operator_only: true` on a question the agent asked with `lmer-signal ask --operator-only` (§6), `question_scope` on a question the agent asked with `lmer-signal ask --kind` (one of the five scopes, refused otherwise, and dropped from any other sender's record or kind; §6), and `poster` on a record a Slack or Matrix connector relayed: `human`, `bot`, or the `thread_posts` origin (`session` for another lmer run, `platform` for the daemon's post button). Only a connector can post on its channel, so `work decisions` reads a thread post as a human's only with `poster: human` (#674). |
 
 ### Kinds
 
@@ -334,7 +334,7 @@ traffic. It reads no file a container wrote.
 | `POST /api/comms/ack {connector?, cursor}` | a platform-side client's position |
 | `GET /api/comms/connectors` | acked positions and the minted connector credentials (names and channels, never values) |
 | `GET /api/comms/questions?open=<bool>` | the question fold across every journaled session |
-| `POST /api/sessions/{id}/ask/{qid}/answer {answer?, option?}` | the older answer route; one of the two is required and they may not both be given (§6); on a session with a bus it posts an `answer` (a late one is a `409`) against the bus question that *is* this ask-directory entry, and answers by file when the bus holds none (§10). `qid` is the entry's number (`000003`): bus ids carry the container's `LMER_SESSION_ID`, not the platform's `s-…` session id, so a full bus id is answered through `POST …/comms` with `in_reply_to`, which is where `lmer-ctl answer` sends one (and exits non-zero on `accepted_as: late`, as it does on this route's `409`) |
+| `POST /api/sessions/{id}/ask/{qid}/answer {answer?, option?}` | the older answer route; one of the two is required and they may not both be given (§6); on a session with a bus it posts an `answer` (a late one is a `409`) against the bus question that *is* this ask-directory entry, and answers by file when the bus holds none (§10). The assistant is refused the file: a `409` while the question is not on the bus yet, or while a reachable session's health does not say whether it keeps a bus (retry, or answer on the bus by id). A session the host does not know is a `404`. One that has exited or has no control plane is a `422`: relay the question to the operator. On a session known to keep no bus, the daemon checks the grant itself, once the question is known to be open: `answer` and `confirm`, or a `400` (#603). `qid` is the entry's number (`000003`): bus ids carry the container's `LMER_SESSION_ID`, not the platform's `s-…` session id, so a full bus id is answered through `POST …/comms` with `in_reply_to`, which is where `lmer-ctl answer` sends one (and exits non-zero on `accepted_as: late`, as it does on this route's `409`) |
 | `POST /api/sessions/{id}/input` (submitted prose) | deprecated for one release: converted to a bus `message` (or `command`), answers `deprecated: true` |
 
 **Source is stamped from the caller's credential**, never from the body:
@@ -396,11 +396,19 @@ one submitted turn, through the same locked submit path `/input` uses:
 The tag is `[<channel>]` or `[<channel> · <author>]`; `uber-lmer` renders as
 the configured assistant name, `Ratchet` by default (`LMER_PLATFORM_ASSISTANT_NAME`).
 Sessions started before a rename still show `[uber lmer]`. An assistant record
-the daemon stamped carries its delegated level after the name, as in
-`[Ratchet · authority=approvals]` (issue #594, `docs/PROJECTS.md`). Only the
-stamp counts: the daemon sends it in a body field of `POST /messages` that only
-the control-token holder may set, and a caller's own `meta.authority` is dropped.
-An unstamped assistant tag, from an older daemon or image, carries no authority.
+the daemon stamped carries its scopes after the name. Examples are
+`[Ratchet · authority=steer]`, `[Ratchet · authority=answer+confirm]`, and
+`[Ratchet · authority=none]` for a message that declares no scope (#594 and
+#603, `docs/PROJECTS.md`). Only the stamp counts. The daemon sends `grant` (the
+session's scopes) and `scope` (what a message declares) as body fields of
+`POST /messages` that only the control-token holder may set. The bus stamps a
+message with its declared scopes and refuses one that is not granted. It
+stamps an answer with its question's kind and refuses it when the kind is not
+granted (§6). A caller's own `meta.authority` is dropped. The daemon also sends
+the #594 `authority` level for an image that predates scopes. A bus that knows
+scopes ignores that level when a grant is present, and stamps `none` when the
+level arrives alone from an older daemon. An unstamped assistant tag carries
+no authority.
 Because the tag always takes column one, a message starting with
 `!`, `#` or `/` can no longer reach the harness's first-column command
 escapes: **the tag is the defusal**. A `command` is relayed untagged so the
@@ -762,6 +770,67 @@ question is answered on Slack or the platform. This is how a worker keeps a gate
 operator (issues #594 and #518). `lmer-signal list` marks such a question
 `(operator-only)`.
 
+**Once the operator has saved grants** ([People and grants](PEOPLE-AND-GRANTS.md)),
+both connectors ask the daemon about each human post in a connected thread:
+
+- **Operator-only answers.** On Slack and Matrix alike, only a person holding
+  `operator` for that place can answer an operator-only question.
+  `LMER_MATRIX_OPERATOR_USERS` is ignored.
+- **Stamps.** A post is relayed with the person's stamp,
+  `[slack · robin · authority=converse]`, which the worker reads like the
+  assistant's.
+- **People without a grant.** A post from someone without a grant there is not
+  relayed. The exception is a connection the operator made with
+  `lmer-ctl threads connect --open` (`"open": true` on
+  `POST /api/sessions/{id}/threads`, operator credential only), which relays it
+  stamped `authority=none`.
+- **Ordinary questions.** Only a post from someone holding `answer` binds as the
+  answer to an ordinary question. A question asked with `--kind` needs the
+  person scope that carries that kind (`steer`, `lifecycle`, or `answer` for
+  `answer` and `confirm`). A reply that reads as the answer from someone without
+  that scope goes in as a message, and the thread is told once per question
+  which scope answering it needs, on Slack and Matrix alike.
+- **The daemon's view.** The connectors ask `POST /api/access/poster` with this
+  host's secret.
+- **Unreachable daemon.** A post the daemon cannot answer about is held and
+  tried again no sooner than a pause that grows from one second to thirty while
+  the hold lasts: on Slack at the poll after it, on Matrix at the first sync
+  that returns after it, which in a quiet room can be up to the sync's 25 s
+  long poll. It is never relayed without its stamp, and its files are not
+  downloaded until it is. Matrix keeps syncing during a hold and queues the
+  thread's new posts behind the held ones in its connector state, so a busy room
+  cannot push them out of a sync's timeline. That queue has no cap: a hold that
+  lasts very long in a busy thread grows the connector's checkpoint, and nothing
+  is dropped to bound it. A hold longer than five minutes is logged as a
+  warning.
+- **Before the first grant** the connectors read that from the platform's own
+  state and ask the daemon nothing: a stopped daemon holds no post.
+- **A run launched from a shell** (`lmer <permalink>`, whose connector has no
+  platform session) is not under grants, by the operator's decision (#754):
+  its connector asks the daemon nothing and relays every human post unstamped,
+  as before, and on Matrix `LMER_MATRIX_OPERATOR_USERS` still decides
+  operator-only answers. Anyone in the channel reaches such a run, whatever
+  their grants.
+
+**An assistant's answer needs the scope its question names.** `lmer-signal ask
+--kind <scope>` stores `meta.question_scope` on the question. Only the agent's
+own question keeps it. With the assistant's answer the daemon sends the
+session's grant, and the bus accepts the answer only when the question's kind
+is in it. The answer is then stamped `authority=<kind>`. A question asked with
+no kind needs both `answer` and `confirm`, and an answer to it is stamped
+`authority=answer+confirm`. Otherwise the bus refuses the answer with a 400
+naming the missing scope, and the question stays open for a human. The same
+check refuses an `uber-lmer` close of the question, and an `uber-lmer` message
+whose `in_reply_to` names it while it is open (an operator-only question
+refuses that reply whatever the grant). The daemon sends the grant with an
+`uber-lmer` close too, and an accepted close is stamped like an answer. An
+`uber-lmer` answer or close that carries no grant, such as one lifted from the
+ask directory or sent by an older daemon, is held to an empty grant. A refusal
+on a question already answered or closed says so instead. An answer cannot
+declare a scope of its own. Humans' answers are not checked and carry
+no stamp. `lmer-signal list` shows a question's kind as `(kind: steer)`
+(#603).
+
 The doors that accept an index: `POST /messages` on the bus,
 `POST /api/sessions/{id}/ask/{qid}/answer` and `POST /api/sessions/{id}/comms`
 on the platform, `lmer-ctl answer --option N`, and an ask-directory
@@ -854,13 +923,21 @@ lmer-signal ask "<question>" [--option T]... [--timeout S] [--interval S] [--no-
 lmer-signal wait <id> [--timeout S]                 resume a wait
 lmer-signal close <id> [--reason T]                 stop waiting
 lmer-signal list [--open] [--json] [--since SEQ]    the conversation so far
+lmer-signal offer <path>... [--as NAME] | --list    show documents in the run's strip
+lmer-signal withdraw <name>...                      take documents off the strip
 ```
 
 Text may be given positionally, with `--message-file PATH`, or with
 `--stdin` / `-` (prefer the last two for anything with backticks, `$` or
 quotes). `--attach PATH` (repeatable, on `note`/`post`/`ask`) copies a file
 into the session's upload store (`LMER_UPLOADS_DIR`) and references it on the
-record; without a store it is refused.
+record; without a store it is refused. The record's attachments are drawn as cards under
+the message in the chat pane, for every speaker, and open in the document viewer.
+
+`offer` and `withdraw` do not post anything. They copy files into, and remove
+them from, `documents/` in the session's upload store, which the platform shows
+as a strip at the top of the run's view. [RUN-DOCUMENTS.md](RUN-DOCUMENTS.md)
+has the layout, the limits and the safety rules.
 
 The command talks to the supervisor at `http://127.0.0.1:$LMER_FASTAPI_PORT`
 with `LMER_FASTAPI_TOKEN`, both inherited from the supervisor; a standalone
@@ -1010,17 +1087,18 @@ is never blindly replayed. The connector runs until stopped:
   and records from its own channel, and posts the rest (a question with numbered options,
   an answer from another channel with who gave it, milestones with a
   glyph, other channels' messages tagged `💬 [<channel> · <author>] …`; what the
-  session says itself carries its speaker tag, below), and acks its
+  session says itself carries a "Sent by" line under it, below), and acks its
   position under a per-thread subscriber name (`slack:<hash>` / `matrix:<hash>`).
   Every posted text, Slack's and matrix's alike, goes through the shared
   value-and-shape credential scrub *before* it is clipped, so options display
   redacted; the bus record stays raw, and replying by number still routes to the
   original option. `post_thread` and `open_thread` scrub the same way on both
   transports. Direct messages to a person are not scrubbed (tracked separately);
-- **inbound**: Slack polls `conversations.replies` every
+- **inbound**: Slack reads the thread with `conversations.replies` every
   `LMER_SLACK_POLL_SECONDS` (default 3) while the thread is active, slowing to
-  `LMER_SLACK_IDLE_POLL_SECONDS` (default 30) when it is quiet (see "The
-  `conversations.replies` budget" below); matrix `/sync`s with a filter on the
+  `LMER_SLACK_IDLE_POLL_SECONDS` (default 30) when it is quiet, or at once when
+  the daemon's Socket Mode connection pushes a reply in a channel that pushes
+  (see "The `conversations.replies` budget" below); matrix `/sync`s with a filter on the
   one room. Each new human message — and each post another run or the platform
   made, below — becomes `POST /messages` with `source
   {channel, author, ref}` — the Slack display name (from `users.info`) or the
@@ -1178,9 +1256,10 @@ panel. Notes from connectors older than this rule carry no `connector_state`;
 on read, such a failing note whose recovery on the same channel and direction
 came within 60 seconds is served with `blip: true` along with that recovery,
 and the pane does not draw either. They stay in place, so positions a live pane
-polls by never move, and a note a pane drew before its recovery arrived stays
-drawn until the pane reloads. The journal keeps both. Stamped notes are never
-blips.
+polls by never move. Each carries `blip_of`, the id of the other half: a pane
+that drew the retry note before its recovery arrived draws the recovery too,
+and a pane that re-reads the pair withdraws both. The journal keeps both.
+Stamped notes are never blips.
 
 **Limits stated plainly.** The matrix connector speaks the client-server API
 as a bot account. It handles an end-to-end encrypted room only when it acts as
@@ -1201,37 +1280,142 @@ bridge's scrub and, in an encrypted room, the bridge's device.
 
 Slack rate-limits each method per app and workspace, so everything holding the
 one bot token draws on one `conversations.replies` budget. Slack documents the
-method as Tier 3, about 50 calls a minute, for internal apps. The callers:
+method as Tier 3, about 50 calls a minute, for internal apps. (A commercially
+distributed app outside the Marketplace gets far less; lmer assumes an internal
+app.)
 
-| Caller | Process | Rate | On a 429 |
-|---|---|---|---|
-| Each live Slack connector | its own | one call every `LMER_SLACK_POLL_SECONDS` (3 s) while the thread is active, up to 20 a minute | sleeps `Retry-After`, up to 3 retries |
-| `lmer-signal read` / `lmer-ctl thread read`, and resolving a link to post or open | the servicer: the daemon, or a host `lmer` | one call per page of the thread, per read | sleeps `Retry-After`, up to 3 retries |
-| A launch's held-thread check (below) | the daemon | one call per attempt, for the thread's first message only | the check refuses at once; `POST /api/sessions` answers 503 `thread_check_rate_limited` with `Retry-After` and `lmer-ctl spawn` resends, up to 4 attempts within 30 s |
-| A live connect | the daemon | one call per page | no retry; connects with the link as given |
-| `receipt`, recovering a connector's uncertain post ([CONNECTOR-RECOVERY.md](CONNECTOR-RECOVERY.md)) | the daemon | one whole-thread read per recovery | no retry |
-| `lmer-slack history`, `poll` and `watch` | the caller's | one call per read; `poll` and `watch` repeat every `--interval` (5 s) | sleeps `Retry-After`, up to 3 retries |
+**The host budget (#687).** Every process on a host that reads a Slack thread
+with the bot token takes its turn from one record per token, a file under
+`~/.lmer/slack-sessions/budget/` named by a hash of the token, never the token
+itself. The daemon, every connector it runs and a host `lmer` with no daemon
+all share it. At most `LMER_SLACK_REPLIES_BUDGET` calls (default 40) are made
+in any 60 s window, counting each 429 retry, since Slack counts those too.
+While the record cannot be locked or written (a read-only or full state
+directory, say), the cap lapses rather than stopping thread reads: calls go
+out uncapped, Slack's own 429 handling still applies, and each process logs
+`slack_budget_unavailable` once, then `slack_budget_recovered` when the record
+works again. A record that cannot be read, or is in any unexpected shape,
+reads as empty and is replaced by the next call; each process logs
+`slack_budget_unreadable` the first time. Two kinds of caller draw on it:
 
-Mention ingress uses `conversations.history`, not this method.
+- **background**: a connector's poll. It leaves `LMER_SLACK_REPLIES_RESERVE`
+  calls (default 10) of every minute unspent and waits for its turn rather than
+  failing, so a busy minute makes its thread slower, never broken.
+- **foreground**: a caller somebody is waiting on — a thread read, a launch's
+  held-thread check, a live connect, a connector recovery, `lmer-slack`. It may
+  spend the whole budget. It waits up to 5 s for a turn; past that it gets the
+  same `ratelimited` error a Slack 429 gives, with the seconds until a call is
+  due as its `Retry-After`, and handles it as it handles Slack's.
 
-Three connectors on active threads reach Slack's figure on their own. Their
-retries are silent, so the limit can be real while nobody is reading by hand,
-and a one-shot caller is the one that sees the 429. A connector therefore slows
-down once its thread has been quiet for two minutes. It doubles its interval
-on each poll that finds nothing, up to `LMER_SLACK_IDLE_POLL_SECONDS` (30 s).
-It returns to the fast interval once a poll finds a new message, or once the
-connector posts into the thread itself. A wait already under way is not cut
-short, so after a quiet spell the first reply can take up to the idle interval
-to arrive. A setting at or below `LMER_SLACK_POLL_SECONDS` turns this off.
-Either interval is at most 300 s. One shared poll per bot token instead of one
-per connector is #687.
+The callers:
 
-A launch refused because Slack would not answer says how much of the budget
-this daemon is spending. It gives the `conversations.replies` calls made from
-the daemon's own process in the last 60 s, measured, and the number of live
-Slack connectors it runs with their configured interval, which is configured
-rather than measured, since each polls from a process of its own. A host `lmer`
-on the same token appears in neither figure.
+| Caller | Process | Kind | Rate | On a 429 |
+|---|---|---|---|---|
+| Each live Slack connector | its own | background | while its channel pushes: when a reply is pushed, and once every 60 s; otherwise one call every `LMER_SLACK_POLL_SECONDS` (3 s) while the thread is active, slowing to `LMER_SLACK_IDLE_POLL_SECONDS` (30 s) | sleeps `Retry-After`, up to 3 retries |
+| `lmer-signal read` / `lmer-ctl thread read`, and resolving a link to post or open | the servicer: the daemon, or a host `lmer` | foreground | one call per page of the thread, per read | sleeps `Retry-After`, up to 3 retries |
+| A launch's held-thread check (below) | the daemon | foreground | one call per attempt, for the thread's first message only | the check refuses at once; `POST /api/sessions` answers 503 `thread_check_rate_limited` with `Retry-After` and `lmer-ctl spawn` resends, up to 4 attempts within 30 s |
+| A live connect | the daemon | foreground | one call per page | no retry; connects with the link as given |
+| `receipt`, recovering a connector's uncertain post ([CONNECTOR-RECOVERY.md](CONNECTOR-RECOVERY.md)) | the daemon | foreground | one whole-thread read per recovery | no retry |
+| `lmer-slack history`, `poll` and `watch` | the caller's | foreground | one call per read; `poll` and `watch` repeat every `--interval` (5 s) | sleeps `Retry-After`, up to 3 retries |
+
+Mention ingress uses `conversations.history`, not this method, and does not
+draw on the budget.
+
+**More than one host on a token.** The record is per host: two hosts on one bot
+token each allow themselves `LMER_SLACK_REPLIES_BUDGET`, and 40 + 40 is above
+Slack's figure. With N hosts on one token, set `LMER_SLACK_REPLIES_BUDGET` on
+each to about 40 / N — 20 for two hosts — and `LMER_SLACK_REPLIES_RESERVE` to
+about 10 / N, or the reserve leaves each host's connectors little of it. While
+their channels push, the calls actually made stay far below either figure.
+
+**Push: reading when a reply arrives.** Once the Slack app is subscribed to the
+bot events `message.channels` and `message.groups`
+([PLATFORM-QUICKSTART.md](PLATFORM-QUICKSTART.md#slack-app-requirements)),
+Slack sends the daemon's Socket Mode connection every message in a channel the
+bot is in. For a reply in a thread a Slack connector holds, the daemon writes
+the reply's `ts` into that connector's directory as a hint. The connectors of a
+host `lmer` and of the platform container share these directories through
+`~/.lmer`, across PID namespaces, so "holds" means the directory's `owner.json`
+names a Slack thread; a connector releasing its thread removes it. A crashed
+connector leaves its `owner.json` behind, and nothing checks the PID in it, so
+its directory keeps taking hints and nudges until the thread is taken again;
+what piled up there costs the next connector on that thread one read. For every
+channel it hears a thread reply in, connector or not, the daemon also keeps the
+time of the last one, in `push/<token hash>/channel-<id>.event.json`: that is
+how a channel is known to push. It keeps nothing else: no text, nothing in the
+assistant's inbox, and no log line per message. The one exception is an error
+handling the event (its acknowledgement to Slack failing, say): that event gets
+the usual `assistant_ingress_dropped` line, which records its `ts` and sender
+id, never its text. A mention still arrives as its own `app_mention`. The connector reads the hint twice a second
+and makes one `conversations.replies` call from its own cursor when a hinted
+reply is past that cursor, is not its own post and has not already prompted a
+read (a reply deleted after its event never shows up, and is read for once,
+not forever). A failed hint write is logged and costs that thread latency
+only; it never stops mention ingress. A hint record in a shape the connector
+does not expect reads as empty, and an error while waiting on it puts the
+connector back on its polling interval with a `slack_push_wait_failed` line. The hint carries no content
+and the cursor still decides what is new, so a lost or repeated hint costs
+latency, never a message or a duplicate.
+
+Nothing is configured to turn push on. The daemon cannot see the app's
+subscriptions, and public and private channels are subscribed separately, so
+each channel decides for itself from what actually arrives:
+
+- A channel **pushes** once a thread reply in it has arrived over the daemon's
+  current Socket Mode connection. The daemon refreshes a heartbeat under
+  `~/.lmer/slack-sessions/push/<token hash>/` every 5 s while connected.
+- Until then — with the app unchanged, with no daemon, or with the daemon's
+  Slack ingress off — a connector polls exactly as described above.
+- While a channel pushes, its connectors read Slack only when a reply is
+  pushed, plus once every 60 s as a safety net. A reply in a quiet thread
+  reaches its session within about 3 s.
+- When a read finds a human reply more than 10 s old that no event announced
+  (by its Slack `ts` against this host's clock, so a host clock far off moves
+  only how soon this fires), the connector logs `slack_push_missed` and the whole channel goes back to
+  polling until a later pushed reply arrives. A second Socket Mode consumer on
+  the same app, such as a legacy `lmer-slack-listener`, splits the events and
+  shows up this way.
+- A connector that has just started does not count replies from before its
+  start as missed: nobody held the thread to be hinted then.
+- The first pushed reply after a miss re-arms its channel at once.
+- When the heartbeat is more than 15 s old, or the daemon has stopped, every
+  channel goes back to polling. The heartbeat's age is the only test of the
+  daemon, never its PID, for the same reason as above. A heartbeat stamped
+  more than 15 s in the future counts as stale too: clock skew within that is
+  tolerated, a clock stepped back is not.
+- Socket Mode has no replay. On every connect, the daemon's start included, the
+  daemon writes a nudge into the directory of every Slack connector holding a
+  thread, and each reads its thread once at once, so replies sent while the
+  connection was down arrive without waiting for a poll. A new Socket Mode
+  session counts as a connect even when Slack refreshes the connection with no
+  visible gap.
+
+Without push the honest limit is the budget: ten threads all active share 30
+background calls a minute, about one read every 20 s each.
+
+**Without push, quiet threads poll less.** Three connectors on active threads
+reach Slack's figure on their own. A connector therefore slows down once its
+thread has been quiet for two minutes. It doubles its interval on each poll
+that finds nothing, up to `LMER_SLACK_IDLE_POLL_SECONDS` (30 s). It returns to
+the fast interval once a poll finds a new message, or once the connector posts
+into the thread itself. A wait already under way is not cut short, so after a
+quiet spell the first reply can take up to the idle interval to arrive. A
+setting at or below `LMER_SLACK_POLL_SECONDS` turns this off. Either interval
+is at most 300 s.
+
+**What a refusal reports.** A launch refused because Slack would not answer
+says how much of the budget is being spent. It gives three figures: the
+`conversations.replies` calls the daemon's own process made in the last 60 s,
+measured; the number of live Slack connectors it runs with their configured
+interval; and the calls every process on this host drew from the token's
+record in the last 60 s, foreground and background, measured, against
+`LMER_SLACK_REPLIES_BUDGET`. Another host on the same token is in none of them.
+
+**Matrix is unaffected.** Each matrix connector holds one long-poll `/sync`
+filtered to its room, which the homeserver keeps open for up to 25 s, and
+homeserver rate limits apply to sending, not to `/sync`. There is no
+per-method allowance shared across rooms to run out of, so matrix keeps one
+sync per connector.
 
 ### Posts from other runs, and from the platform
 
@@ -1317,59 +1501,91 @@ because the alternative is that this failure looks exactly like the one it
 replaced (nothing, anywhere), and a single line per connector would be spent on
 the first benign expiry and silent about a stamp that broke an hour later.
 
-### Who is speaking: the speaker tag
+### Who is speaking: the "Sent by" line
 
 Several sessions can share one thread through one Slack app or one matrix bot
 account, so the app's name says nothing about which session wrote a post
-(#574). Every post a session makes into a thread therefore starts with one
-**speaker tag**:
+(#574). Sessions on different machines can share a thread too, and two of them
+can have the same run slug. Every post a session makes into a thread therefore
+ends with one muted **"Sent by" line**, under the text and kept apart from it
+(#626):
 
-| speaker | tag |
+| speaker | line |
 |---|---|
-| a run | `[<run title>]`, else `[<run slug>]`, else `[lmer session <id>]` |
-| Ratchet | `[Ratchet · <project>]`, or `[Ratchet]` when the daemon runs no projects; the configured name (`LMER_PLATFORM_ASSISTANT_NAME`) replaces `Ratchet` |
+| a run | `Sent by <run> · <taskdef> · <project> · <host>/<sid>` |
+| Ratchet | `Sent by Ratchet · <project> · <host>`; the configured name (`LMER_PLATFORM_ASSISTANT_NAME`) replaces `Ratchet`, and a daemon running no projects leaves the project out |
+| a shell `lmer chat` | `Sent by lmer session <id> · <host>`, or `lmer <task> · <host>` |
+| the platform's own post | `Sent by <assistant · project, or the operator> · <host>`; a stall notice reads `Sent by lmer platform · <host>` |
 
-For a platform session it is the same tag on every path into a thread: a
-connected thread's mirror of the session's own records (`❓ [run] question`,
-`🏁 [run] milestone`, `[run] message`), `lmer-signal post --thread`,
-`lmer-ctl thread post`, and the project Ratchet's reply to a conversation
-request. The attach and detach notices name
-the session too: `🔗 lmer is listening in this thread as [run].` A connector
-posts the untagged notice only while its supervisor has not yet said which
-session it serves. On both transports, an attachment that is withheld is
-reported in a note of its own, which is tagged too (`[run] 📎 report.txt
-withheld: …`), and so is the notice for an inbound post the bus refused
-(`[run] This message didn't reach the session: …`); an uploaded file carries
-the poster stamp, not a tag.
+- **run** is the run's title, else its slug, else `lmer session <id>`.
+- **taskdef** is left out when the name shown is the taskdef or starts with it followed by `-`, as `develop-issue-12` does.
+- **project** is the platform project the session lives in. A run outside any platform project has no project part: the line never names the repository host or path, since the thread may be in another company's workspace.
+- **host** is `LMER_HOST`, else the first DNS label of the daemon's hostname (docs/LMER-CLI.md).
+- **sid** is the last four characters of the platform session id, which is what the run page shows. It is left out when the name already holds the whole id (`lmer session <id>`).
 
-Only what the session itself said is tagged: its agent records and, for
+A part that is not known is left out, never guessed. Example:
+
+```
+🏁 Pushed MR !512: login timeout fix, gate green.
+Sent by auth fix · develop · Alpha · box1/2985
+```
+
+On Slack the text goes in `section` blocks and the line in a `context` block,
+which Slack shows small and grey. The sections set `expand`, so Slack shows them
+in full instead of behind "see more" (#748). The plain `text` that
+notifications and history readers get ends with the same line. A text over a
+section's 3000 characters is split at line ends, or inside a line where no link, entity or
+backtick run is cut. A code fence split in two is closed and reopened. On matrix
+the plain `body` ends with the line. A `formatted_body` (`org.matrix.custom.html`)
+shows it in `<sub>` with Element's muted grey, after the escaped text; a post
+whose content would pass 40000 bytes with it is sent plain only, so a homeserver
+does not refuse it. The text itself is never read as HTML.
+
+The line counts toward the post's length cap: a mirrored post is cut so that
+text and line together fit 3500 characters on Slack and 3000 on matrix, before
+the pair is committed, so a retry re-sends what was committed.
+
+It is the same line on every path into a thread:
+
+- a connected thread's mirror of the session's own records (questions,
+  milestones and messages);
+- `lmer-signal post --thread`;
+- `lmer-ctl thread post`;
+- the project Ratchet's reply to a conversation request;
+- the attach and detach notices;
+- the note reporting a withheld attachment, signed as the record it belongs to;
+- the notice for an inbound post the bus refused.
+
+A connector posts its notices without the line only while its supervisor has
+not yet said which session it serves. An uploaded file carries the poster
+stamp, not a line.
+
+Only what the session itself said is signed: its agent records and, for
 Ratchet, the records its supervisor marks `meta.session_origin`. Ratchet also
 writes onto a worker's bus (channel `uber-lmer`, through the platform), and in
-the worker's thread that still reads `💬 [Ratchet] …`, never as the worker.
+the worker's thread that still reads `💬 [Ratchet] …`, with no line naming the
+worker.
 
-A shell `lmer chat` has no platform run, so its connector tags the mirror
-`[lmer session <id>]` while its `lmer-signal post --thread` keeps the label the
-CLI gives it (`lmer <task>`, or `lmer session <--session>`).
-
-The tag is resolved host-side from platform state
+The line is resolved host-side from platform state
 (`lmer_platform.session_threads.speaker_label`) and re-read at most once a
 minute, because a run is usually titled after its connector starts. It is looked
 up by the platform's session id, which the daemon gives each connector it starts
-(`LMER_CHAT_PLATFORM_SESSION`); the supervisor reports only the container's own
+(`LMER_CHAT_PLATFORM_SESSION`). The supervisor reports only the container's own
 session id, which the registry does not know. A shell `lmer chat` connector has
-no platform id and looks up its supervisor's. A re-read
-that cannot identify the session keeps the tag the connector already has: a
-rotated Ratchet's registry entry is gone before its last posts are. A send that
-failed and is retried re-sends the text it first committed to rather than a new
-rendering, since delivery refuses changed content (CONNECTOR-RECOVERY.md). On
-Slack the tag is HTML-escaped on every path, so a title cannot ping; matrix
-carries it as plain text, because a bot account has one display name for every
-event.
+no platform id and looks up its supervisor's.
 
-The tag is for people. Sessions still attribute each other's posts from the
-host-stamped poster above, never from the tag. A project Ratchet's request
+A re-read that cannot identify the session keeps the line the connector already
+has, because a rotated Ratchet's registry entry is gone before its last posts
+are. A send that failed and is retried re-sends the text and line it first
+committed to rather than a new rendering, since delivery refuses changed content
+(CONNECTOR-RECOVERY.md). On Slack the line is HTML-escaped, so a title cannot
+ping. The line is scrubbed for credentials on every path.
+
+The line is for people. Sessions still attribute each other's posts from the
+host-stamped poster above, never from the line. A project Ratchet's request
 reply is stamped too, so a session connected to that thread receives it as
-`[slack · platform · Ratchet · <project>]` and does not skip it.
+`[slack · platform · Ratchet · <project>]` and does not skip it. The stamp
+carries no host; only the line does.
 
 ### Connecting and disconnecting a thread while a run is up
 
@@ -1606,8 +1822,10 @@ makes at most 4 attempts within 30 s, and a wait that would not end inside the
   `Retry-After`** and a `detail` of `{code: "thread_check_rate_limited",
   message, retryable: true}`, the shape of the daemon's `state_busy` 503.
   `lmer-ctl spawn` waits that long and sends the launch again, for that code
-  only: a `state_busy` 503 on the same route can follow a launch that already
-  happened, so it is reported, not resent. Each resend is a new request whose
+  and for `project_operation_busy` (the operation stayed busy, so nothing
+  ran; that code has its own budget of 4 calls, see PLATFORM-QUICKSTART.md)
+  only: a `state_busy` 503 on the same route can follow a launch that
+  already happened, so it is reported, not resent. Each resend is a new request whose
   checks all run again. When it gives
   up, `lmer-ctl` prints the last refusal with `attempts` and `elapsed_seconds`
   beside its `status`. The web UI and other HTTP callers get the 503 and decide
@@ -1804,6 +2022,8 @@ ask-directory readers and the steering form of `POST /api/sessions/{id}/input`.
 | `SLACK_BOT_TOKEN` | host (the `lmer` process, the listener) | the Slack bot; required for a Slack thread target, never forwarded into the container |
 | `LMER_SLACK_POLL_SECONDS` | host | the Slack connector's `conversations.replies` interval while its thread is active (default 3) |
 | `LMER_SLACK_IDLE_POLL_SECONDS` | host | the slowest a quiet thread is polled (default 30, at most 300); at or below `LMER_SLACK_POLL_SECONDS`, polling never slows |
+| `LMER_SLACK_REPLIES_BUDGET` | host | `conversations.replies` calls per bot token in any 60 s window, across every process on this host (default 40, 1–1000); with N hosts on one token, about 40 / N each |
+| `LMER_SLACK_REPLIES_RESERVE` | host | calls of that budget a connector's poll leaves to thread reads, launch checks and other foreground callers (default 10, below the budget) |
 | `LMER_MATRIX_HOMESERVER`, `LMER_MATRIX_USER_ID`, `LMER_MATRIX_ACCESS_TOKEN` | host | the bot account the matrix connector and listener act as; required for a matrix thread target, never forwarded |
 | `LMER_MATRIX_BRIDGE_URL` | host | where `lmer-matrix-bridge`'s listener is reached from this host; lets the connector and thread verbs work in encrypted rooms through the bridge's device, acting as its appservice user; never forwarded |
 | `LMER_MATRIX_AUTHENTICATED_MEDIA` | host, bool | the operator's assertion that the homeserver requires authentication for media; the agent's attachments are withheld until set |
@@ -1869,8 +2089,8 @@ lmer-signal read <permalink> [--limit N] [--json] [--timeout S]
 lmer-signal post --thread <permalink> "<text>" [--attach PATH]
 ```
 
-A post carries at most 3500 characters into the thread — what the connectors
-already hold themselves to — and a longer one is sent clipped and **says so**,
+A post carries at most 3500 characters into the thread, its "Sent by" line
+included, and a longer one is sent clipped and **says so**,
 while the record on the session's own bus keeps the whole text.
 
 `read` keeps its existing default of 20 messages and maximum of 200; larger
@@ -2051,7 +2271,8 @@ the error, which carries the file's URL: over the size this copies in;
 download timed out; the download was cut off (Matrix); the homeserver could not
 be reached; `lmer-matrix-bridge answered HTTP <status>`; lmer-matrix-bridge
 could not be reached (no status at all); an encrypted Matrix file that could
-not be decrypted; the kind of any other transport failure
+not be decrypted (for a file the bridge says so with HTTP 422, which reads as
+this, not as a status); the kind of any other transport failure
 (`ConnectionError`, `SSLError`); and, on a connected Slack thread only, the
 missing `files:read` scope (§9). A read makes no `auth.test`, so it shows Slack's
 own answer instead.

@@ -1,27 +1,27 @@
 # Session container lifecycle
 
-`lmer` starts every session container **detached**, on podman and docker alike.
+`lmer` starts every session container **detached** with `podman`.
 The container's lifetime is not tied to any client's terminal: a closed
 terminal, a dead attach client or a platform daemon restart leaves the session
 running. Anyone can follow it again with `lmer follow`.
 
 ## Launch and follow
 
-1. **Create.** `lmer` runs `<runtime> create` with the session's flags,
+1. **Create.** `lmer` runs `podman create` with the session's flags,
    labels and [name](#names), and with a `--cidfile` it reads the container id
    from. It does not pass `--rm`: the exit code has to outlive the exit.
    - The private env file holding the session's secrets is deleted as soon as
      `create` returns, because the runtime has read it by then. That holds
      whether `create` succeeded or failed.
    - A failed `create` that still produced a container removes it.
-2. **Start attached.** `<runtime> start --attach [--interactive] <id>` attaches
+2. **Start attached.** `podman start --attach [--interactive] <id>` attaches
    the console before the container prints anything, so no clone or entrypoint
    output is lost.
    - The container gets `-t -i` only when the host's stdin is a terminal,
      which is the rule `lmer` always used. A headless launch keeps clean,
      separate stdout and stderr.
 3. **Wait, record, remove.** When the console ends, `lmer` runs
-   `<runtime> wait <id>` for the real exit code, prints
+   `podman wait <id>` for the real exit code, prints
    `── lmer: container exited with code N ──`, removes the container and exits
    with `N`.
    - The removal has no timeout: on a busy disk podman can take minutes to
@@ -32,23 +32,22 @@ running. Anyone can follow it again with `lmer follow`.
    - A console that ends while the container still runs is treated as a
      **detach** when `lmer` is interactive and its terminal is still there:
      `lmer` hands the terminal back and leaves the container running. It does
-     not depend on the console's exit code, which differs by verb (`docker
-     attach` exits nonzero on a detach, `docker start --attach` 0); a nonzero
-     code is shown in the notice.
+     not depend on the console's exit code (`attach` vs `start --attach`);
+     a nonzero code is shown in the notice.
    - A lost terminal (it hung up), a headless run whose attach broke, and any
      platform follower all keep waiting, because the exit code has to reach
      someone.
    - A start that never ran (the runtime refused a GPU or a port) returns 125,
      the same as a failed create, and removes the container.
 
-On SIGTERM `lmer` stops the container (`<runtime> stop`) and still waits,
+On SIGTERM `lmer` stops the container (`podman stop`) and still waits,
 records and removes. Killing the attach client stops nothing, so the stop has to
 be explicit.
 
 Every container is created with `--stop-timeout 200`, so any stop allows that
-long before the runtime kills it, instead of the runtimes' 10 s default. The
+long before the runtime kills it, instead of Podman's 10 s default. The
 in-container session-end backstop (a work-repo push, up to 180 s) runs inside
-that window. Attach clients run with `--sig-proxy=false` wherever the runtime's
+that window. Attach clients run with `--sig-proxy=false` wherever `podman`'s
 `start` or `attach` takes it, so a signal ends the console and never the
 session.
 
@@ -56,13 +55,12 @@ session.
 
 Detach keys belong to the client that attaches, not to the container. Every
 console `lmer` attaches (`start --attach`, `attach`) uses
-`--detach-keys=ctrl-],ctrl-\` instead of the runtimes' Ctrl-P Ctrl-Q, which
+`--detach-keys=ctrl-],ctrl-\` instead of Podman's default Ctrl-P Ctrl-Q, which
 swallowed input (Ctrl-P is history-up in most TUIs). In an `lmer` session,
 **Ctrl-] then Ctrl-\ detaches**.
 
-**A console you attach by hand uses your runtime's own default.** Pass
-`--detach-keys 'ctrl-],ctrl-\'` to `podman attach` / `docker attach`, or set it
-once: `detachKeys` in `~/.docker/config.json`, or `detach_keys` in
+**A console you attach by hand uses Podman's default.** Pass
+`--detach-keys 'ctrl-],ctrl-\'` to `podman attach`, or set `detach_keys` in
 `containers.conf`.
 
 ## Labels
@@ -262,26 +260,23 @@ per container per daemon run, and so is a container that discovery cannot read,
 rather than on every sweep or every start. A sweep that cannot ask the runtime
 at all warns once until a sweep succeeds again.
 
-If the runtime's log driver cannot replay output (e.g. docker's `none`), the
-session log records the gap instead of failing the follow.
+If the runtime's log driver cannot replay output, the session log records the
+gap instead of failing the follow.
 
 The replay is approximate:
 - It starts at the second the host log last grew, so up to a second of output
   can appear twice.
 - Output printed between the replay and the new attach is lost.
-- Under Docker Desktop or podman machine, clock skew with the VM can shift the
-  window.
+- Under podman machine, clock skew with the VM can shift the window.
 
-## Docker and podman
+## Podman probe and semantics
 
-**Expected, pending the probe.** Every verb used here is documented with the
-same meaning on both runtimes: `create --name`, `start --attach`, `attach`,
-`wait`, `inspect`, `ps --filter label=`, `ps --filter status=`, `stop`, `rm` and `logs --since`. None of this
-has been measured on a real runtime yet.
+**Verified per-verb against `podman`.** Every verb used here relies on:
+`create --name`, `start --attach`, `attach`, `wait`, `inspect`,
+`ps --filter label=`, `ps --filter status=`, `stop`, `rm` and `logs --since`.
 
-`python3 scripts/probe_detached_container.py podman docker` checks the
-behaviour lmer relies on, and should be run on any host before relying on it.
-It ends with a pass/fail summary per runtime. It checks:
+`python3 scripts/probe_detached_container.py podman` checks the
+behaviour lmer relies on, and ends with a pass/fail summary. It checks:
 - survival of a dead console plus output, with the output provoked after the
   console died;
 - stdin staying open;
@@ -299,21 +294,23 @@ It ends with a pass/fail summary per runtime. It checks:
   `name=` filter matches a prefix.
 
 Removals meant to be immediate run `kill` before `rm --force`: podman's
-`rm --force` honours the container's stop timeout, and docker's `rm` takes no
-`--time`.
+`rm --force` honours the container's stop timeout.
 
-One difference is handled by capability rather than by name: `--sig-proxy`
-exists on podman's `start` and `attach` and on docker's `attach`, but not on
-docker's `start`. lmer asks the runtime's `--help`. The existing differences
-(podman's `--userns=keep-id`, and inspect field spellings) stay where they were.
+`--sig-proxy` availability is still probed from `<verb> --help` (handling
+differences across podman releases without hardcoding versions). The existing
+differences (podman's `--userns=keep-id`, and inspect field spellings) stay
+where they were.
 
-The platform-container topology drives the docker CLI against podman's compat
-socket, which is expected to serve the same verbs. That is not verified.
+The platform-container topology drives `podman-remote` (from the `service`
+addon) against the host's Podman socket. `lmer platform --container` mounts the
+socket at its host path and sets `CONTAINER_HOST=unix://<that path>`; the
+`core` image's `CONTAINER_HOST=unix:///run/podman/podman.sock` is only the
+fallback for a hand-run container (see [PLATFORM-CONTAINER.md](PLATFORM-CONTAINER.md)).
 
 ## macOS
 
-The same path works with Docker Desktop and podman machine. Survival comes from
-the container being detached.
+The same path works with `podman machine`. Survival comes from the container
+being detached.
 
 What does not carry over is ending the previous daemon's follower, which needs
 `/proc` to prove the pid is still that process. On macOS both followers run
@@ -330,9 +327,8 @@ holds for the daemon's own `rm --force`: under `control-group`, a stop kills a
 removal halfway, and the next start's sweep has to clear it.
 
 `mixed` SIGKILLs the followers, which leaves the containers running only when
-the runtime's container processes are outside the unit's cgroup: true for
-docker's shims and for podman with the systemd cgroup manager, not for podman
-with the cgroupfs manager.
+the runtime's container processes are outside the unit's cgroup: true for podman
+with the systemd cgroup manager, not for podman with the cgroupfs manager.
 
 ## Not covered yet
 

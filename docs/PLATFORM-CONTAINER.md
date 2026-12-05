@@ -1,10 +1,21 @@
 # Platform Container Image
 
 Run the orchestrator platform — the FastAPI control plane and its Vue UI —
-as a container image instead of installing it on the host. Built from
-`Dockerfile.platform`; the UI bundle is built during the image build and
-baked in, so deploying an upgrade is a pull rather than a Node toolchain
-fetch and a `lmer platform setup-ui`.
+in a container instead of installing it directly on the host. Rather than
+maintaining a separate Debian image, this topology composes the minimal **`core`**
+stage of `Containerfile` (OL9 FIPS + Python 3.14 + `git` + `procps-ng` +
+`lmer`) with two read-only `FROM scratch` OCI overlay addons from
+`Containerfile.addons`:
+
+- **`platform`** — the prebuilt Vue control UI (`/opt/addons/platform/ui`) and
+  the platform entrypoint (`/opt/addons/platform/bin/entrypoint`, setting
+  `LMER_PLATFORM_UI_DIST=/opt/addons/platform/ui` and
+  `LMER_INSTALL_MODE=installed`)
+- **`service`** — `podman-remote` symlinked to `podman`
+  (`/opt/addons/service/bin/podman`) for launching sibling session containers
+
+Deploying or upgrading is a pull/build rather than a host Node toolchain fetch
+and `lmer platform setup-ui`.
 
 > **Status: spike.** The image builds and serves, and the invariants below
 > are derived from the code that reads them, but the topology has not been
@@ -12,26 +23,26 @@ fetch and a `lmer platform setup-ui`.
 > unfixed today — see [Restart semantics](#restart-semantics-and-what-breaks-today).
 > The runbook at the end is what confirms or refutes the rest.
 
-## What this image is
+## What this topology is
 
 | Artifact | Builds | Contains |
 |----------|--------|----------|
-| `Containerfile` | the **session** image (`lmer:<version>`) | Oracle Linux FIPS base, harness CLIs, browser, gate tooling — what agents work in |
-| `Dockerfile.platform` | the **platform** image | slim Python, `git`, the docker *client*, lmer installed, the prebuilt UI |
-
-They are separate artifacts on purpose. The platform serves HTTP and starts
-session containers through the host's runtime socket; it needs none of the
-session image's toolchain, and a slim Python is its whole runtime.
+| `Containerfile` (`--target core`) | the **core** runtime image (`lmer:<tag>-core`) | Oracle Linux 9 FIPS base, Python 3.14, `git`, `procps-ng`, `/Agents/global/.venv` (`lmer`) — no `gh`, `glab`, `uv`, `sudo`, or agent harnesses |
+| `Containerfile` (`--target base`) | the **session** image (`lmer:<tag>`) | Builds from `core-os` and adds `gh`, `glab`, `uv`, `sudo`, and session scaffolding — what agents work in |
+| `Containerfile.addons` (`--target platform`) | the **platform** OCI overlay (`lmer-addon-platform`) | Prebuilt Vue UI bundle (`/ui`) and container entrypoint (`/bin/entrypoint`), depending on the `service` addon (`podman-remote`) |
 
 Against a bare-host install, the difference is only in how the platform
 itself is deployed:
 
-- **Bare host** — `uv tool install lmer`, then `lmer platform setup-ui`
-  (fetches a pinned Node into `~/.lmer/platform/node`, builds `web/`,
+- **Bare host** — from a checkout, `uv tool install --force --from . lmer`,
+  then `lmer platform setup-ui` (it needs the checkout's `web/` sources, which
+  the PyPI package does not ship; it fetches a pinned Node into `~/.lmer/platform/node`, builds `web/`,
   installs the bundle to `~/.lmer/platform/ui`), then `lmer platform run`.
-- **This image** — `docker run …`, and the bundle is already there
-  (`LMER_PLATFORM_UI_DIST=/opt/lmer/ui`, preferred over the state-dir copy
-  by `lmer_platform.ui_build.dist_dir`).
+- **Containerized (`lmer platform --container`)** — launches the `core` image
+  with `--mount=type=image` overlays for `service` and `platform` and
+  `--entrypoint /opt/addons/platform/bin/entrypoint`, serving the prebuilt UI
+  (`LMER_PLATFORM_UI_DIST=/opt/addons/platform/ui`, preferred over any
+  state-dir copy by `lmer_platform.ui_build.dist_dir`).
 
 Everything else is unchanged: the same state directory, the same session
 images, the same `lmer` invocations. The platform in a container still
@@ -40,23 +51,26 @@ starts sessions as ordinary containers **beside** itself — never nested.
 ## Quick start
 
 ```bash
-# 1. Build (BUILD_UID/BUILD_GID must match the user that owns ~/.lmer)
-docker build -f Dockerfile.platform -t lmer-platform:dev \
-    --build-arg BUILD_UID="$(id -u)" --build-arg BUILD_GID="$(id -g)" \
-    --build-arg LMER_BUILD_COMMIT="$(git rev-parse HEAD)" .
+# 1. Start the platform in its container (auto-builds/pulls core + service + platform addons)
+lmer platform --container
 
-# 2. Run, via the helper that encodes the invariants below
-scripts/platform-container-run.sh --image lmer-platform:dev
+# See the exact `podman run` command and diagnostic notes without running it
+lmer platform --container --print
 
-# See exactly what it would run, without running it
-scripts/platform-container-run.sh --image lmer-platform:dev --print
+# Build the core image and addons explicitly if you prefer doing it ahead of time
+lmer build --variant core --addon platform --addon service
 ```
 
-The helper is deliberately small and readable: it derives the host home,
-uid/gid and socket, and prints the command it runs. It is spike-stage
-tooling, not a supported deployment unit — read it before you trust it, and
-copy what you need into whatever supervises the container for real
-(systemd unit, Compose file).
+`lmer platform --container` (`src/lmer_platform/container_run.py`) derives the
+host `$HOME`, uid/gid, and Podman socket, resolves the `core` image plus the
+`service` and `platform` overlays, and launches or prints the `podman run`
+invocation with every host invariant encoded. Useful flags include `--foreground`,
+`--detach`, `--image <ref>`, `--name <name>`, `--socket <path>`,
+`--mount-ro <path>`, `--mount-rw <path>`, `--env <NAME>`,
+`--runtime-arg <ARG>`, `--no-build`, `--addon-pull <policy>`, `--local <path>`,
+`--release-channel <channel>` ([Running next-release](#running-next-release)),
+and `-n`/`--print` (plus `-- <platform-args>` for passthrough subcommands such
+as `status`, `secret`, or `run --bind 0.0.0.0`).
 
 ## The path-identity invariant
 
@@ -69,25 +83,26 @@ This is the one rule the whole topology stands on. The reason:
    (`src/lmer_cli/runtime.py:37`). There is no environment override, and
    that is deliberate — see below.
 2. When the containerized platform spawns a session it runs `lmer`, and
-   that `lmer` builds `docker run -v <host-path>:<container-path>` argument
+   that `lmer` builds `podman create -v <host-path>:<container-path>` argument
    lists from paths it derived from `Path.home()`.
-3. Those `-v` arguments are resolved by the **host's** daemon, over the
+3. Those `-v` arguments are resolved by the **host's** Podman service, over the
    mounted socket. The host has never heard of the platform container's
    filesystem.
 
 So every path lmer derives inside the platform container is a promise about
 the host, and a mount that renames it makes the platform lie in a way
 nothing checks. Mount `~/.lmer` at `/home/developer/.lmer` while `HOME` is
-`/home/developer` and the platform works fine right up until it spawns a
+/home/developer and the platform works fine right up until it spawns a
 session — at which point the session's `-v` arguments name
 `/home/developer/.lmer/...`, and:
 
-- if the host has no such path, the daemon **creates the directories**
-  (root-owned, empty). The session starts, sees an empty ask channel, an
-  empty transcript directory and an empty session-log directory, and the
-  platform reads its own — separate, still empty — copies. Nothing errors.
-- if the path is a bare name rather than absolute, Docker and Podman read
-  it as a **named volume** and helpfully create one. Same silence.
+- if the host has no such path, Podman **creates the directories**
+  (root-owned under rootful, or empty under rootless). The session starts,
+  sees an empty ask channel, an empty transcript directory and an empty
+  session-log directory, and the platform reads its own — separate, still
+  empty — copies. Nothing errors.
+- if the path is a bare name rather than absolute, Podman reads
+  it as a **named volume** and helpfully creates one. Same silence.
 - if the host *does* have such a path (an actual `developer` user), the
   session's files land in a stranger's home.
 
@@ -124,14 +139,25 @@ Two of them have environment equivalents that beat the file and have the same
 problem — `LMER_PLATFORM_SECRET_FILE` and `LMER_PLATFORM_WORK_REPO_MIRROR`.
 
 So for each of the three: either mount the path it names **path-identically**
-(`--mount-rw` on the helper) or remove the field from `config.json` before
-containerizing, and let the default under `~/.lmer` take over. The helper checks
+(`--mount-rw` on `lmer platform --container`) or remove the field from `config.json` before
+containerizing, and let the default under `~/.lmer` take over. The launcher checks
 all three against the mounts it is actually making and prints a note naming the
 field, the path and the predicted failure; it also declines to forward those two
 variables when the path they name is not covered by a mount. Worth reading
 those notes rather than skimming past them: the state dir most likely to carry
 these fields is one that has already served a bare-host platform, which is the
 state dir [the runbook](#prerequisites) asks you to reuse.
+
+A fourth value has the same shape when it names a [local work
+repo](LOCAL-WORK-REPO.md): `work_repo_url` in `config.json`, or
+`LMER_WORK_REPO`, set to a host path instead of a URL. The platform owns that
+repo: its git server, mirror and timesheet writer open it, and each launch
+from in here checks it. Sessions get only the git socket, which is under
+`~/.lmer`. The default, `~/.lmer/work.git`, rides the state mount. When
+`LMER_WORK_REPO` in the launcher's environment names a local repo elsewhere,
+`lmer platform --container` mounts it read-write at the same path. When
+`config.json`'s `work_repo_url` names one, the launcher prints the same note as
+for the three fields above.
 
 ### Why there is no state-dir environment variable
 
@@ -145,15 +171,19 @@ path, and `HOME` telling the truth, is the whole configuration.
 | Host path | Container path | Mode | Why |
 |-----------|----------------|------|-----|
 | `$HOME/.lmer` | **same absolute path** | rw | Config, shared secret, work-repo mirror, session registry, session logs, ask channels, transcripts, container-home, clone cache, user harnesses. Also the source of every session mount the platform constructs — hence path-identical. |
-| the runtime socket | `/var/run/docker.sock` | rw | Starting session containers. See [the socket](#the-container-runtime-socket). |
+| the Podman socket | **same absolute path** | rw | Starting session containers (so service-mode sessions launched from the platform also receive the real host socket path). See [the socket](#the-container-runtime-socket). |
 | `$HOME/.claude`, `$HOME/.claude.json` | same paths | ro | Harness credentials for spawned sessions (below). |
 | `$HOME/.codex`, `$HOME/.pi` | same paths | ro | Same, for the other built-in harnesses. |
+| `$HOME/.gemini`, `$HOME/.config/antigravity`, `$HOME/.config/gcloud` | same paths | ro | Same, for `agy` (OAuth token, settings, onboarding state, shared plugins/MCP, and GCP ADC). |
 | `$HOME/.ssh`, `$HOME/.gitconfig` | same paths | ro | The platform's own `git` (work-repo mirror over SSH) and the first-run seeding of `~/.lmer/container-home`. |
 | `$SSH_AUTH_SOCK` | same path | rw | Only if you use agent forwarding — see the caveat below. |
+| a [local work repo](LOCAL-WORK-REPO.md) outside `$HOME/.lmer` | same path | rw | Only when `LMER_WORK_REPO` names one; the default `~/.lmer/work.git` is already under the state mount. |
 
 `HOME` is passed as the host's home (`-e HOME=…`), the container runs
-`--user <uid>:<gid>` matching the `BUILD_UID`/`BUILD_GID` the image was
-built with, and networking is `--network=host`. The helper does all of it.
+`--user <uid>:<gid>` matching the `BUILD_UID`/`BUILD_GID` the `core` image was
+built with, and networking is `--network=host`. `lmer platform --container`
+sets all of this automatically, along with `LMER_INSTALL_MODE=installed` (set
+both by `--env` and in `/opt/addons/platform/bin/entrypoint`).
 
 The table is the *default* install. What a config file can add to it is
 [three fields that point outside the mount](#three-config-fields-that-point-outside-the-mount)
@@ -169,9 +199,15 @@ Credentials for git, incidentally, do not have to be mounted at all: the daemon
 loads `~/.lmer/.env` at startup (`_load_env_files`,
 `src/lmer_platform/daemon.py:584-601`, via `apply_env_file_defaults` in
 `src/lmer_cli/cli.py:257-279`), so `LMER_WORK_REPO`, `LMER_WORK_REPO_TOKEN` and
-`GITLAB_TOKEN*` put there ride the state mount and need no `-e` at all. Exported
-in the invoking shell instead, the helper forwards them **by name** — the value
-is copied by the runtime and never appears in an argument list.
+`GITLAB_TOKEN*` put there ride the state mount and need no `-e` at all. Exported in the invoking shell instead, `lmer platform --container` forwards
+them **by name** — the value is copied by the runtime and never appears in an
+argument list.
+
+`LMER_HOST` is forwarded by name too. The "Sent by" line under every thread
+post names the host the daemon runs on (docs/COMMS.md), and in here that is the
+container's hostname: with `--network=host` usually the machine's own, but an
+override exported in the invoking shell would be lost without the forward.
+Putting it in `~/.lmer/.env` works as well.
 
 ### Credential paths outside `~/.lmer`
 
@@ -181,17 +217,19 @@ container-home (`~/.lmer/container-home`), the clone cache
 (`~/.lmer/harnesses`, `~/.lmer/harness-cache`), and everything the platform
 itself owns (`~/.lmer/platform/...`). One bind mount covers all of it.
 
-Container-home lands there rather than in a checkout because the image
-installs lmer non-editably, so install mode is INSTALLED, `repo_root` is
-`None`, and the container-home base falls back to the state dir
-(`src/lmer_cli/cli.py:1875`). Mount a checkout over the install and that
-stops being true — which is one more reason this image is not the place to
-develop lmer.
+Container-home lands there rather than in `/Agents/global` because the platform
+entrypoint and launcher set `LMER_INSTALL_MODE=installed`, so
+`detect_install_mode()` returns `INSTALLED`, `repo_root_path()` returns `None`,
+and the container-home base falls back to `~/.lmer/container-home`
+(`src/lmer_cli/cli.py`). Without `LMER_INSTALL_MODE=installed`, `/Agents/global`
+contains `pyproject.toml` and `repo_root_path()` would try to bind-mount
+container-local `/Agents/global/*` paths on the host. `LMER_INSTALL_MODE` is
+stripped from spawned session containers so agent sessions keep their own
+detection.
 
-Harness credentials do not. `plan_credential_mounts`
-(`src/lmer_cli/mounts.py:231-283`) resolves each entry as
-`Path.home() / cred.host_path` and **checks that it exists** before
-mounting it, so the file has to be visible *inside* the platform container
+Harness credentials signed in through the platform UI (**Settings → Accounts**, supporting `agy`, `claude`, and `codex`) are stored under `~/.lmer/harness-auth/<harness>/`, which already rides the read-write `$HOME/.lmer` state mount (no extra host mount required), and take precedence over legacy host home credential paths. Legacy host files outside `~/.lmer` still rely on `plan_credential_mounts`
+(`src/lmer_cli/mounts.py`), which resolves `~/.lmer/harness-auth/<harness>/<host_path>` first and falls back to `Path.home() / cred.host_path`, **checking that it exists** before
+mounting it, so a host file outside `~/.lmer` has to be visible *inside* the platform container
 or the session is started without it:
 
 | Path | Declared at |
@@ -201,6 +239,10 @@ or the session is started without it:
 | `~/.codex/auth.json` | `src/lmer_cli/harness.py:261` |
 | `~/.pi/agent/auth.json` | `src/lmer_cli/harness.py:297` |
 | `~/.pi/agent/models.json` | `src/lmer_cli/harness.py:303` |
+| `~/.gemini/antigravity-cli/{antigravity-oauth-token,settings.json,jetski_state.pbtxt,installation_id}` | `src/lmer_cli/harness.py` |
+| `~/.gemini/config/{config.json,mcp_config.json}` | `src/lmer_cli/harness.py` |
+| `~/.config/antigravity/{credential-user-scope,plugin-secrets.json}` | `src/lmer_cli/harness.py` |
+| `~/.config/gcloud/application_default_credentials.json` | `src/lmer_cli/harness.py` |
 
 The `.claude` mount covers one more read on the platform's own side: the
 default transcript root it resolves a recorded pointer against is
@@ -216,7 +258,7 @@ host daemon from the host path — independent of how the platform container
 sees it.
 
 The *shape* of each mount is the containing directory where the credential has
-one (`.claude/`, `.codex/`, `.pi/`, `.ssh/`) and the file itself where it does
+one (`.claude/`, `.codex/`, `.pi/`, `.gemini/`, `.config/antigravity/`, `.config/gcloud/`, `.ssh/`) and the file itself where it does
 not (`.claude.json`, `.gitconfig`). Directories are preferred because a
 credential rewritten via temp-file-and-rename replaces the inode, which a file
 bind mount pins to the old one — but the rename happens *inside* the mounted
@@ -228,7 +270,7 @@ you find yourself wanting to *read* a mounted credential file in here, that
 reasoning stops holding and the mount should become its directory.
 
 More paths outside `~/.lmer` are opt-in and yours to add
-(`--mount-ro` / `--mount-rw` on the helper, which mount path-identically):
+(`--mount-ro` / `--mount-rw` on `lmer platform --container`, which mount path-identically):
 
 - **User-installed harnesses** may declare any home-relative credential
   file in their manifest (`credential_mounts`), and the guard only requires
@@ -313,58 +355,50 @@ root. On a spike host behind nothing, prefer loopback plus an SSH tunnel.
 
 One session type talks back to the API: the assistant, which is handed
 `LMER_PLATFORM_URL` and the shared secret in its environment. That URL
-comes from `container_base_url` (`src/lmer_platform/config.py:860`), which
+comes from `container_base_url` (`src/lmer_platform/config.py`), which
 answers "where can a container *this host starts* reach the platform" — and
 a session container is a normal bridged container, **not** in the host's
 network namespace. So host networking for the platform changes nothing
-here: a loopback bind still leaves the assistant with a stated reason
-instead of a URL, and the ways out are the same as on a bare host — bind a
-routable address, bind the wildcard on docker (the default bridge's gateway
-is then derived from the runtime, which works from inside this image
-because the docker client talks to the host daemon), or set
+here: a loopback or wildcard bind resolves through Podman's
+`host.containers.internal` alias; you can also bind a routable address or set
 `LMER_PLATFORM_CONTAINER_URL` explicitly.
 
 `LMER_PLATFORM_CONTAINER_URL` accepts a loopback URL, deliberately
-(`_override_reach`, `src/lmer_platform/config.py:833`): it is wrong for
-every container lmer starts today, but it is exactly what an operator whose
-sessions run in the host's network namespace would correctly write, and
-second-guessing an explicit setting is how an escape hatch stops being one.
-Which is to say: it is the right knob if you make the *sessions* host-network
-too, and the wrong one otherwise.
+(`_override_reach`): it is wrong for standard container networking, but it is
+exactly what an operator whose sessions run in the host's network namespace
+would correctly write, and second-guessing an explicit setting is how an
+escape hatch stops being one. Which is to say: it is the right knob if you
+make the *sessions* host-network too, and the wrong one otherwise.
 
 ## The container runtime socket
 
-Mount the host's runtime socket **rw at `/var/run/docker.sock`** and pass
-`--group-add <socket gid>`. Both are the conventions service mode already
-uses, including for Podman hosts, and the reasoning is written up once in
-[SERVICE-MODE.md](./SERVICE-MODE.md) ("Runtime Compatibility", "Socket
-permissions") rather than restated here. The short version: the image ships
-`docker-ce-cli` only, Podman's socket speaks a Docker-compatible API, and
-mounting whichever socket the host has at that one path means nothing
-inside the container needs runtime-conditional logic.
+Mount the host's Podman socket **rw at the same absolute path as on the host**
+(`--socket $SOCKET`, with `-e CONTAINER_HOST=unix://$SOCKET` and
+`LMER_CONTAINER_RUNTIME=podman`) and pass `--group-add <socket gid>`.
+`lmer platform --container` sets both automatically (matching the
+path-identity invariant so platform-started `--service` sessions on rootless
+Podman resolve `/run/user/<uid>/podman/podman.sock`); manual container runs
+without `-e CONTAINER_HOST` fall back to the `core` image's default
+`CONTAINER_HOST=unix:///run/podman/podman.sock`.
+The `service` addon overlay provides `podman-remote` (symlinked at
+`/opt/addons/service/bin/podman` and added to `PATH` by
+`/opt/addons/platform/bin/entrypoint`) so spawned sessions get native Podman
+flags (`--userns=keep-id`, etc.) against either a rootless or rootful host Podman
+socket.
 
 Say the size of that grant plainly: **read-write access to the runtime socket is
-root-equivalent on the host.** Anything that can talk to it can start a
-privileged container that bind-mounts `/`, which is the whole filesystem, as
-root. That is inherent to a platform whose job is starting containers — it is the
-same grant the bare-host install has, where the invoking user is in the socket's
-group — but in a container it is easy to read the isolation as a boundary, and it
-is not one. `--security-opt no-new-privileges` in the helper is hygiene inside
-the container and nothing more. So: who can reach the API, and over what, is a
-question about host root. See
+root-equivalent on the host (for rootful sockets, or full user privilege for rootless sockets).**
+Anything that can talk to it can start a container binding host paths or
+devices. That is inherent to a platform whose job is starting containers — it is
+the same grant the bare-host install has, where the invoking user can invoke
+`podman` directly — but in a container it is easy to read the isolation as a
+boundary, and it is not one. `--security-opt no-new-privileges` in the launcher
+is hygiene inside the container and nothing more (and the `core` image omits
+`sudo` and `gh`/`glab`/`uv`). So: who can reach the API,
+and over what, is a question about host access. See
 [the bind address](#networking) for the one setting that widens it.
 
-One divergence specific to *this* image, which service mode does not have:
-the image sets `LMER_CONTAINER_RUNTIME=docker`, so
-`lmer_cli.runtime.detect_runtime()` always answers docker here. That is the
-only client the image carries, and the image `ENV` beats a host-only
-`LMER_CONTAINER_RUNTIME=podman` in the mounted `~/.lmer/.env` (the daemon's
-`.env` load is first-wins), however the container is started. On a Podman host
-the in-container `lmer` therefore builds **docker-flavoured** run arguments
-(no `--userns=keep-id`) while a Podman engine executes them. Sessions on a
-Podman host are untested for that reason; treat them as part of the spike.
-
-SELinux is *not* part of that divergence, deliberately.
+SELinux is handled uniformly:
 `lmer_cli.runtime._is_selinux_enforcing()` reads `/sys/fs/selinux/enforce`
 rather than shelling out to `getenforce`, which this image does not carry
 (`selinux-utils` is not installed). The kernel exposes selinuxfs inside the
@@ -377,18 +411,123 @@ while the platform container itself ran fine.
 ## Upgrading
 
 ```bash
-docker pull <registry>/lmer-platform:<tag>   # or rebuild
-docker stop lmer-platform && docker rm lmer-platform
-scripts/platform-container-run.sh --image <registry>/lmer-platform:<tag>
+lmer build --variant core --addon platform --addon service   # or pull from registry
+podman stop lmer-platform && podman rm lmer-platform
+lmer platform --container
 ```
 
 State lives entirely in the mounted `~/.lmer`, so the container is
-disposable and no migration step exists. The session image is a separate
-upgrade: the spawning `lmer` resolves its tag from *its own* package
-version (`lmer:<version>`, `resolve_image_tag`) unless `LMER_IMAGE` says
-otherwise, so a platform image built from a newer commit will start looking
-for a session image tag the host may not have. It will try to pull it. Pin
-`LMER_IMAGE` if you want that decision to be yours.
+disposable and no migration step exists. Both the `core` runtime image and the
+`platform` UI addon are pinned to the same `lmer` version/commit tag in registry
+mode (and rebuild automatically on source/`web/` input changes in local checkout
+mode) so the UI bundle never drifts from the API it talks to. The session image
+(`base` / `dev` / `browser`) is a separate upgrade: the spawning `lmer` resolves
+its tag from *its own* environment/install unless `LMER_IMAGE` says otherwise, so
+a `core` container from a newer commit will pull or look for the matching session
+image tag unless you pin `LMER_IMAGE`.
+
+To run what is about to be released, see
+[Running next-release](#running-next-release).
+
+### Running next-release
+
+`lmer platform --container --release-channel next-release` runs the newest
+build of the next-release branch instead of the build matching the host
+`lmer`'s own version. `LMER_RELEASE_CHANNEL=next-release`, exported or in
+`~/.lmer/.env`, does the same; the flag wins over it, and `release` (the
+default) is the behaviour described above, unchanged.
+
+Every push to the next-release branch moves the `next-release-core` tag
+([CI.md](CI.md#the-next-release-tag)). On each launch the launcher pulls it,
+reads which commit it was built from (the image's `io.lmer.local-version`
+label, `g<sha7>`), and pins everything else to that commit:
+
+| Piece | Runs as | Pulled from |
+|-------|---------|-------------|
+| core | `lmer:<sha7>-core` | `${LMER_REGISTRY}:next-release-core` |
+| `platform` addon | `lmer-addon-platform:<sha7>` | `${LMER_REGISTRY}/addons/platform:<sha7>` |
+| `service` addon | `lmer-addon-service:latest` | GHCR (`ghcr.io/lmer2/lmer-addon-service`), whatever `LMER_REGISTRY` says |
+| sessions | `lmer:<sha7>` | `${LMER_REGISTRY}:<sha7>`, resolved by the `lmer` inside core, which reports `<release>+g<sha7>` |
+
+So the API, the UI and the sessions are always one commit, and a launch after a
+newer push moves all three together. The `<sha7>` tags never move, so cached
+copies stay correct. If the pull fails (offline, say), the cached
+`next-release-core` runs, with a note saying so. The launcher passes the
+registry it used into the container as `LMER_REGISTRY=<value>`, so the
+sessions look in the same place even when the value came from a `.env` file.
+
+Because the `<sha7>` tags never move, nothing replaces them either: each newer
+next-release you launch leaves its `lmer:<sha7>-core`,
+`lmer-addon-platform:<sha7>` and `lmer:<sha7>` images on the host, and lmer
+removes none of them. On a long-lived next-release host, list them with
+`podman images 'lmer*'` and `podman rmi` the sha tags other than the current
+one.
+
+Two settings still override the pins. `LMER_ADDON_REGISTRY`, when set, is the
+source of every addon, `service` included, which the GitLab registry does not
+publish: leave it unset on this channel. `LMER_IMAGE`, when set, is forwarded
+and names the session image instead of `lmer:<sha7>`; the launcher notes it,
+and sessions stay on the pinned commit only once it is unset.
+
+What it needs:
+
+- **`LMER_REGISTRY` set to the project's GitLab container registry** (the
+  repository CI calls `${CI_REGISTRY_IMAGE}`), the only registry that carries
+  next-release images. Unset, or left at the GHCR default, the launcher refuses
+  with exit 2 before pulling anything. Log in to it once with
+  `podman login <registry host>`.
+- **A host `lmer` that has `--release-channel`.** Until it is in a release,
+  only the next-release branch has it, so install the host `lmer` from there:
+
+  ```bash
+  uv tool install --force "lmer @ git+https://<gitlab-host>/<project-path>.git@prep-release"
+  ```
+
+  The project is private and uv clones through git, so the clone needs
+  credentials: on a host with no git credential helper this fails (or
+  prompts). Either set up a credential helper or a token with
+  `read_repository` for `<gitlab-host>`, or install over SSH with a key the
+  project accepts:
+
+  ```bash
+  uv tool install --force "lmer @ git+ssh://git@<gitlab-host>/<project-path>.git@prep-release"
+  ```
+
+  The host `lmer` only launches the container: the platform and its sessions
+  run the next-release build, whichever commit the host `lmer` came from.
+
+`--local` is refused on this channel, since it builds from a checkout instead
+of pulling. `--image <ref>` replaces the core image: it is pulled only when
+missing and runs as given, and the addon is pinned to that image's label.
+`--print` pulls nothing: it pins from the local copy of `next-release-core`
+and fails, saying how to pull it, when there is none. `--no-build` uses the
+cached copy without refreshing it.
+
+To switch a running platform to next-release:
+
+```bash
+podman rm -f lmer-platform
+export LMER_REGISTRY=<the project's GitLab registry>   # or set it in ~/.lmer/.env
+lmer platform --container --release-channel next-release
+```
+
+To go back to the release, remove the container again, unset
+`LMER_REGISTRY` (or remove it from `~/.lmer/.env`) so release images come from
+GHCR again, and start it without `--release-channel`.
+
+Known gap: sessions on a next-release host also need their harness addons
+(`claude`, `node`, …). The spawning `lmer` pulls those from
+`${LMER_REGISTRY}-addon-<name>`, which the GitLab registry does not publish,
+so a session starts only when the addon is already on the host under its local
+name. Seed one from GHCR with, for example,
+`podman pull ghcr.io/lmer2/lmer-addon-claude:latest` followed by
+`podman tag ghcr.io/lmer2/lmer-addon-claude:latest lmer-addon-claude:latest`.
+An addon already on the host stops refreshing on this channel: once it is a
+day old (under the default `LMER_ADDON_PULL=daily`), each spawn tries
+`${LMER_REGISTRY}-addon-<name>:latest`, fails, warns
+"Could not refresh addon" and starts on the cached copy, so the harness CLIs
+stay at that version for as long as the host is on next-release. The same
+pull-and-tag from GHCR refreshes one.
 
 The upgrade to a daemon that keys schema-2 runs by uid (`host/project/<uid>`)
 re-keys tracked runs in place, without an operator step. Its first state
@@ -435,7 +574,7 @@ daemon finds it by label and follows it again — see
 
 In this topology the `lmer` followers live **inside the platform
 container**, in its PID namespace. So every platform upgrade — every
-`docker restart`, every stop/run — kills all of them. Two consequences,
+`podman restart`, every stop/run — kills all of them. Two consequences,
 one benign and one not:
 
 - **Scrollback survives.** The canonical session log is written by the
@@ -492,8 +631,8 @@ a "worked" with no paste is not usable by whoever implements pass 2.
 
 ### Prerequisites
 
-- Docker (or Podman, knowing the caveat above) reachable by the invoking
-  user, and the session image present on the host or pullable.
+- Podman reachable by the invoking user (rootless or rootful socket active),
+  and the session image present on the host or pullable.
 - A working bare-host platform state directory at `~/.lmer` — ideally one
   that has already served sessions, so the registry is not empty.
 - `BUILD_UID`/`BUILD_GID` for the build equal to the uid/gid that owns
@@ -506,27 +645,28 @@ a "worked" with no paste is not usable by whoever implements pass 2.
 
 ### Walk
 
-1. **Build** the image with the command in [Quick start](#quick-start).
-   Note the digest and the commit you built from.
-2. **Inspect the command** first: `scripts/platform-container-run.sh
-   --print`. Check by eye that `$HOME/.lmer` appears on **both** sides of
-   its `-v`, that `HOME` is your host home, and that `--user` matches
-   `id -u`/`id -g`. Keep the notes it writes to stderr — an unmounted
-   `config.json` path is named there, and that is checklist item (g).
-3. **Start it**, then `docker logs -f lmer-platform`. Expect the bind
+1. **Build** (optional; `lmer platform --container` auto-builds or pulls):
+   `lmer build --variant core --addon platform --addon service`.
+2. **Inspect the command** first: `lmer platform --container --print`. Check by
+   eye that `$HOME/.lmer` appears on **both** sides of its `--volume`, that
+   `HOME` is your host home, that `--user` matches `id -u`/`id -g`, and that
+   both `--mount type=image,...,destination=/opt/addons/service` and
+   `destination=/opt/addons/platform` are present. Keep the notes it writes to
+   stderr — an unmounted `config.json` path is named there, and that is checklist item (g).
+3. **Start it**, then `podman logs -f lmer-platform`. Expect the bind
    notice (`🛰  Platform listening on …`), the secret hint, possibly the
    mirror notice — and **no** "Control UI not built" line. Then open the UI,
    or reach the API:
 
    ```bash
-   SECRET="$(docker exec lmer-platform lmer platform secret)"
+   SECRET="$(podman exec lmer-platform lmer platform secret)"
    curl -sS -u ":$SECRET" http://127.0.0.1:8600/api/health
    ```
 
 4. **Spawn a session** from the UI (or `POST /api/sessions`), and use it:
    the terminal view must stream, and typed input must land. Note the
    session id.
-5. **Restart** — `docker restart lmer-platform` — and watch the logs
+5. **Restart** — `podman restart lmer-platform` — and watch the logs
    through startup. Then re-open the same session.
 6. **Work the checklist** below against what you just saw.
 
@@ -542,16 +682,16 @@ survived the last daemon` notice (`reattach.startup_notice`) is the signal,
 and `platform_reattach_failed` lines if anything raised instead. Then
 `POST /api/sessions/<id>/input` and record the status and message (expect
 `session … is not running (its process is gone)`). Compare the `pid` in
-`~/.lmer/platform/sessions/<id>.json` against `docker exec lmer-platform
+`~/.lmer/platform/sessions/<id>.json` against `podman exec lmer-platform
 ps -ef` **and** the host's own `ps -ef` — record all three. If a recorded
 pid *does* match a live process in the new container, say so loudly: that
 is the collision case, and it is worse than the skip.
 
 **(b) A path outside `~/.lmer` is read and not mounted.**
 Prediction: the mount set in this doc is complete for a default install.
-Where: `docker inspect` the session container the platform started and dump
+Where: `podman inspect` the session container the platform started and dump
 its `Mounts` — every `Source` must be a host path that exists **with
-content**. Then `docker exec lmer-platform ls -la "$HOME"`: any root-owned
+content**. Then `podman exec lmer-platform ls -la "$HOME"`: any root-owned
 directory in there that is not one of the mount points is a path the
 runtime invented for a mount, and each one is a gap in this doc's table.
 Look for the same on the host, under `~` and wherever a spawn touched.
@@ -565,28 +705,24 @@ Where: the spawn's own output/log (`~/.lmer/platform/logs/<id>.log`) — the
 inside the session that the harness is authenticated. If a credential path
 is missing from the mount list, record which harness declared it.
 
-**(d) The UI is served from the baked bundle.**
-Prediction: `/opt/lmer/ui`, not a state-dir copy, not "unbuilt".
-Where: `docker exec lmer-platform sh -c 'echo "$LMER_PLATFORM_UI_DIST"; cat /opt/lmer/BUILD_INFO; ls /opt/lmer/ui'`,
+**(d) The UI is served from the overlay bundle.**
+Prediction: `/opt/addons/platform/ui`, not a state-dir copy, not "unbuilt".
+Where: `podman exec lmer-platform lmer platform status` and checking inside the container: `podman exec lmer-platform sh -c 'cat /Agents/global/BUILD_INFO; ls /opt/addons/platform/ui'`,
 and the absence of the "🖼  Control UI not built" startup line. Cross-check the commit in
 `BUILD_INFO` against what you built. If `~/.lmer/platform/ui` also exists
-from an earlier bare-host `setup-ui`, note it: the baked bundle must win
-(`ui_build.dist_dir` prefers the variable), and this is the case that
-proves it.
+from an earlier bare-host `setup-ui`, note it: `/opt/addons/platform/bin/entrypoint`
+sets `LMER_PLATFORM_UI_DIST=/opt/addons/platform/ui`, which wins over the state
+dir (`ui_build.dist_dir` prefers the variable), and this is the case that proves it.
 
 **(e) A session that dials back reaches the platform.**
-Prediction: with the default loopback bind, it does **not** — the
-assistant is told why instead of being given a URL.
+Prediction: with Podman's `host.containers.internal` (`source=host-alias`),
+a loopback or wildcard bind resolves automatically; behind a proxy or custom
+network `LMER_PLATFORM_CONTAINER_URL` overrides it.
 Where: start the assistant (`POST /api/assistant/start`) and read
 `~/.lmer/platform/assistant.env` for `LMER_PLATFORM_URL` /
-`LMER_PLATFORM_UNREACHABLE`; record the exact reason text. Then set
-`LMER_PLATFORM_BIND_ADDRESS=0.0.0.0` (plaintext, and this container holds a
-socket that is [root-equivalent on the host](#the-container-runtime-socket) —
-a spike host reachable by nobody else, only), restart, and record which rule
-produced the URL (`source=bridge-gateway` on docker) and whether the
-assistant's requests actually arrive. If you override with
-`LMER_PLATFORM_CONTAINER_URL`, record the value and that the loopback shape was
-accepted.
+`LMER_PLATFORM_UNREACHABLE`, and confirm the assistant's requests arrive. If
+you override with `LMER_PLATFORM_CONTAINER_URL`, record the value and that the
+loopback shape was accepted.
 
 **(f) The clone-cache updater writes to the mounted cache.**
 Prediction: mirror maintenance forked by the in-container `lmer` lands in
@@ -605,11 +741,11 @@ Prediction: a state dir that has served a bare-host platform may set
 [described above](#three-config-fields-that-point-outside-the-mount) — ENOENT
 on every spawn, a newly minted secret, a mirror re-cloned into the container.
 Where: read `~/.lmer/platform/config.json` and record those three fields
-verbatim (absent, or `null`, is the answer you want). Record the helper's
+verbatim (absent, or `null`, is the answer you want). Record the launcher's
 notes about them from step 2, including whether it declined to forward
 `LMER_PLATFORM_SECRET_FILE` / `LMER_PLATFORM_WORK_REPO_MIRROR`. If a field is
-set: `docker exec lmer-platform ls -la <path>` — missing or empty is the
-prediction — and then compare `docker exec lmer-platform lmer platform secret`
+set: `podman exec lmer-platform ls -la <path>` — missing or empty is the
+prediction — and then compare `podman exec lmer-platform lmer platform secret`
 against the host's `cat ~/.lmer/platform/secret`. Two different values is the
 re-minted case, and it is the explanation for any client that suddenly gets a
 401.
@@ -622,20 +758,21 @@ part of it. Write it down verbatim.
 - **Session containers are unchanged.** Nothing here alters how a session
   is built, mounted or run. The platform in a container starts the same
   sessions the bare-host platform does, beside itself, through the host's
-  daemon. No nesting, no docker-in-docker.
+  Podman service. No nesting.
 - **The bare-host install stays supported.** `uv tool install` +
   `lmer platform setup-ui` + `lmer platform run` remains the reference
   deployment, and `setup-ui` is not deprecated by the baked bundle.
 - **No TLS, no reverse proxy, no orchestration.** The daemon terminates no
-  TLS (spec D9) in a container any more than on a host, and the helper
-  script is not a deployment unit — see [Quick start](#quick-start).
+  TLS (spec D9) in a container any more than on a host, and
+  `lmer platform --container` is a launcher rather than a supervisor unit (use
+  systemd/Quadlet if you want host boot supervision).
 - **No new state-dir indirection.** See
   [why there is no state-dir environment variable](#why-there-is-no-state-dir-environment-variable).
 
 ## See also
 
 - [SERVICE-MODE.md](./SERVICE-MODE.md) — the socket-mount and `--group-add`
-  convention this image reuses, and the Docker/Podman socket table.
+  convention this image reuses, and the Podman socket table.
 - [CONTAINER.md](./CONTAINER.md) — runtime detection, SELinux, build-time
   uid/gid handling for the session image.
 - [LMER-CLI.md](./LMER-CLI.md) — the environment variables the spawned

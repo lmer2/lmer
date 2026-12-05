@@ -92,16 +92,16 @@ def test_to_yaml_writes_d15_keys_in_order_and_utc():
     local = timezone(timedelta(hours=2))
     entry = _entry(start=START.astimezone(local), end=END.astimezone(local))
     text = entry.to_yaml()
-    # An entry with no sessions or issues leaves those keys out; every other is written.
-    assert list(yaml.safe_load(text)) == list(ENTRY_KEYS[:-2])
+    # An entry with no sessions, issues or away leaves those keys out; every other is written.
+    assert list(yaml.safe_load(text)) == list(ENTRY_KEYS[:-3])
     assert ENTRY_KEYS == (
         "id", "person", "project", "handler", "fields", "client", "title",
-        "start", "end", "duration", "trigger", "source", "sessions", "issues",
+        "start", "end", "duration", "trigger", "source", "sessions", "issues", "away",
     )
     with_both = _entry(sessions=[ts.SessionRef(run=RUN_V2, uid=UID)], issues=[ISSUE]).to_yaml()
-    assert list(yaml.safe_load(with_both)) == list(ENTRY_KEYS)
+    assert list(yaml.safe_load(with_both)) == list(ENTRY_KEYS[:-1])
     with_issues = _entry(issues=[ISSUE]).to_yaml()
-    assert list(yaml.safe_load(with_issues)) == [*ENTRY_KEYS[:-2], "issues"]
+    assert list(yaml.safe_load(with_issues)) == [*ENTRY_KEYS[:-3], "issues"]
     assert "start: '2026-10-27T09:02:00Z'" in text
     assert "end: '2026-10-27T09:40:00Z'" in text
 
@@ -348,7 +348,8 @@ def test_one_hostile_entry_file_does_not_stop_its_neighbours(tmp_path):
     for name in sorted(os.listdir(directory)):
         path = f"timesheet.d/alex/2026/10/{name}"
         parsed[name] = ts.parse_entry((directory / name).read_bytes(), path=path)
-    assert time.monotonic() - began < 5.0
+    # Guards against unbounded parsing (a blow-up), not speed; a loaded runner took 6.4 s.
+    assert time.monotonic() - began < 30.0
 
     assert parsed[ts.entry_path(good).name] == (good, [])
     assert all(len(problem) < 300 for _entry_, problems in parsed.values() for problem in problems)
@@ -370,7 +371,8 @@ def test_hostile_files_reach_the_platform_entries_view_as_problem_rows(tmp_path)
         timetrack_entries._file_row(path, raw, "mirror", handlers, ledgers, {})
         for path, raw in timetrack_entries._mirror_files(tmp_path, "alex")
     ]
-    assert time.monotonic() - began < 5.0
+    # Guards against unbounded parsing (a blow-up), not speed; a loaded runner took 6.4 s.
+    assert time.monotonic() - began < 30.0
     problems = {PurePosixPath(row["path"]).name: row["problems"] for row in rows}
     assert problems.pop(ts.entry_path(good).name) == []
     expected = {
@@ -869,7 +871,8 @@ def test_one_hostile_handler_does_not_stop_the_others_loading(tmp_path):
 
     began = time.monotonic()
     handlers, problems = ts.load_handlers(tmp_path)
-    assert time.monotonic() - began < 5.0
+    # Guards against unbounded parsing (a blow-up), not speed; a loaded runner took 6.4 s.
+    assert time.monotonic() - began < 30.0
 
     assert sorted(handlers) == ["timesheet", "tracker-x"]
     assert [problem.split(":", 1)[0] for problem in problems] == [
@@ -1203,3 +1206,86 @@ def test_package_imports_only_stdlib_and_yaml():
 def test_all_names_resolve():
     for name in ts.__all__:
         assert hasattr(ts, name), name
+
+
+# ---------------------------------------------------------------------------
+# away spans (issue #753)
+# ---------------------------------------------------------------------------
+
+AWAY_START = datetime(2026, 10, 27, 9, 10, tzinfo=UTC)
+AWAY_END = datetime(2026, 10, 27, 9, 30, tzinfo=UTC)
+
+
+def test_away_round_trips_last_and_is_left_out_when_empty():
+    span = ts.Away(start=AWAY_START, end=AWAY_END, note="reviewing PRs")
+    entry = _entry(issues=[ISSUE], away=[span])
+    data = yaml.safe_load(entry.to_yaml())
+    assert list(data)[-1] == "away"
+    assert data["away"] == [{"start": "2026-10-27T09:10:00Z", "end": "2026-10-27T09:30:00Z",
+                             "note": "reviewing PRs"}]
+    parsed, problems = ts.parse_entry(entry.to_yaml())
+    assert problems == [] and parsed == entry
+    assert "away" not in _entry().to_dict()
+    entry, problems = ts.parse_entry(_entry().to_yaml() + "away:\n")
+    assert problems == [] and entry.away == []
+
+
+def test_unusable_away_items_are_dropped_with_a_problem_and_the_entry_kept():
+    text = _entry().to_yaml() + textwrap.dedent(
+        """\
+        away:
+        - start: '2026-10-27T09:10:00Z'
+          end: '2026-10-27T09:30:00Z'
+          note: reviewing PRs
+          extra: 1
+        - just-a-string
+        - start: '2026-10-27T09:30:00Z'
+          end: '2026-10-27T09:10:00Z'
+          note: backwards
+        - start: '2026-10-27T09:10:00Z'
+          end: '2026-10-27T09:30:00Z'
+          note: ''
+        - start: '2026-10-27T09:10:00Z'
+          note: no end
+        """
+    )
+    entry, problems = ts.parse_entry(text)
+    assert entry is not None
+    assert entry.away == [ts.Away(start=AWAY_START, end=AWAY_END, note="reviewing PRs")]
+    assert problems == [
+        "away[0].extra: unknown key",
+        "away[1]: must be a mapping with start, end and note, not 'just-a-string'",
+        "away[2]: an away span ends before it starts",
+        "away[3]: an away span needs a note",
+        "away[4]: None is not an ISO 8601 timestamp",
+    ]
+
+
+def test_away_that_is_not_a_list_is_a_problem_not_fatal():
+    entry, problems = ts.parse_entry(_entry().to_yaml() + "away: reviewing\n")
+    assert entry is not None and entry.away == []
+    assert problems == ["away: must be a list, not 'reviewing'"]
+
+
+def test_a_parser_without_the_away_key_still_reads_the_entry(monkeypatch):
+    # A sync process on an lmer_timesheet from before #753.
+    monkeypatch.setattr(entry_module, "ENTRY_KEYS", tuple(k for k in ENTRY_KEYS if k != "away"))
+    monkeypatch.setattr(entry_module, "_parse_away", lambda raw, problems: [])
+    text = _entry(away=[ts.Away(start=AWAY_START, end=AWAY_END, note="reviewing PRs")]).to_yaml()
+    entry, problems = ts.parse_entry(text)
+    assert entry is not None
+    assert problems == ["away: unknown key"]
+
+
+def test_an_away_note_over_the_limit_is_refused():
+    with pytest.raises(ValueError, match="longer than"):
+        ts.Away(start=AWAY_START, end=AWAY_END, note="x" * (ts.MAX_AWAY_NOTE_CHARS + 1))
+
+
+def test_an_away_span_across_a_dst_fold_compares_in_utc():
+    zone = ZoneInfo("America/New_York")
+    before = datetime(2026, 11, 1, 1, 50, tzinfo=zone)            # 05:50Z, EDT
+    after = datetime(2026, 11, 1, 1, 10, fold=1, tzinfo=zone)     # 06:10Z, EST
+    assert ts.Away(start=before, end=after, note="call").end == after
+    with pytest.raises(ValueError, match="ends before it starts"):
+        ts.Away(start=after, end=before, note="call")

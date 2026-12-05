@@ -6,6 +6,7 @@
 - **ALWAYS** write documentation for new features and APIs
 - **ALWAYS** deliver specs, plans, and reports as Markdown (`.md`) — never docx/pdf/binary documents
 - **ALWAYS** check that ALL tests pass before declaring anything complete
+- **NEVER** pipe gate commands through `tail`/`head` — a pipe hides the exit status; read gate-push's final `GATE-PUSH:` line
 - **ALWAYS** check git rules before commit
 - **NEVER** push to any repository without explicit permission (except allow list)
 - **ALWAYS** use required gates for routine commits within authorized work; respect explicit user holds
@@ -100,11 +101,14 @@ Read the installed rule files with your file-reading tool or these commands:
 To read all global rules, run `cat /Agents/global/AGENTS.md /Agents/global/rules/*.md`.
 
 ### 🔒 Gate Commands (MANDATORY)
-- `gate-check` - Run all checks without committing
-- `gate-commit -m "message"` - Check and commit if passes
-- `gate-push` - Check repository and push if allowed
+- `lmer gate check` (compat alias: `gate-check`) - Run all checks without committing
+- `lmer gate commit -m "message"` (compat alias: `gate-commit`) - Check and commit if passes
+- `lmer gate push` (compat alias: `gate-push`) - Check repository and push if allowed
 
-**Invoke these bare, NOT as `bin/gate-*`.** They are on `$PATH` (installed at `/Agents/global/bin/`). The `bin/gate-*` form is ONLY valid when `LMER_SELF_DEV=1` (developing lmer itself), where it resolves to the in-workspace development copy.
+**Invoke via `lmer gate ...` or bare `gate-*` — NOT as `bin/gate-*`.** They are on `$PATH` (installed at `/Agents/global/bin/`). The `bin/gate-*` form is ONLY valid when `LMER_SELF_DEV=1` (developing lmer itself), where it resolves to the in-workspace development copy.
+
+For full environment diagnostics, run `lmer doctor` (or `doctor`).
+
 
 **Timeouts**: Gate commands run tests and pre-commit hooks and can take several minutes. When invoking via the Bash tool, always set `timeout` to at least `300000` (5 minutes). Do not accept the default 2-minute timeout for gate commands.
 
@@ -385,18 +389,33 @@ Claude Code provides dedicated tools that are always permitted and give better o
 - **Edit** instead of `sed`, `awk` — for modifying files
 - **Write** instead of `echo >`, `cat <<EOF` — for creating files
 
-### Environment Information
-Use `env` (already permitted) to inspect environment variables. Do NOT use elaborate `echo` chains:
+### Environment variables: names, never values
+**NEVER print the environment.** Your environment holds forge tokens and other
+secrets, and anything a command prints lands in the model context, the API
+request and the session transcript stored on the host. That rules out a bare
+`env`, `printenv` (with or without a name), a bare `set`, `export -p` and
+`declare -p`. Filtering does not help: `env | grep X` prints the matching
+lines, values included.
 
-**Bad** (triggers permission prompt):
+List variable names only (bash builtin, prints no values):
 ```bash
-echo "VAR1=$VAR1"; echo "VAR2=$VAR2"; env | grep -i '_TOKEN' | sed 's/=.*/=***/'
+compgen -e
+```
+```bash
+compgen -e GITLAB_TOKEN
+```
+The second form lists the names that start with `GITLAB_TOKEN`.
+
+Check that one variable is non-empty without printing it; the exit status is the
+answer, and `${VAR:+set}` expands to `set` or nothing, so not even shell tracing
+shows the value:
+```bash
+test -n "${GITLAB_TOKEN:+set}"
 ```
 
-**Good** (runs without prompting):
-```bash
-env
-```
+Use a secret only by reference, as `"$VAR"` inside the command that needs it.
+Never `echo` it, and never run a command that references a secret under shell
+tracing (`set -x`, `bash -x`): tracing prints the expanded value.
 
 ### Commit Messages
 Keep gate-commit messages on a single line or use simple multi-line format. Do NOT use `$(cat <<'EOF' ...)` subshells:
