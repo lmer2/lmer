@@ -136,6 +136,29 @@ def test_concurrent_publishers_serialise_through_the_platform(server, repo, tmp_
     assert sorted(_subjects(repo)) == ["README.md", "w0.md", "w1.md", "w2.md", "w3.md"]
 
 
+def test_sequential_git_calls_cannot_outrun_slot_release(repo, platform_dir, tmp_path, monkeypatch):
+    # With one slot and a slow teardown scan, the client must not get EOF and
+    # reconnect before the server has returned its slot to the semaphore.
+    monkeypatch.setattr(work_git, "MAX_CONNECTIONS", 1)
+    real_group_running = work_git._group_running
+
+    def slow_group_running(pgid):
+        time.sleep(0.05)
+        return real_group_running(pgid)
+
+    monkeypatch.setattr(work_git, "_group_running", slow_group_running)
+    srv = work_git.WorkGitServer(repo, platform_dir).start()
+    try:
+        clone = _clone(srv, tmp_path / "w")
+        _commit(clone, "one.md")
+        _git("push", "-q", "origin", "HEAD:main", cwd=clone)
+        for _ in range(5):
+            listed = _git("-c", "protocol.ext.allow=always", "ls-remote", _url(srv), check=False)
+            assert listed.returncode == 0, listed.stderr
+    finally:
+        srv.stop()
+
+
 def test_a_corrupt_object_is_rejected_by_fsck(server, repo, tmp_path):
     clone = _clone(server, tmp_path / "w")
     tree = _git("write-tree", cwd=clone).stdout.strip()

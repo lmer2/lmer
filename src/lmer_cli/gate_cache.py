@@ -134,17 +134,22 @@ CACHE_ENTRY_MODE = 0o600
 #: None of these can reach the suite's behaviour, and all of them churn
 #: between invocations: ``_`` is the shell's last-argument variable (a
 #: different value for every command typed), ``SHLVL`` counts nested shells,
-#: ``OLDPWD`` remembers where a ``cd`` came from, and ``__MISE_SESSION`` is
-#: the token mise's shell activation mints per interactive shell — it names a
+#: ``OLDPWD`` remembers where a ``cd`` came from, ``__MISE_SESSION`` is the
+#: token mise's shell activation mints per interactive shell — it names a
 #: shell session, is read by nothing but mise's own hooks, and made the cache
-#: inert across login shells while it was in the key. ``PWD`` is deliberately
-#: NOT here — the directory a suite runs in is part of the run.
+#: inert across login shells while it was in the key — and
+#: ``ANTIGRAVITY_SOURCE_METADATA`` is the per-tool-call invocation metadata
+#: Antigravity CLI injects into child commands (read by nothing in the suite).
+#: ``PWD`` is deliberately NOT here — the directory a suite runs in is part of
+#: the run.
 #:
 #: The entry-side environment check (:func:`environment_mismatch`) is what
 #: keeps a wrong prediction here visible: a variable this list should name but
 #: does not costs suite runs while saying, on every one of them, which
 #: variable is doing it.
-VOLATILE_ENV_NAMES = frozenset({"_", "SHLVL", "OLDPWD", "__MISE_SESSION"})
+VOLATILE_ENV_NAMES = frozenset(
+    {"_", "SHLVL", "OLDPWD", "__MISE_SESSION", "ANTIGRAVITY_SOURCE_METADATA"}
+)
 
 #: How long a recorded pass may be reused, and the horizon the opportunistic
 #: prune sweeps. A week is far past any real "did this tree already pass?"

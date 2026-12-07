@@ -1,0 +1,3 @@
+fixed:
+  - "`WorkGitServer` now releases its connection slot before shutting down and closing a cleanly finished client socket, preventing rapid sequential or concurrent local work-repo git operations from outrunning teardown and hitting spurious `busy` refusals."
+  - Exclude `ANTIGRAVITY_SOURCE_METADATA` from the gate test-result cache environment digest (`gate_cache.VOLATILE_ENV_NAMES`) so `gate-commit` and `gate-push` reuse a passing `gate-check` across Antigravity CLI tool invocations.

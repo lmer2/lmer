@@ -167,6 +167,12 @@ class TestCacheEnvironment:
         digests and zero hits. Nothing but mise's own hooks reads it."""
         assert "__MISE_SESSION" in gate_cache.VOLATILE_ENV_NAMES
 
+    def test_the_per_invocation_antigravity_metadata_is_dropped(self):
+        """Antigravity CLI injects a fresh metadata token on every tool call;
+        keying on it prevents gate-commit/gate-push from reusing gate-check's
+        pass across separate tool invocations."""
+        assert "ANTIGRAVITY_SOURCE_METADATA" in gate_cache.VOLATILE_ENV_NAMES
+
     def test_the_directory_the_suite_runs_in_is_kept(self):
         assert "PWD" not in gate_cache.VOLATILE_ENV_NAMES
 
