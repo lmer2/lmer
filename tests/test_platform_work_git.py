@@ -138,23 +138,44 @@ def test_concurrent_publishers_serialise_through_the_platform(server, repo, tmp_
 
 def test_sequential_git_calls_cannot_outrun_slot_release(repo, platform_dir, tmp_path, monkeypatch):
     # With one slot and a slow teardown scan, the client must not get EOF and
-    # reconnect before the server has returned its slot to the semaphore.
+    # exit/reconnect before the server has returned its slot to the semaphore.
     monkeypatch.setattr(work_git, "MAX_CONNECTIONS", 1)
     real_group_running = work_git._group_running
 
     def slow_group_running(pgid):
-        time.sleep(0.05)
+        time.sleep(0.3)
         return real_group_running(pgid)
 
     monkeypatch.setattr(work_git, "_group_running", slow_group_running)
     srv = work_git.WorkGitServer(repo, platform_dir).start()
+    events = []
+    real_slots = srv._slots
+
+    class _TrackedSlots:
+        def acquire(self, blocking=True):
+            ok = real_slots.acquire(blocking=blocking)
+            if ok:
+                events.append("slot_acquired")
+            return ok
+
+        def release(self):
+            events.append("slot_released")
+            real_slots.release()
+
+    srv._slots = _TrackedSlots()
     try:
         clone = _clone(srv, tmp_path / "w")
+        assert events[-1] == "slot_released", events
+        events.append("client_done")
         _commit(clone, "one.md")
         _git("push", "-q", "origin", "HEAD:main", cwd=clone)
+        assert events[-1] == "slot_released", events
+        events.append("client_done")
         for _ in range(5):
             listed = _git("-c", "protocol.ext.allow=always", "ls-remote", _url(srv), check=False)
             assert listed.returncode == 0, listed.stderr
+            assert events[-1] == "slot_released", events
+            events.append("client_done")
     finally:
         srv.stop()
 

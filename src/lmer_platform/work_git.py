@@ -328,7 +328,7 @@ class WorkGitServer:
             worker.start()
 
     def _serve(self, conn: socket.socket) -> None:
-        needs_shutdown = False
+        started = [False]
         try:
             try:
                 header = _read_header(conn)
@@ -340,7 +340,7 @@ class WorkGitServer:
                     _refuse(conn, BAD_HEADER_MESSAGE)
                     return
                 conn.settimeout(None)
-                needs_shutdown = self._run(service, conn)
+                self._run(service, conn, started)
             except Exception:
                 logger.exception("platform_work_git_connection_failed")
             finally:
@@ -353,19 +353,20 @@ class WorkGitServer:
                     self._unserved.discard(conn)
                     self._workers.discard(threading.current_thread())
         finally:
-            if needs_shutdown:
+            if started[0]:
                 # Reaches any detached process that still holds a dup of the
-                # socket (e.g. a hook's setsid job) so the client gets EOF.
+                # socket (e.g. a hook's setsid job) so the client gets EOF,
+                # strictly after the slot is released above.
                 try:
                     conn.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
             conn.close()
 
-    def _run(self, service_name: str, conn: socket.socket) -> bool:
+    def _run(self, service_name: str, conn: socket.socket, started: Optional[list] = None) -> None:
         with self._lock:
             if self._stopping:
-                return False
+                return
             alive = self._alive[0]
             try:
                 proc = subprocess.Popen(
@@ -384,12 +385,14 @@ class WorkGitServer:
                 proc = None
                 failure = exc
             else:
+                if started is not None:
+                    started[0] = True
                 service = _Service(proc, conn)
                 self._services[proc.pid] = service
         if proc is None:
             logger.warning("platform_work_git_start_failed service=%s error=%s", service_name, failure)
             _refuse(conn, START_FAILED_MESSAGE.format(service=f"git-{service_name}"))
-            return False
+            return
         deadline = time.monotonic() + CONNECTION_MAX_SECONDS
         timed_out = False
         exited = False
@@ -438,7 +441,6 @@ class WorkGitServer:
                 returncode,
                 f" stderr={service.stderr.decode('utf-8', 'replace')[:500]!r}" if returncode else "",
             )
-        return exited
 
 
 def serve(config) -> Optional[WorkGitServer]:
