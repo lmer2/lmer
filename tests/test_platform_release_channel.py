@@ -18,6 +18,15 @@ import tempfile
 
 import pytest
 
+from lmer_cli.addons import (
+    DEFAULT_ADDON_REGISTRY,
+    PULL_FAILURE_BACKOFF_SECONDS,
+    addon_pull_failure_marker_path,
+    addon_pull_in_backoff,
+    addon_pull_marker_path,
+    ensure_addons,
+    record_addon_pull_failure,
+)
 from lmer_cli.build import DEFAULT_REGISTRY, _image_tag_for_version, next_release_sha
 from lmer_platform import container_run, daemon
 from lmer_platform.release_channel import (
@@ -121,7 +130,7 @@ class _Podman:
     def publish_next_release(self, sha: str = SHA, label: str | None = None) -> None:
         self.publish(CORE_SOURCE, {LOCAL_VERSION_LABEL: f"g{sha}" if label is None else label})
         self.publish(f"{REGISTRY}/addons/platform:{sha}")
-        self.publish(f"{DEFAULT_REGISTRY}-addon-service:latest")
+        self.publish(f"{DEFAULT_ADDON_REGISTRY}/service:latest")
 
     def _put(self, name: str, ref: str, labels: dict[str, str]) -> None:
         path = self.state / name
@@ -204,7 +213,7 @@ def test_versioned_addons_pin_to_the_gitlab_registry_and_floating_ones_stay_on_g
     tags, refs = addon_sources(["service", "platform"], SHA, REGISTRY, {})
     assert tags == {"service": "latest", "platform": SHA}
     assert refs == {
-        "service": f"{DEFAULT_REGISTRY}-addon-service:latest",
+        "service": f"{DEFAULT_ADDON_REGISTRY}/service:latest",
         "platform": f"{REGISTRY}/addons/platform:{SHA}",
     }
 
@@ -241,7 +250,7 @@ def test_next_release_pins_core_addon_and_sessions_to_one_commit(podman, monkeyp
     pulls = [c[1] for c in podman.verb_calls("pull")]
     assert pulls[0] == CORE_SOURCE
     assert f"{REGISTRY}/addons/platform:{SHA}" in pulls
-    assert f"{DEFAULT_REGISTRY}-addon-service:latest" in pulls
+    assert f"{DEFAULT_ADDON_REGISTRY}/service:latest" in pulls
     assert f"{REGISTRY}-addon-service:latest" not in pulls
     assert ["tag", CORE_SOURCE, f"lmer:{SHA}-core"] in podman.calls
 
@@ -327,7 +336,7 @@ def test_a_release_build_label_is_not_a_commit(podman, capsys):
 def test_a_failed_refresh_runs_the_cached_build(podman, capsys):
     podman.cache(CORE_SOURCE, {LOCAL_VERSION_LABEL: f"g{SHA}"})
     podman.publish(f"{REGISTRY}/addons/platform:{SHA}")
-    podman.publish(f"{DEFAULT_REGISTRY}-addon-service:latest")
+    podman.publish(f"{DEFAULT_ADDON_REGISTRY}/service:latest")
     rc = podman.launch("--release-channel", "next-release", env={"LMER_REGISTRY": REGISTRY})
     assert rc == 0
     assert "continuing with the cached copy" in capsys.readouterr().err
@@ -373,7 +382,7 @@ def test_an_explicit_image_wins_and_the_addon_follows_its_label(podman):
     explicit = f"{REGISTRY}:{SHA}-core"
     podman.cache(explicit, {LOCAL_VERSION_LABEL: f"g{SHA}"})
     podman.publish(f"{REGISTRY}/addons/platform:{SHA}")
-    podman.publish(f"{DEFAULT_REGISTRY}-addon-service:latest")
+    podman.publish(f"{DEFAULT_ADDON_REGISTRY}/service:latest")
     rc = podman.launch(
         "--release-channel", "next-release", "--image", explicit,
         env={"LMER_REGISTRY": REGISTRY},
@@ -456,7 +465,7 @@ def test_a_stale_service_addon_refreshes_from_ghcr(podman, monkeypatch):
     finally:
         marker.unlink(missing_ok=True)
     pulls = [c[1] for c in podman.verb_calls("pull")]
-    assert pulls == [CORE_SOURCE, f"{DEFAULT_REGISTRY}-addon-service:latest"]
+    assert pulls == [CORE_SOURCE, f"{DEFAULT_ADDON_REGISTRY}/service:latest"]
 
 
 def test_a_working_directory_dotenv_registry_reaches_the_container(podman, monkeypatch, capsys):
@@ -484,3 +493,61 @@ def test_a_forwarded_lmer_image_is_called_out(podman, capsys):
     )
     assert rc == 0
     assert f"sessions will not run lmer:{SHA}" in capsys.readouterr().err
+
+
+def test_next_release_session_addons_resolve_from_ghcr_standalone_repo(
+    podman, monkeypatch, tmp_path
+):
+    """Sessions on a next-release host pull floating addons from GHCR and back off failures (#781)."""
+    monkeypatch.setenv("LMER_REGISTRY", REGISTRY)
+    monkeypatch.delenv("LMER_ADDON_REGISTRY", raising=False)
+    monkeypatch.setattr("lmer_cli.addons.lmer_state_dir", lambda: tmp_path / "state")
+
+    node_ref = f"{DEFAULT_ADDON_REGISTRY}/node:latest"
+    claude_ref = f"{DEFAULT_ADDON_REGISTRY}/claude:latest"
+    podman.publish(node_ref)
+    podman.publish(claude_ref)
+
+    ok, resolved = ensure_addons("podman", ["node", "claude"], None, source_mode="registry")
+    assert ok is True
+    assert resolved == [
+        ("node", "lmer-addon-node:latest"),
+        ("claude", "lmer-addon-claude:latest"),
+    ]
+    pulls = [c[1] for c in podman.verb_calls("pull")]
+    assert pulls == [node_ref, claude_ref]
+    assert not any(ref.startswith(f"{REGISTRY}-addon-") for ref in pulls)
+
+    # Mark claude stale and drop it from the fake registry to force a failed daily refresh.
+    addon_pull_marker_path("claude").write_text("0\n", encoding="utf-8")
+    reg_file = podman.state / "registry.json"
+    reg_data = json.loads(reg_file.read_text(encoding="utf-8"))
+    del reg_data[claude_ref]
+    reg_file.write_text(json.dumps(reg_data), encoding="utf-8")
+
+    ok, resolved = ensure_addons(
+        "podman", ["claude"], None, pull_policy="daily", source_mode="registry"
+    )
+    assert ok is True
+    assert resolved == [("claude", "lmer-addon-claude:latest")]
+    assert [c[1] for c in podman.verb_calls("pull")].count(claude_ref) == 2
+    assert addon_pull_in_backoff("claude") is True
+    assert addon_pull_failure_marker_path("claude").is_file()
+
+    # Immediate subsequent session skips redundant failed pull during backoff.
+    ok, _ = ensure_addons(
+        "podman", ["claude"], None, pull_policy="daily", source_mode="registry"
+    )
+    assert ok is True
+    assert [c[1] for c in podman.verb_calls("pull")].count(claude_ref) == 2
+
+    # Once backoff expires and registry recovers, daily refresh succeeds again.
+    record_addon_pull_failure("claude", now=0.0)
+    assert addon_pull_in_backoff("claude", backoff_seconds=PULL_FAILURE_BACKOFF_SECONDS) is False
+    podman.publish(claude_ref)
+    ok, _ = ensure_addons(
+        "podman", ["claude"], None, pull_policy="daily", source_mode="registry"
+    )
+    assert ok is True
+    assert [c[1] for c in podman.verb_calls("pull")].count(claude_ref) == 3
+    assert addon_pull_in_backoff("claude") is False

@@ -276,7 +276,7 @@ class TestContainerfileSizeHygiene:
             for seg in re.split(r"\s*(?:&&|;)\s*", line)
             if re.search(r"\bmicrodnf\b.*\binstall\b", seg)
         ]
-        assert len(install_cmds) >= 10
+        assert len(install_cmds) >= 7
         for cmd in install_cmds:
             assert "--nodocs" in cmd, f"microdnf install missing --nodocs: {cmd}"
             assert "--setopt=install_weak_deps=0" in cmd, (
@@ -340,14 +340,19 @@ class TestContainerfileSizeHygiene:
         assert "target: base" in github_ci
 
     def test_addons_containerfile_defines_scratch_targets(self, project_root):
-        """Containerfile.addons defines FROM scratch targets for every registered addon."""
+        """Containerfile.addons defines only version-coupled targets; floating addons live in ghcr.io/lmer2/addons."""
         from lmer_cli.addons import ADDONS
 
         addons_text = (project_root / "Containerfile.addons").read_text(encoding="utf-8")
-        for name in ADDONS:
-            assert f"FROM scratch AS {name}" in addons_text, (
-                f"Containerfile.addons missing FROM scratch AS {name}"
-            )
+        for name, spec in ADDONS.items():
+            if spec.versioned:
+                assert f"FROM scratch AS {name}" in addons_text, (
+                    f"Containerfile.addons missing FROM scratch AS {name}"
+                )
+            else:
+                assert f"FROM scratch AS {name}" not in addons_text, (
+                    f"Floating addon {name!r} should come from ghcr.io/lmer2/addons, not Containerfile.addons"
+                )
 
     def test_package_managers_clean_build_caches(self, project_root):
         """npm and uv steps must not bake package caches into images, and mise is never invoked."""
@@ -362,11 +367,11 @@ class TestContainerfileSizeHygiene:
         collapsed = re.sub(r"\\\n\s*", " ", non_comment)
         runs = [line for line in collapsed.splitlines() if line.startswith("RUN ")]
 
-        npm_runs = [r for r in runs if "npm install -g" in r]
+        npm_runs = [r for r in runs if re.search(r"\bnpm\s+(?:install|ci)\b", r)]
         assert npm_runs
         for run in npm_runs:
             assert "rm -rf" in run and ".npm" in run, (
-                f"npm install RUN must clean npm cache: {run}"
+                f"npm install/ci RUN must clean npm cache: {run}"
             )
 
         assert not [r for r in runs if re.search(r"\bmise\b", r)]
@@ -381,14 +386,19 @@ class TestContainerfileSizeHygiene:
         for cmd in uv_cmds:
             assert "--no-cache" in cmd, f"uv command missing --no-cache: {cmd}"
 
-    def test_containerfile_sets_container_host_and_service_addon_ships_podman_remote(self, project_root):
-        """Session container sets CONTAINER_HOST; service addon ships podman-remote without global LD_LIBRARY_PATH."""
+    def test_containerfile_sets_container_host_and_service_addon_comes_from_standalone_registry(
+        self, project_root, monkeypatch
+    ):
+        """Session container sets CONTAINER_HOST; service addon resolves from ghcr.io/lmer2/addons."""
+        from lmer_cli.addons import registry_addon_image
+
+        monkeypatch.delenv("LMER_ADDON_REGISTRY", raising=False)
+        monkeypatch.delenv("LMER_REGISTRY", raising=False)
         base_cf = (project_root / "Containerfile").read_text(encoding="utf-8")
         addons_cf = (project_root / "Containerfile.addons").read_text(encoding="utf-8")
         assert "ENV CONTAINER_HOST=unix:///run/podman/podman.sock" in base_cf
-        assert "podman-remote" in addons_cf
-        assert "/opt/addons/service/env.sh" not in addons_cf
-        assert "/opt/addons/service/libexec/podman-remote" in addons_cf
+        assert "FROM scratch AS service" not in addons_cf
+        assert registry_addon_image("service") == "ghcr.io/lmer2/addons/service:latest"
         assert "docker-ce" not in base_cf
         assert "docker-ce" not in addons_cf
 

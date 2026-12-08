@@ -1,8 +1,10 @@
 """Runtime OCI addon overlay registry, dependency resolution, and auto-pull.
 
-Addons are tiny ``FROM scratch`` container images built from
-``Containerfile.addons`` and mounted read-only into session containers under
-``/opt/addons/<name>`` using Podman's native ``--mount=type=image`` support.
+Addons are tiny ``FROM scratch`` container images mounted read-only into session
+and platform containers under ``/opt/addons/<name>`` using Podman's native
+``--mount=type=image`` support. Version-coupled addons (``platform``) are built
+from ``Containerfile.addons``, while standalone tool and harness overlays live
+in ``ghcr.io/lmer2/addons/<name>:latest``.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from .util import get_bool_env
 ADDONS_MOUNT_ROOT = "/opt/addons"
 ADDONS_CONTAINERFILE = "Containerfile.addons"
 DEFAULT_ADDON_IMAGE_PREFIX = "lmer-addon-"
+DEFAULT_ADDON_REGISTRY = "ghcr.io/lmer2/addons"
 
 ADDONS_ENV = "LMER_ADDONS"
 NO_ADDONS_ENV = "LMER_NO_ADDONS"
@@ -43,6 +46,7 @@ ADDON_SOURCE_MODES = ("auto", "local", "registry")
 DEFAULT_ADDON_SOURCE = "auto"
 
 DAILY_PULL_MAX_AGE_SECONDS = 86400
+PULL_FAILURE_BACKOFF_SECONDS = 3600
 
 
 class UnknownAddonError(ValueError):
@@ -79,7 +83,7 @@ ADDONS: dict[str, AddonSpec] = {
     ),
     "claude": AddonSpec(
         name="claude",
-        description="Claude Code native CLI and preinstalled superpowers plugin",
+        description="Claude Code native CLI",
         cache_bust_arg="CLAUDE_CACHE_BUST",
     ),
     "codex": AddonSpec(
@@ -152,6 +156,22 @@ def resolve_addon_source_mode(explicit: str | None = None) -> str:
     return mode
 
 
+def has_local_addon_target(repo_root: Path | None, name: str) -> bool:
+    """Return True if *repo_root*'s ``Containerfile.addons`` defines target *name*."""
+    if repo_root is None:
+        return False
+    path = repo_root / ADDONS_CONTAINERFILE
+    if not path.is_file():
+        return False
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return bool(
+        re.search(rf"^FROM\s+\S+\s+AS\s+{re.escape(name)}\s*$", text, re.MULTILINE)
+    )
+
+
 def resolve_addon_tag(
     name: str,
     repo_root: Path | None = None,
@@ -172,10 +192,8 @@ def resolve_addon_tag(
         return spec.tag
 
     mode = resolve_addon_source_mode(source_mode)
-    has_local_addons = (
-        repo_root is not None and (repo_root / ADDONS_CONTAINERFILE).exists()
-    )
-    use_local = mode == "local" or (mode == "auto" and has_local_addons)
+    has_local_target = has_local_addon_target(repo_root, name)
+    use_local = mode == "local" or (mode == "auto" and has_local_target)
     if use_local:
         return spec.tag
 
@@ -203,9 +221,13 @@ def registry_addon_image(
         addon_reg = (os.environ.get(ADDON_REGISTRY_ENV) or "").strip()
         if addon_reg:
             return f"{addon_reg.rstrip('/')}/{spec.name}:{resolved_tag}"
+        if not spec.versioned:
+            return f"{DEFAULT_ADDON_REGISTRY}/{spec.name}:{resolved_tag}"
         base_reg = (os.environ.get("LMER_REGISTRY") or DEFAULT_REGISTRY).strip()
         return f"{base_reg.rstrip('/')}-addon-{spec.name}:{resolved_tag}"
-    return f"{registry.rstrip('/')}-addon-{spec.name}:{resolved_tag}"
+    if spec.versioned:
+        return f"{registry.rstrip('/')}-addon-{spec.name}:{resolved_tag}"
+    return f"{registry.rstrip('/')}/{spec.name}:{resolved_tag}"
 
 
 def resolve_addons(
@@ -285,6 +307,11 @@ def addon_pull_marker_path(name: str) -> Path:
     return lmer_state_dir() / "addon-pulls" / f"{name}.ts"
 
 
+def addon_pull_failure_marker_path(name: str) -> Path:
+    """Path holding the last failed registry pull epoch timestamp for *name*."""
+    return lmer_state_dir() / "addon-pulls" / f"{name}.fail.ts"
+
+
 def addon_is_stale(
     name: str,
     *,
@@ -302,8 +329,25 @@ def addon_is_stale(
     return (current_time - recorded) >= max_age_seconds
 
 
+def addon_pull_in_backoff(
+    name: str,
+    *,
+    backoff_seconds: float = PULL_FAILURE_BACKOFF_SECONDS,
+    now: float | None = None,
+) -> bool:
+    """Return True if *name* failed a refresh within *backoff_seconds*."""
+    marker = addon_pull_failure_marker_path(name)
+    try:
+        raw = marker.read_text(encoding="utf-8").strip()
+        recorded = float(raw)
+    except (OSError, ValueError):
+        return False
+    current_time = time.time() if now is None else now
+    return (current_time - recorded) < backoff_seconds
+
+
 def record_addon_pull(name: str, *, now: float | None = None) -> None:
-    """Record the current pull timestamp for addon *name* (best-effort)."""
+    """Record the current pull timestamp for addon *name* and clear any failure backoff."""
     marker = addon_pull_marker_path(name)
     current_time = time.time() if now is None else now
     try:
@@ -311,6 +355,21 @@ def record_addon_pull(name: str, *, now: float | None = None) -> None:
         marker.write_text(f"{current_time:.3f}\n", encoding="utf-8")
     except OSError as exc:
         warning(f"⚠️  Could not record addon pull timestamp for {name}: {exc}")
+    try:
+        addon_pull_failure_marker_path(name).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def record_addon_pull_failure(name: str, *, now: float | None = None) -> None:
+    """Record a failed registry refresh timestamp for addon *name* (best-effort)."""
+    marker = addon_pull_failure_marker_path(name)
+    current_time = time.time() if now is None else now
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(f"{current_time:.3f}\n", encoding="utf-8")
+    except OSError as exc:
+        warning(f"⚠️  Could not record addon pull failure timestamp for {name}: {exc}")
 
 
 _PLATFORM_WEB_IGNORED_DIRS = frozenset({"node_modules", "dist"})
@@ -458,28 +517,44 @@ def build_addons(
     pull: bool = True,
     bust_cache: bool = False,
 ) -> bool:
-    """Build all requested addons from a local checkout's ``Containerfile.addons``."""
+    """Build local ``Containerfile.addons`` targets or pull standalone floating addons."""
     names = [n for n in addon_names]
     if not names:
         return True
-    if repo_root is None or not (repo_root / ADDONS_CONTAINERFILE).exists():
-        error(f"No {ADDONS_CONTAINERFILE} found in repo root")
-        return False
     for name in names:
+        spec = ADDONS.get(name)
+        if spec is None:
+            raise UnknownAddonError(name)
         local_ref = local_addon_image(name)
         if force and image_exists(runtime, local_ref):
             info(f"Removing existing addon image {local_ref}...")
             if not delete_image(runtime, local_ref):
                 error(f"Failed to remove existing addon image {local_ref}")
                 return False
-        rc = build_addon_local(
-            runtime, name, repo_root, pull=pull, bust_cache=bust_cache
-        )
-        if rc != 0:
-            error(f"Addon {name!r} build failed with exit code {rc}")
+        if has_local_addon_target(repo_root, name):
+            assert repo_root is not None
+            rc = build_addon_local(
+                runtime, name, repo_root, pull=pull, bust_cache=bust_cache
+            )
+            if rc != 0:
+                error(f"Addon {name!r} build failed with exit code {rc}")
+                return False
+            record_addon_local_build(name, repo_root)
+            success(f"Addon {name} built ({local_ref})")
+        elif not spec.versioned:
+            info(
+                f"Addon {name!r} has no local target in {ADDONS_CONTAINERFILE}; "
+                f"pulling from {registry_addon_image(name)}..."
+            )
+            rc = pull_addon(runtime, name)
+            if rc != 0:
+                error(f"Addon {name!r} pull failed with exit code {rc}")
+                return False
+            record_addon_pull(name)
+            success(f"Addon {name} pulled ({local_ref})")
+        else:
+            error(f"No {ADDONS_CONTAINERFILE} target {name!r} found in repo root")
             return False
-        record_addon_local_build(name, repo_root)
-        success(f"Addon {name} built ({local_ref})")
     return True
 
 
@@ -500,10 +575,10 @@ def ensure_addons(
     *tags* and *remote_refs* override, per addon, the resolved tag and the
     image pulled for it (the next-release channel's pins, #780).
     Honors ``LMER_ADDON_PULL`` (``daily`` default refreshes overlays older than
-    24h, falling back fail-soft to the cached local image when offline or when
-    a refresh build fails). In local checkout mode, changes to
-    ``Containerfile.addons`` also trigger a rebuild unless auto-build or
-    refresh is disabled.
+    24h with a 1-hour backoff after a failed refresh, falling back fail-soft to
+    the cached local image). Local builds apply per addon whenever
+    ``Containerfile.addons`` defines that target (``platform`` in this repo;
+    floating addons come from ``ghcr.io/lmer2/addons/<name>:latest``).
     """
     names = list(addon_names)
     if not names:
@@ -511,15 +586,13 @@ def ensure_addons(
 
     policy = resolve_addon_pull_policy(pull_policy)
     mode = resolve_addon_source_mode(source_mode)
-    has_local_addons = (
-        repo_root is not None and (repo_root / ADDONS_CONTAINERFILE).exists()
-    )
-    use_local = mode == "local" or (mode == "auto" and has_local_addons)
     no_auto_build = skip_build or get_bool_env("LMER_NO_AUTO_BUILD")
 
     resolved: list[tuple[str, str]] = []
     for name in names:
         spec = ADDONS[name]
+        has_local_target = has_local_addon_target(repo_root, name)
+        use_local = mode == "local" or (mode == "auto" and has_local_target)
         tag = (tags or {}).get(name) or resolve_addon_tag(
             name, repo_root, source_mode=mode
         )
@@ -536,9 +609,17 @@ def ensure_addons(
                         f"Addon image {local_ref} not found and auto-build is disabled"
                     )
                     return False, []
-                if not has_local_addons:
-                    error(f"No {ADDONS_CONTAINERFILE} found in repo root to build addon {name!r}")
+                if not has_local_target:
+                    if spec.versioned:
+                        error(f"Addon {name!r} is not defined in {ADDONS_CONTAINERFILE}")
+                    else:
+                        error(
+                            f"Addon {name!r} is not defined in {ADDONS_CONTAINERFILE}; "
+                            "standalone recipes live at https://github.com/lmer2/addons "
+                            f"(unset {ADDON_SOURCE_ENV}=local to pull prebuilt images)"
+                        )
                     return False, []
+                assert repo_root is not None
                 rc = build_addon_local(runtime, name, repo_root, **tag_kwargs)
                 if rc != 0:
                     error(f"Addon {name!r} build failed with exit code {rc}")
@@ -547,7 +628,8 @@ def ensure_addons(
                 resolved.append((name, local_ref))
                 continue
 
-            if has_local_addons and not no_auto_build and policy != "never":
+            if has_local_target and not no_auto_build and policy != "never":
+                assert repo_root is not None
                 recorded = read_addon_local_build(name)
                 current_hash = addon_input_hash(repo_root, name=name)
                 input_changed = recorded is None or recorded[0] != current_hash
@@ -576,7 +658,7 @@ def ensure_addons(
             resolved.append((name, local_ref))
             continue
 
-        # Registry mode (installed CLI, or LMER_ADDON_SOURCE=registry)
+        # Registry mode (standalone addons, installed CLI, or LMER_ADDON_SOURCE=registry)
         if not exists:
             if no_auto_build or policy == "never":
                 error(
@@ -589,14 +671,23 @@ def ensure_addons(
                     f"Failed to pull required addon {name!r} from "
                     f"{remote_ref or registry_addon_image(name, tag=tag)}."
                 )
-                error("Build locally from a checkout (`lmer build --local <checkout> --addon all`, or `--addon <name>`) or check registry access.")
+                if spec.versioned:
+                    error("Build locally from a checkout (`lmer build --local <checkout> --addon platform`) or check registry access.")
+                else:
+                    error(
+                        f"Check registry access (or override with {ADDON_REGISTRY_ENV}; "
+                        "floating addon recipes live in https://github.com/lmer2/addons)."
+                    )
                 return False, []
             record_addon_pull(name)
             resolved.append((name, local_ref))
             continue
 
         should_refresh = policy == "always" or (
-            policy == "daily" and not spec.versioned and addon_is_stale(name)
+            policy == "daily"
+            and not spec.versioned
+            and addon_is_stale(name)
+            and not addon_pull_in_backoff(name)
         )
         if should_refresh and not skip_build:
             rc = pull_addon(runtime, name, **pull_kwargs)
@@ -604,9 +695,11 @@ def ensure_addons(
                 record_addon_pull(name)
                 success(f"Refreshed addon {name} ({local_ref})")
             else:
+                record_addon_pull_failure(name)
                 warning(
                     f"⚠️  Could not refresh addon {name!r} from registry "
-                    f"(exit {rc}); continuing with cached {local_ref}"
+                    f"(exit {rc}); continuing with cached {local_ref} "
+                    f"(will retry after {PULL_FAILURE_BACKOFF_SECONDS // 60}m)"
                 )
         resolved.append((name, local_ref))
 

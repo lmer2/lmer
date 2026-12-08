@@ -82,8 +82,8 @@ understanding why sessions survive a platform restart.
 Running the orchestrator platform (control plane + UI) in the minimal `core`
 container image with the `platform` and `service` OCI overlay addons via
 `lmer platform --container`:
-- What each artifact holds (`Containerfile` `--target core` vs `base`, and
-  `Containerfile.addons` `--target platform` + `--target service`)
+- What each artifact holds (`Containerfile` `--target core` vs `base`,
+  `Containerfile.addons` `--target platform`, and `ghcr.io/lmer2/addons/service:latest`)
 - The path-identity invariant (`$HOME/.lmer` mounted at the identical absolute
   path) and exactly what a renamed mount breaks
 - What to mount, including the credential paths that live outside `~/.lmer`

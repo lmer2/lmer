@@ -13,18 +13,24 @@ from lmer_cli.addons import (
     ADDONS,
     ADDONS_MOUNT_ROOT,
     DAILY_PULL_MAX_AGE_SECONDS,
+    DEFAULT_ADDON_REGISTRY,
+    PULL_FAILURE_BACKOFF_SECONDS,
     UnknownAddonError,
     addon_input_hash,
     addon_is_stale,
+    addon_pull_failure_marker_path,
+    addon_pull_in_backoff,
     build_addon_local,
     build_addon_mounts,
     build_addons,
     ensure_addons,
+    has_local_addon_target,
     local_addon_image,
     parse_addon_list,
     pull_addon,
     record_addon_local_build,
     record_addon_pull,
+    record_addon_pull_failure,
     registry_addon_image,
     resolve_addon_pull_policy,
     resolve_addon_source_mode,
@@ -143,11 +149,28 @@ class TestPolicyAndNaming:
     def test_registry_addon_image_uses_default_and_override(self, monkeypatch):
         monkeypatch.delenv("LMER_ADDON_REGISTRY", raising=False)
         monkeypatch.delenv("LMER_REGISTRY", raising=False)
-        assert registry_addon_image("pi") == "ghcr.io/lmer2/lmer-addon-pi:latest"
+        assert registry_addon_image("pi") == f"{DEFAULT_ADDON_REGISTRY}/pi:latest"
+        assert registry_addon_image("claude") == f"{DEFAULT_ADDON_REGISTRY}/claude:latest"
+        assert registry_addon_image("service") == f"{DEFAULT_ADDON_REGISTRY}/service:latest"
+        assert registry_addon_image("platform", tag="abc1234") == "ghcr.io/lmer2/lmer-addon-platform:abc1234"
+
         monkeypatch.setenv("LMER_REGISTRY", "reg.example.com/team/lmer")
-        assert registry_addon_image("pi") == "reg.example.com/team/lmer-addon-pi:latest"
+        # Floating addons ignore LMER_REGISTRY and stay on ghcr.io/lmer2/addons.
+        assert registry_addon_image("pi") == f"{DEFAULT_ADDON_REGISTRY}/pi:latest"
+        assert registry_addon_image("service") == f"{DEFAULT_ADDON_REGISTRY}/service:latest"
+        assert registry_addon_image("platform", tag="abc1234") == "reg.example.com/team/lmer-addon-platform:abc1234"
+
         monkeypatch.setenv("LMER_ADDON_REGISTRY", "reg.example.com/team/addons")
         assert registry_addon_image("pi") == "reg.example.com/team/addons/pi:latest"
+        assert registry_addon_image("platform", tag="abc1234") == "reg.example.com/team/addons/platform:abc1234"
+
+    def test_has_local_addon_target_checks_exact_stage_name(self, tmp_path):
+        assert has_local_addon_target(None, "platform") is False
+        assert has_local_addon_target(tmp_path, "platform") is False
+        (tmp_path / "Containerfile.addons").write_text("FROM scratch AS platform\n")
+        assert has_local_addon_target(tmp_path, "platform") is True
+        assert has_local_addon_target(tmp_path, "claude") is False
+        assert has_local_addon_target(tmp_path, "plat") is False
 
     def test_build_addon_mounts_emits_ro_image_mounts(self):
         args = build_addon_mounts(
@@ -162,6 +185,10 @@ class TestPolicyAndNaming:
 
 
 class TestBuildAndEnsureAddons:
+    @pytest.fixture(autouse=True)
+    def _isolate_addon_state(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("lmer_cli.addons.lmer_state_dir", lambda: tmp_path / "state")
+
     def test_build_addon_local_argv(self, tmp_path):
         with patch("lmer_cli.addons.subprocess.call", return_value=0) as mock_call, \
              patch("lmer_cli.addons.time.time", return_value=1234567890):
@@ -184,8 +211,18 @@ class TestBuildAndEnsureAddons:
         ]
         assert mock_call.call_args[1]["cwd"] == str(tmp_path)
 
-    def test_build_addons_requires_addons_containerfile(self, tmp_path):
-        assert build_addons("podman", ["node"], tmp_path) is False
+    def test_build_addons_versioned_requires_addons_containerfile_target(self, tmp_path):
+        assert build_addons("podman", ["platform"], tmp_path) is False
+
+    def test_build_addons_pulls_floating_addon_without_local_target(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("LMER_ADDON_REGISTRY", raising=False)
+        monkeypatch.delenv("LMER_REGISTRY", raising=False)
+        (tmp_path / "Containerfile.addons").write_text("FROM scratch AS platform\n")
+        with patch("lmer_cli.addons.pull_addon", return_value=0) as mock_pull:
+            ok = build_addons("podman", ["claude"], tmp_path)
+        assert ok is True
+        mock_pull.assert_called_once_with("podman", "claude")
+        assert addon_is_stale("claude") is False
 
     def test_ensure_addons_local_builds_missing_when_allowed(self, tmp_path):
         (tmp_path / "Containerfile.addons").write_text("FROM scratch AS node\n")
@@ -195,6 +232,34 @@ class TestBuildAndEnsureAddons:
         assert ok is True
         assert resolved == [("node", "lmer-addon-node:latest")]
         mock_build.assert_called_once_with("podman", "node", tmp_path)
+
+    def test_ensure_addons_mixed_platform_and_floating_in_checkout(self, tmp_path):
+        (tmp_path / "Containerfile.addons").write_text("FROM scratch AS platform\n")
+        with patch("lmer_cli.addons.image_exists", return_value=False), \
+             patch("lmer_cli.addons.pull_addon", return_value=0) as mock_pull, \
+             patch("lmer_cli.addons.build_addon_local", return_value=0) as mock_build:
+            ok, resolved = ensure_addons("podman", ["claude", "platform"], tmp_path)
+        assert ok is True
+        assert resolved == [
+            ("claude", "lmer-addon-claude:latest"),
+            ("platform", "lmer-addon-platform:latest"),
+        ]
+        mock_pull.assert_called_once_with("podman", "claude")
+        mock_build.assert_called_once_with("podman", "platform", tmp_path)
+
+    def test_ensure_addons_local_source_mode_rejects_missing_floating_target(
+        self, tmp_path, capsys
+    ):
+        (tmp_path / "Containerfile.addons").write_text("FROM scratch AS platform\n")
+        with patch("lmer_cli.addons.image_exists", return_value=False):
+            ok, resolved = ensure_addons(
+                "podman", ["claude"], tmp_path, source_mode="local"
+            )
+        assert ok is False
+        assert resolved == []
+        out = capsys.readouterr().out
+        assert "github.com/lmer2/addons" in out
+        assert "LMER_ADDON_SOURCE=local" in out
 
     def test_ensure_addons_local_rebuilds_on_input_change_and_daily_staleness(
         self, tmp_path, capsys
@@ -232,7 +297,7 @@ class TestBuildAndEnsureAddons:
 
     def test_ensure_addons_registry_daily_refresh_and_offline_fallback(self, capsys):
         record_addon_pull("pi", now=time.time() - DAILY_PULL_MAX_AGE_SECONDS - 10)
-        # Stale + cached + pull fails -> fail-soft warning, keeps cached image.
+        # Stale + cached + pull fails -> fail-soft warning, keeps cached image, records backoff.
         with patch("lmer_cli.addons.image_exists", return_value=True), \
              patch("lmer_cli.addons.pull_addon", return_value=1) as mock_pull:
             ok, resolved = ensure_addons(
@@ -242,6 +307,56 @@ class TestBuildAndEnsureAddons:
         assert resolved == [("pi", "lmer-addon-pi:latest")]
         mock_pull.assert_called_once()
         assert "continuing with cached" in capsys.readouterr().out
+
+    def test_ensure_addons_registry_daily_backoff_after_failed_refresh(self, capsys):
+        record_addon_pull("pi", now=time.time() - DAILY_PULL_MAX_AGE_SECONDS - 10)
+        with patch("lmer_cli.addons.image_exists", return_value=True), \
+             patch("lmer_cli.addons.pull_addon", return_value=1) as mock_pull:
+            ok, _ = ensure_addons(
+                "podman", ["pi"], None, pull_policy="daily", source_mode="registry"
+            )
+        assert ok is True
+        mock_pull.assert_called_once()
+        out = capsys.readouterr().out
+        assert f"will retry after {PULL_FAILURE_BACKOFF_SECONDS // 60}m" in out
+        assert addon_pull_in_backoff("pi") is True
+        assert addon_pull_failure_marker_path("pi").is_file()
+
+        # Immediate next launch skips pull_addon during backoff.
+        with patch("lmer_cli.addons.image_exists", return_value=True), \
+             patch("lmer_cli.addons.pull_addon") as mock_pull:
+            ok, resolved = ensure_addons(
+                "podman", ["pi"], None, pull_policy="daily", source_mode="registry"
+            )
+        assert ok is True
+        assert resolved == [("pi", "lmer-addon-pi:latest")]
+        mock_pull.assert_not_called()
+
+        # `--addon-pull always` bypasses failure backoff and retries immediately.
+        with patch("lmer_cli.addons.image_exists", return_value=True), \
+             patch("lmer_cli.addons.pull_addon", return_value=1) as mock_pull:
+            ok, _ = ensure_addons(
+                "podman", ["pi"], None, pull_policy="always", source_mode="registry"
+            )
+        assert ok is True
+        mock_pull.assert_called_once()
+        capsys.readouterr()
+
+        # After backoff expires, daily refresh retries and clears .fail.ts on success.
+        record_addon_pull_failure(
+            "pi", now=time.time() - PULL_FAILURE_BACKOFF_SECONDS - 10
+        )
+        assert addon_pull_in_backoff("pi") is False
+        with patch("lmer_cli.addons.image_exists", return_value=True), \
+             patch("lmer_cli.addons.pull_addon", return_value=0) as mock_pull:
+            ok, _ = ensure_addons(
+                "podman", ["pi"], None, pull_policy="daily", source_mode="registry"
+            )
+        assert ok is True
+        mock_pull.assert_called_once()
+        assert addon_pull_in_backoff("pi") is False
+        assert not addon_pull_failure_marker_path("pi").exists()
+        assert addon_is_stale("pi") is False
 
     def test_ensure_addons_registry_daily_skips_when_fresh(self):
         record_addon_pull("pi", now=time.time())
@@ -274,21 +389,32 @@ class TestBuildAndEnsureAddons:
         assert ok is False
         assert resolved == []
 
-    def test_pull_addon_pulls_and_tags(self):
-        with patch("lmer_cli.addons.subprocess.call", side_effect=[0, 0]) as mock_call, \
-             patch.dict("os.environ", {"LMER_ADDON_REGISTRY": "ghcr.io/lmer2/addons"}):
+    def test_pull_addon_pulls_and_tags(self, monkeypatch):
+        monkeypatch.delenv("LMER_ADDON_REGISTRY", raising=False)
+        monkeypatch.delenv("LMER_REGISTRY", raising=False)
+        with patch("lmer_cli.addons.subprocess.call", side_effect=[0, 0]) as mock_call:
             rc = pull_addon("podman", "agy")
         assert rc == 0
         assert mock_call.call_args_list[0][0][0] == [
             "podman",
             "pull",
-            "ghcr.io/lmer2/addons/agy:latest",
+            f"{DEFAULT_ADDON_REGISTRY}/agy:latest",
         ]
         assert mock_call.call_args_list[1][0][0] == [
             "podman",
             "tag",
-            "ghcr.io/lmer2/addons/agy:latest",
+            f"{DEFAULT_ADDON_REGISTRY}/agy:latest",
             "lmer-addon-agy:latest",
+        ]
+
+        with patch("lmer_cli.addons.subprocess.call", side_effect=[0, 0]) as mock_call, \
+             patch.dict("os.environ", {"LMER_ADDON_REGISTRY": "reg.example.com/team/addons"}):
+            rc = pull_addon("podman", "agy")
+        assert rc == 0
+        assert mock_call.call_args_list[0][0][0] == [
+            "podman",
+            "pull",
+            "reg.example.com/team/addons/agy:latest",
         ]
 
 
@@ -460,6 +586,19 @@ class TestCliVariantAndAddonFlags:
             rc = cli._handle_build(["--local", str(tmp_path)])
         assert rc == 0
         assert build_add.call_args.args[1] == ["claude"]
+
+    def test_handle_build_local_platform_only_skips_claude_addon(self, tmp_path, monkeypatch):
+        from lmer_cli import cli
+
+        (tmp_path / "Containerfile").write_text("FROM oraclelinux:9-slim-fips AS base\n")
+        (tmp_path / "Containerfile.addons").write_text("FROM scratch AS platform\n")
+        monkeypatch.setenv("LMER_IMAGE", "img:local")
+        with patch.object(cli, "detect_runtime", return_value="podman"), \
+             patch.object(cli, "build_image", return_value=True), \
+             patch.object(cli, "build_addons", return_value=True) as build_add:
+            rc = cli._handle_build(["--local", str(tmp_path)])
+        assert rc == 0
+        build_add.assert_not_called()
 
     def test_host_gemini_keys_not_forwarded_without_agy(
         self, tmp_path, monkeypatch

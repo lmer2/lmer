@@ -87,7 +87,6 @@ from .mounts import (
 )
 from .addons import (
     ADDONS,
-    ADDONS_CONTAINERFILE,
     ADDON_PULL_ENV,
     ADDON_PULL_POLICIES,
     ADDONS_ENV,
@@ -96,6 +95,7 @@ from .addons import (
     build_addon_mounts,
     build_addons,
     ensure_addons,
+    has_local_addon_target,
     parse_addon_list,
     resolve_addon_pull_policy,
     resolve_addons,
@@ -2507,14 +2507,14 @@ def _handle_build(argv: list[str]) -> int:
         Exit code (0 for success, non-zero for errors)
     """
     parser = argparse.ArgumentParser(prog="lmer build", description="Build the container image and/or runtime addons")
-    parser.add_argument("--no-pull", action="store_true", help="Don't pass --pull to podman build (skip refreshing base image layers)")
+    parser.add_argument("--no-pull", action="store_true", help="Don't pass --pull to podman build (skip refreshing base image layers). Does not apply to floating addons pulled from the registry")
     parser.add_argument("--force", action="store_true", help="Delete existing image before building")
     parser.add_argument("--local", metavar="PATH", type=Path, help="Path to local repo checkout to build from (useful when installed via pip/uv)")
     parser.add_argument("--variant", choices=(*IMAGE_VARIANTS, "all"), help=f"Image variant to build ({', '.join(IMAGE_VARIANTS)}, or 'all'; default: {DEFAULT_VARIANT}; env: {VARIANT_ENV})")
-    parser.add_argument("--addon", action="append", metavar="NAME", dest="addons", help=f"Build runtime OCI addon image(s) from Containerfile.addons. Repeatable. Known: {', '.join(sorted(ADDONS))}, or 'all'")
+    parser.add_argument("--addon", action="append", metavar="NAME", dest="addons", help=f"Build local Containerfile.addons target(s) or pull standalone floating addon image(s). Repeatable. Known: {', '.join(sorted(ADDONS))}, or 'all'")
     parser.add_argument("--addons-only", action="store_true", help="Build only requested --addon images without rebuilding the container image")
-    parser.add_argument("--update-claude", action="store_true", help="Force re-install of Claude Code CLI (bust Podman build cache for that layer); alias for --update-harness claude")
-    parser.add_argument("--update-harness", action="append", metavar="NAME", dest="update_harness", help=f"Force re-install of a harness CLI (bust Podman build cache for its install layer). Repeatable. Known: {', '.join(sorted(HARNESSES))}, or 'all'")
+    parser.add_argument("--update-claude", action="store_true", help="Refresh the Claude Code CLI addon; alias for --update-harness claude")
+    parser.add_argument("--update-harness", action="append", metavar="NAME", dest="update_harness", help=f"Refresh a harness CLI addon: re-pulls ghcr.io/lmer2/addons/<name>:latest (republished nightly, so the newest CLI is the last nightly build), or busts the Podman build cache for a local Containerfile.addons target. Repeatable. Known: {', '.join(sorted(HARNESSES))}, or 'all'")
     args = parser.parse_args(argv)
 
     # Validate the names as REQUESTED before expanding 'all' — otherwise
@@ -2590,13 +2590,14 @@ def _handle_build(argv: list[str]) -> int:
     repo_root = repo_root_path()
     build_root = args.local or repo_root
 
-    # Installed CLIs running `--local <checkout>` need at least the default harness
-    # addon built locally whenever addon registry images aren't published yet.
+    # Installed CLIs running `--local <checkout>` build the default claude addon
+    # only when that checkout's Containerfile.addons defines it; otherwise the
+    # standalone image comes from ghcr.io/lmer2/addons/claude:latest.
     if (
         args.local is not None
         and not args.addons_only
         and not addons_to_build
-        and (build_root / ADDONS_CONTAINERFILE).exists()
+        and has_local_addon_target(build_root, "claude")
     ):
         addons_to_build = ["claude"]
 
