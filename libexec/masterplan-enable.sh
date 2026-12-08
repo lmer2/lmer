@@ -160,6 +160,10 @@ if command -v claude >/dev/null 2>&1; then
     # >&2 on each: `claude plugin` success chatter goes to stdout, and this
     # script's stdout contract is the bare bundle root (the gated caller
     # captures ALL of stdout into MASTERPLAN_RUNS_DIR).
+    claude plugin marketplace add https://github.com/anthropics/claude-plugins-official >&2 \
+        || echo "⚠️  masterplan: official plugins marketplace add failed (continuing)" >&2
+    claude plugin install superpowers@claude-plugins-official >&2 \
+        || echo "⚠️  masterplan: superpowers install failed (continuing)" >&2
     claude plugin marketplace add "$MIRROR" >&2 \
         || echo "⚠️  masterplan: marketplace add failed (continuing)" >&2
     claude plugin install masterplan@rasatpetabit-masterplan >&2 \

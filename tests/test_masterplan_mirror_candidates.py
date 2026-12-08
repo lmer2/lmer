@@ -37,6 +37,7 @@ DEFAULT_CANDIDATES = (
     ":/work/_agents/mirrors/masterplan"
     ":/work/mirrors/masterplan"
 )
+OFFICIAL_PLUGINS_MARKETPLACE = "https://github.com/anthropics/claude-plugins-official"
 
 
 def _mirror_paths(tmp_path):
@@ -70,8 +71,14 @@ def _marketplace_add_target(calls):
         for c in calls
         if c.startswith("plugin marketplace add ")
     ]
-    assert len(targets) == 1, f"expected exactly one marketplace add, got {calls!r}"
-    return targets[0]
+    mirror_targets = [t for t in targets if t != OFFICIAL_PLUGINS_MARKETPLACE]
+    assert OFFICIAL_PLUGINS_MARKETPLACE in targets, (
+        f"expected official plugins marketplace add, got {calls!r}"
+    )
+    assert len(mirror_targets) == 1, (
+        f"expected exactly one masterplan mirror marketplace add, got {calls!r}"
+    )
+    return mirror_targets[0]
 
 
 # ── Default list (source guard) ────────────────────────────────────────

@@ -446,8 +446,9 @@ label, `g<sha7>`), and pins everything else to that commit:
 |-------|---------|-------------|
 | core | `lmer:<sha7>-core` | `${LMER_REGISTRY}:next-release-core` |
 | `platform` addon | `lmer-addon-platform:<sha7>` | `${LMER_REGISTRY}/addons/platform:<sha7>` |
-| `service` addon | `lmer-addon-service:latest` | GHCR (`ghcr.io/lmer2/lmer-addon-service`), whatever `LMER_REGISTRY` says |
+| `service` addon | `lmer-addon-service:latest` | `ghcr.io/lmer2/addons/service:latest`, whatever `LMER_REGISTRY` says |
 | sessions | `lmer:<sha7>` | `${LMER_REGISTRY}:<sha7>`, resolved by the `lmer` inside core, which reports `<release>+g<sha7>` |
+| session addons (`claude`, `node`, `codex`, `pi`, `agy`, `chromium`, `service`) | `lmer-addon-<name>:latest` | `ghcr.io/lmer2/addons/<name>:latest`, whatever `LMER_REGISTRY` says |
 
 So the API, the UI and the sessions are always one commit, and a launch after a
 newer push moves all three together. The `<sha7>` tags never move, so cached
@@ -464,7 +465,7 @@ removes none of them. On a long-lived next-release host, list them with
 one.
 
 Two settings still override the pins. `LMER_ADDON_REGISTRY`, when set, is the
-source of every addon, `service` included, which the GitLab registry does not
+source of every addon, floating addons included, which the GitLab registry does not
 publish: leave it unset on this channel. `LMER_IMAGE`, when set, is forwarded
 and names the session image instead of `lmer:<sha7>`; the launcher notes it,
 and sessions stay on the pinned commit only once it is unset.
@@ -515,19 +516,7 @@ To go back to the release, remove the container again, unset
 `LMER_REGISTRY` (or remove it from `~/.lmer/.env`) so release images come from
 GHCR again, and start it without `--release-channel`.
 
-Known gap: sessions on a next-release host also need their harness addons
-(`claude`, `node`, …). The spawning `lmer` pulls those from
-`${LMER_REGISTRY}-addon-<name>`, which the GitLab registry does not publish,
-so a session starts only when the addon is already on the host under its local
-name. Seed one from GHCR with, for example,
-`podman pull ghcr.io/lmer2/lmer-addon-claude:latest` followed by
-`podman tag ghcr.io/lmer2/lmer-addon-claude:latest lmer-addon-claude:latest`.
-An addon already on the host stops refreshing on this channel: once it is a
-day old (under the default `LMER_ADDON_PULL=daily`), each spawn tries
-`${LMER_REGISTRY}-addon-<name>:latest`, fails, warns
-"Could not refresh addon" and starts on the cached copy, so the harness CLIs
-stay at that version for as long as the host is on next-release. The same
-pull-and-tag from GHCR refreshes one.
+Session harness and tool addons (`claude`, `node`, `codex`, `pi`, `agy`, `chromium`, `service`) resolve automatically from `ghcr.io/lmer2/addons/<name>:latest` on every host regardless of `LMER_REGISTRY`. Fresh next-release hosts pull them automatically, and `LMER_ADDON_PULL=daily` refreshes cached copies once they are older than 24 hours; failed refreshes record a 1-hour backoff marker (`~/.lmer/addon-pulls/<name>.fail.ts`) and continue with the cached copy (pass `--addon-pull always` to retry immediately, or set `LMER_ADDON_REGISTRY` to override the source mirror).
 
 The upgrade to a daemon that keys schema-2 runs by uid (`host/project/<uid>`)
 re-keys tracked runs in place, without an operator step. Its first state

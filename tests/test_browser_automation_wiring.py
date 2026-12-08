@@ -16,7 +16,6 @@ browser, long after the change that caused it.
 """
 import json
 import re
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -28,42 +27,6 @@ SETTINGS_JSON = REPO_ROOT / "agent-files" / "claude" / "settings.json"
 CONTAINERFILE = REPO_ROOT / "Containerfile"
 ADDONS_CONTAINERFILE = REPO_ROOT / "Containerfile.addons"
 SKILL = REPO_ROOT / "agent-files" / "claude" / "skills" / "chrome-agent" / "SKILL.md"
-
-
-def _shim_script(addons_containerfile: str) -> str:
-    """Lift the chromium-shim RUN body out of Containerfile.addons."""
-    lines = addons_containerfile.splitlines()
-    start = next(
-        i
-        for i, line in enumerate(lines)
-        if line.startswith("RUN set -eu;") and "ms-playwright" in "\n".join(
-            lines[i : i + 8]
-        )
-    )
-    body: list[str] = []
-    for line in lines[start:]:
-        body.append(line[4:] if not body else line)
-        if not line.rstrip().endswith("\\"):
-            break
-    return "\n".join(body)
-
-
-def _run_shim(addons_containerfile: str, cache: Path, link: Path):
-    """Run the shim's own shell against a fixture cache, under `sh`."""
-    script = _shim_script(addons_containerfile)
-    script = script.replace("/opt/addons/chromium/ms-playwright", str(cache))
-    script = script.replace("/opt/addons/chromium/bin/chromium", str(link))
-    return subprocess.run(
-        ["sh", "-c", script], capture_output=True, text=True, timeout=60
-    )
-
-
-def _plant_chromium(cache: Path, build: str) -> Path:
-    binary = cache / build / "chrome-linux64" / "chrome"
-    binary.parent.mkdir(parents=True)
-    binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    binary.chmod(0o755)
-    return binary
 
 
 @pytest.fixture(scope="module")
@@ -205,10 +168,18 @@ class TestChromeAgentIsWired:
                 "chromium GUI stack in this image does not include"
             )
 
-    def test_containerfile_keeps_playwright_itself(self, containerfile, addons_containerfile):
-        """Playwright and chromium live in the chromium runtime addon; Containerfile points /usr/bin/chromium to it."""
-        assert "playwright install chromium" in addons_containerfile
+    def test_containerfile_keeps_playwright_shim_and_chromium_resolves_from_standalone_registry(
+        self, containerfile, addons_containerfile, monkeypatch
+    ):
+        """Playwright and chromium live in the standalone chromium addon; Containerfile points /usr/bin/chromium to it."""
+        from lmer_cli.addons import registry_addon_image, resolve_addons
+
+        monkeypatch.delenv("LMER_ADDON_REGISTRY", raising=False)
+        monkeypatch.delenv("LMER_REGISTRY", raising=False)
         assert "ln -sfn /opt/addons/chromium/bin/chromium /usr/bin/chromium" in containerfile
+        assert "FROM scratch AS chromium" not in addons_containerfile
+        assert resolve_addons(variant="browser") == ("node", "chromium")
+        assert registry_addon_image("chromium") == "ghcr.io/lmer2/addons/chromium:latest"
 
     def test_containerfile_bakes_no_playwright_mcp_server(self, containerfile, addons_containerfile):
         """The server package went with the wiring it served.
@@ -224,84 +195,6 @@ class TestChromeAgentIsWired:
                 if not line.lstrip().startswith("#")
             )
             assert "@playwright/mcp" not in instructions
-
-
-class TestTheChromiumShimShell:
-    """The shim's own shell, run against fixture trees.
-
-    Everything else about this layer is asserted as text; this is the part
-    that has to actually work, and nothing in CI ever runs it.
-    """
-
-    def test_one_match_is_symlinked(self, addons_containerfile, tmp_path):
-        cache = tmp_path / "ms-playwright"
-        binary = _plant_chromium(cache, "chromium-1234")
-        link = tmp_path / "chromium"
-
-        proc = _run_shim(addons_containerfile, cache, link)
-
-        assert proc.returncode == 0, proc.stderr
-        assert link.is_symlink()
-        assert link.resolve() == binary.resolve()
-
-    def test_a_playwright_version_bump_is_followed(self, addons_containerfile, tmp_path):
-        """The build directory is resolved, so a bump needs no edit here."""
-        cache = tmp_path / "ms-playwright"
-        binary = _plant_chromium(cache, "chromium-9999")
-        link = tmp_path / "chromium"
-
-        proc = _run_shim(addons_containerfile, cache, link)
-
-        assert proc.returncode == 0, proc.stderr
-        assert link.resolve() == binary.resolve()
-
-    def test_no_match_fails_the_build(self, addons_containerfile, tmp_path):
-        cache = tmp_path / "ms-playwright"
-        cache.mkdir()
-        link = tmp_path / "chromium"
-
-        proc = _run_shim(addons_containerfile, cache, link)
-
-        assert proc.returncode != 0, (
-            "a missing chromium must fail the build, not dangle a symlink that "
-            "surfaces as BrowserNotFoundError inside somebody's session"
-        )
-        assert "found 0" in proc.stderr
-        assert not link.exists()
-
-    def test_several_matches_fail_the_build(self, addons_containerfile, tmp_path):
-        """Ambiguity is a human decision, not one to make silently."""
-        cache = tmp_path / "ms-playwright"
-        _plant_chromium(cache, "chromium-1234")
-        _plant_chromium(cache, "chromium-5678")
-        link = tmp_path / "chromium"
-
-        proc = _run_shim(addons_containerfile, cache, link)
-
-        assert proc.returncode != 0
-        assert "found 2" in proc.stderr
-        assert not link.exists()
-
-    def test_the_headless_shell_build_is_not_mistaken_for_chromium(
-        self, addons_containerfile, tmp_path
-    ):
-        """`playwright install chromium` stages two directories, not one.
-
-        `chromium_headless_shell-<build>` sits beside `chromium-<build>` in the
-        same cache. If the glob matched it too, every build would fail as
-        ambiguous.
-        """
-        cache = tmp_path / "ms-playwright"
-        binary = _plant_chromium(cache, "chromium-1234")
-        shell = cache / "chromium_headless_shell-1234" / "chrome-headless-shell-linux64"
-        shell.mkdir(parents=True)
-        (shell / "chrome-headless-shell").write_text("", encoding="utf-8")
-        link = tmp_path / "chromium"
-
-        proc = _run_shim(addons_containerfile, cache, link)
-
-        assert proc.returncode == 0, proc.stderr
-        assert link.resolve() == binary.resolve()
 
 
 class TestChromeAgentSkill:

@@ -25,9 +25,8 @@ fi
 # ── runtime addon overlays ──
 # Read-only OCI addon images are mounted at /opt/addons/<name>. Prepend their
 # bin/ directories to PATH (after /Agents/global/bin) and source optional env.sh
-# hooks. Also seed writable symlinks for preinstalled Claude plugins when the
-# claude addon is mounted so masterplan/plugin commands work without duplicating
-# the plugin cache into the writable layer.
+# hooks. Also seed writable symlinks when a custom claude overlay bundles a
+# plugins/ directory (the standalone vanilla claude addon does not).
 ADDON_BINS=""
 if [ -d /opt/addons ]; then
     for addon_dir in /opt/addons/*; do

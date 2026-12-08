@@ -35,11 +35,11 @@ nothing (or an unset `LMER_LLM_NAME`) falls back to `claude`. The CLI
 announces an autoselection (`🤖 Harness: codex (auto-selected from
 LMER_LLM_NAME=…)`).
 
-Built-in harness CLIs are packaged as **runtime OCI overlay images** (`Containerfile.addons`: `claude`, `codex`, `pi`, `agy`) mounted read-only at `/opt/addons/<name>` (`--mount=type=image`) rather than baked into the base image, so switching harnesses requires no base image rebuild and fast-moving CLIs can be refreshed independently via `--addon-pull` or `lmer build`:
+Built-in harness CLIs are packaged as standalone **runtime OCI overlay images** (`ghcr.io/lmer2/addons/<name>:latest` from `https://github.com/lmer2/addons`: `claude`, `codex`, `pi`, `agy`) mounted read-only at `/opt/addons/<name>` (`--mount=type=image`) rather than baked into the base image, so switching harnesses requires no base image rebuild and fast-moving CLIs refresh independently via `--addon-pull` or `lmer build`:
 
 ```bash
-lmer build --update-harness codex        # rebuilds the codex addon overlay with cache busting
-lmer build --addons-only --addon all     # rebuild all runtime addon overlays
+lmer build --update-harness codex        # re-pulls the codex addon overlay (or busts the build cache of a local Containerfile.addons target)
+lmer build --addons-only --addon all     # pull floating addons and rebuild any local Containerfile.addons targets
 lmer build --update-claude               # legacy alias for --update-harness claude
 ```
 
