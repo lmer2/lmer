@@ -154,7 +154,7 @@ The environment the suite is handed has to match too — pytest reads `PYTEST_AD
 
 **Values are never stored or printed** — only digests and names — because the environment carries credentials.
 
-Four variables are excluded as volatile and inert: `_`, `SHLVL`, `OLDPWD`, `__MISE_SESSION`. The last one is the token mise's shell activation mints per interactive shell; keyed on, it made the cache inert, because a gate runs from a fresh login shell every time.
+Five variables are excluded as volatile and inert: `_`, `SHLVL`, `OLDPWD`, `__MISE_SESSION`, `ANTIGRAVITY_SOURCE_METADATA`. `__MISE_SESSION` is the token mise's shell activation mints per interactive shell (keyed on, it made the cache inert across login shells), and `ANTIGRAVITY_SOURCE_METADATA` is the per-invocation metadata Antigravity CLI injects into each tool command.
 
 That exclusion list is a **denylist**, not an allowlist of "variables that can reach pytest", because of which way each fails. An allowlist silently excludes every variable nobody thought of, and an excluded variable that does matter yields a false hit. A denylist's missing entry only costs a suite run — one that now announces itself in the miss notice.
 
