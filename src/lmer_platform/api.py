@@ -100,6 +100,7 @@ from . import assistant
 from . import assistant_conversation
 from . import assistant_history
 from . import authority
+from . import broadcast
 from . import checkin
 from . import comms
 from . import connectors
@@ -2512,6 +2513,20 @@ def _credential_meta(caller: "Caller", meta: Optional[dict] = None) -> Optional[
     return {**(meta or {}), META_CREDENTIAL: stamp}
 
 
+def _caller_stamp(
+    caller: "Caller", session_id: str, kind: str, *,
+    author: object = None, meta: object = None, declared: tuple = (),
+) -> dict:
+    """Who a comms post is from, as ``hub.post`` keywords: the one place the
+    chat's ``POST …/comms`` and a broadcast both build it, so they cannot drift."""
+    return {
+        "channel": caller.source_channel,
+        "author": _author_of(caller, author),
+        "meta": _credential_meta(caller, _caller_meta(meta, kind)),
+        **_stamp_fields(caller, session_id, kind, declared),
+    }
+
+
 def _thread_label(caller: "Caller", config: PlatformConfig) -> str:
     """Who a thread is told wrote a post the platform made: from the credential,
     never from the body — the rule the bus already applies to ``source.channel``."""
@@ -3430,6 +3445,10 @@ def create_app(
             "                               itself at its next breakpoint {reason?}:\n"
             "                               a bus record each, never a stop.\n"
             "                               Operator only\n"
+            "  GET  /api/assistant/broadcast  the assistants a broadcast would reach\n"
+            "  POST /api/assistant/broadcast  send {text, workspace_ids} to every\n"
+            "                               running assistant as the operator's own\n"
+            "                               chat message. Operator only\n"
             "  GET  /api/assistant/config   how the NEXT incarnation will be run —\n"
             "                               model/harness/preset/agents/threads, with\n"
             "                               the layer that decided it (env /\n"
@@ -5425,15 +5444,13 @@ def create_app(
                 session_id,
                 kind=kind,
                 text=text,
-                channel=caller.source_channel,
-                author=_author_of(caller, body.get("author")),
                 ref=body.get("ref") if isinstance(body.get("ref"), str) else None,
                 in_reply_to=body.get("in_reply_to") if isinstance(body.get("in_reply_to"), str) else None,
                 option=option,
                 options=[str(item) for item in options],
                 attachments=[item for item in attachments if isinstance(item, dict)],
-                meta=_credential_meta(caller, _caller_meta(body.get("meta"), kind)),
-                **_stamp_fields(caller, session_id, kind, declared),
+                **_caller_stamp(caller, session_id, kind, author=body.get("author"), meta=body.get("meta"),
+                                declared=declared),
             )
         except comms.NoBus:
             if option is not None and kind == comms.KIND_ANSWER:
@@ -7288,6 +7305,39 @@ def create_app(
         try:
             return rotate_requests.request_all((body or {}).get("reason"))
         except rotate_requests.RotateRequestError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _operator_person_only(caller: Caller, action: str) -> None:
+        # A broadcast carries the operator's authority into every project, so a
+        # call that declares it acts for someone else (the Matrix bridge naming
+        # its sender) is refused too. Identification, not a boundary: whoever
+        # holds the shared secret can leave the header off.
+        _operator_only(caller, action)
+        if not _acts_as_person(caller):
+            raise HTTPException(status_code=403, detail=f"{action} is for the operator in person; "
+                                "a call made on someone else's behalf cannot use it")
+
+    @app.get("/api/assistant/broadcast", dependencies=guard)
+    def assistant_broadcast_targets(caller: Caller = Depends(require_secret)) -> dict:
+        """The assistants a broadcast would address, so the dialog can list them first."""
+        _operator_person_only(caller, "Messaging every assistant")
+        return {"targets": broadcast.targets(), "text_limit": broadcast.MAX_TEXT_CHARS}
+
+    @app.post("/api/assistant/broadcast", dependencies=guard)
+    def assistant_broadcast(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """Send one message to every running assistant the operator ticked (issue 782).
+
+        Each gets it exactly as if the operator had typed it into that project's
+        chat; nothing else in the body reaches the record.
+        """
+        _operator_person_only(caller, "Messaging every assistant")
+        payload = body or {}
+        try:
+            return broadcast.send_all(
+                payload.get("text"), payload.get("workspace_ids"),
+                lambda session_id: _caller_stamp(caller, session_id, comms.KIND_MESSAGE),
+            )
+        except broadcast.BroadcastError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/assistant/handoff", dependencies=guard)

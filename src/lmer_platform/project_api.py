@@ -200,7 +200,7 @@ def resolve_binding(inputs, caller, body):
         "/api/comms/feed", "/api/comms/questions", "/api/comms/connectors", "/api/spawn-options",
         "/api/prune", "/api/runs/forget",
         "/api/assistant/peers", "/api/workrepo/schema", "/api/channel-routes",
-        "/api/assistant/rotate-all", "/api/usage", "/api/usage/rollup", "/api/access", "/api/access/poster", "/api/access/audit", "/api/people", "/api/grants",
+        "/api/assistant/rotate-all", "/api/assistant/broadcast", "/api/usage", "/api/usage/rollup", "/api/access", "/api/access/poster", "/api/access/audit", "/api/people", "/api/grants",
     } or path.startswith(("/assets/", "/api/slots", "/api/time/", "/api/people/", "/api/grants/")) \
         or _is_harness_auth_path(path)
     operator_history_read = caller.kind == "operator" and method == "GET" and session and path in {

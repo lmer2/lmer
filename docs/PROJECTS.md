@@ -56,7 +56,7 @@ or a **Section** select on a phone:
 | Section | Cards |
 |---|---|
 | Fleet | Capacity: shared worker and assistant limits |
-| Assistants | Launch defaults, Reminders, Rotate all |
+| Assistants | Launch defaults, Reminders, Rotate all, Message all |
 | Accounts | Harness accounts |
 | Chat and display | Chat display (working transcript, tint my messages), Operator channel dock |
 | Time tracking | Time tracking, People, Defaults |

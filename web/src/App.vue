@@ -30,6 +30,7 @@ import RunDetail from './components/RunDetail.vue'
 import RunNav from './components/RunNav.vue'
 import ProjectNav from './components/ProjectNav.vue'
 import PlatformSettings from './components/PlatformSettings.vue'
+import BroadcastAssistants from './components/BroadcastAssistants.vue'
 import RotateAllAssistants from './components/RotateAllAssistants.vue'
 import ProjectSlots from './components/ProjectSlots.vue'
 import ProjectSettings from './components/ProjectSettings.vue'
@@ -1308,6 +1309,7 @@ onUnmounted(() => {
             </v-list>
           </v-menu>
           <RotateAllAssistants v-if="!mobile" />
+          <BroadcastAssistants v-if="!mobile" />
           <v-tooltip text="Platform settings" location="bottom" open-on-focus>
             <template #activator="{ props: tooltip }">
               <v-btn v-bind="tooltip" :icon="mdiCogOutline" variant="text" aria-label="Platform settings"

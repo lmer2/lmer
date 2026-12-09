@@ -52,6 +52,7 @@ __all__ = [
     "Message", "QuestionState", "MessageLog", "TerminalTracker",
     "AskDirProjection", "message_id", "parse_message_ref", "option_index",
     "option_conflict", "RESERVED_META_KEYS", "relay_payload", "relay_label", "one_turn",
+    "human_message_text",
     "utc_now_iso", "SUPERVISOR_AUTHORITY_LEVELS", "AUTHORITY_NONE",
     "META_AUTHORITY", "META_PERSON", "META_PERSON_AUTHORITY", "META_OPERATOR_ONLY", "META_QUESTION_SCOPE", "ASSISTANT_CHANNELS", "CHANNEL_PEER_UL",
     "NOTIFICATION_CONNECTOR_HEALTH", "NOTIFICATION_CONNECTOR_STATUS", "META_CONNECTOR_STATE",
@@ -560,6 +561,12 @@ def _clean_text(value: object, kind: str, *, allow_empty: bool = False, refuse_c
             f"{kind} — say the short version and leave the detail where it is"
         )
     return cleaned
+
+
+def human_message_text(value: object) -> str:
+    """*value* as the bus stores a person's ``message``, or :class:`CommsError`:
+    the bus's own rule, for a caller that must know before it posts."""
+    return _clean_text(value, KIND_MESSAGE)
 
 
 def option_index(value: object) -> Optional[int]:

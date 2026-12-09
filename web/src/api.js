@@ -1007,6 +1007,19 @@ export function requestRotateAll(reason) {
   })
 }
 
+// One message to every running assistant (issue 782): who it would reach, and the
+// send. `workspaceIds` are the ticked projects ('' is the single assistant when
+// projects are off); a project that is not running is never sent to.
+export function fetchBroadcast() {
+  return request('api/assistant/broadcast')
+}
+
+export function sendBroadcast(text, workspaceIds) {
+  return request('api/assistant/broadcast', {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify({ text, workspace_ids: workspaceIds }),
+  })
+}
+
 export function fetchAssistantInstructions(workspaceId) {
   return request(workspacePath('api/assistant/instructions', workspaceId))
 }

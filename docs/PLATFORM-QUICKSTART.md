@@ -1069,6 +1069,45 @@ reason is one line of at most 500 characters, and a reason holding a character
 that does not print (a control, a format character such as a bidi override, a
 lone surrogate) is refused, the same rule as a private send's purpose.
 
+### Sending one message to every Ratchet
+
+The app bar's message button, beside the rotate button (issue 782), sends one
+message to every running project assistant. On a phone it is **Send a message
+to every Ratchet** under Platform settings, in the Assistants section.
+
+The dialog lists every project. Each project whose Ratchet is running has a
+checkbox, ticked by default; a project whose Ratchet is not running (stopped,
+starting, rotating, failed) is listed as not running and is skipped. Nothing is
+queued for later and nothing is stored as a standing order. After sending, the
+dialog shows each project as delivered, not selected, not running, not reached
+(the session has no message bus), not sent (nothing can be on its bus: the bus
+refused it, or the session could not be reached at all) or may not have arrived
+(the request went out and the answer was not a clean refusal, so the record may
+be stored: check that project's chat before sending again). Replies come back in
+each project's own chat. The text clears once the receipts are back, and the
+dialog keeps no text, selection or receipts after it closes. A message over the
+limit is refused rather than cut; the limit is the bus's own rule, counted in
+characters after the bus trims the text and writes control characters out.
+
+Each Ratchet receives the text exactly as if you had typed it into that
+project's chat: the same record, tag (`[platform · operator]`) and authority,
+shown in that project's chat history and mirrored to its connected Slack and
+Matrix threads like any typed message. It is not a peer message and carries no
+broadcast marker.
+
+`POST /api/assistant/broadcast {text, workspace_ids}` posts it; `GET` on the
+same path lists who it would reach and the text limit (the bus's 16384
+characters for a message). `workspace_ids` is required and names the ticked projects
+(`""` is the single assistant when projects are off); an empty or missing list
+is a 400, so a client that loses its list sends nothing rather than everything. The body sets the
+text and the selection only: channel, author and credential come from the
+caller. Both routes are for the operator in person — an assistant or connector
+credential gets a 403, and so does an operator-credential call that names
+another principal with `X-Lmer-Principal` (the Matrix bridge acting for a
+sender). That header is identification, not a boundary: the shared secret is
+the credential. One `assistant_broadcast_sent` event records each project's outcome
+and the text's length, never the text.
+
 ### Ratchet's task list
 
 Ratchet files things that need you but block nothing as **tasks**. Examples: an MR that is reviewed, green and ready to merge, a re-test, a credential to add, a switch you own. Each project's Ratchet keeps its own list.
