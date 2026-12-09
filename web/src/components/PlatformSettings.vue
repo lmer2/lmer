@@ -4,6 +4,7 @@ import { archiveProject, fetchPlatformSettings, setPlatformSettings, fetchConver
 import AssistantSettings from './AssistantSettings.vue'
 import HarnessAuthSettings from './HarnessAuthSettings.vue'
 import IngressStatus from './IngressStatus.vue'
+import BroadcastAssistants from './BroadcastAssistants.vue'
 import RotateAllAssistants from './RotateAllAssistants.vue'
 import SettingsSection from './SettingsSection.vue'
 import SlotEditor from './SlotEditor.vue'
@@ -403,6 +404,10 @@ async function submitThreadRelease() {
           <SettingsSection title="Rotate all"
             :description="`Ask every running ${assistantName} to hand over and start fresh at its next breakpoint. Nothing is stopped.`">
             <template #actions><RotateAllAssistants block /></template>
+          </SettingsSection>
+          <SettingsSection title="Message all"
+            :description="`Send one message to every running ${assistantName}, as if typed into each project's chat.`">
+            <template #actions><BroadcastAssistants block /></template>
           </SettingsSection>
         </div>
 

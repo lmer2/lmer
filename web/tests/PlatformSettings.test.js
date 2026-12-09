@@ -186,7 +186,7 @@ describe('sections, dirty state and leaving', () => {
   it('gives every card a title and a one-line description, and says when a list is empty', async () => {
     await open()
     const cards = wrapper.findAll('.settings-section')
-    expect(cards.map(card => card.get('h2').text())).toEqual(['Capacity', 'Launch defaults', 'Reminders', 'Rotate all',
+    expect(cards.map(card => card.get('h2').text())).toEqual(['Capacity', 'Launch defaults', 'Reminders', 'Rotate all', 'Message all',
       'Chat display', 'Operator channel dock', 'Graph groups', 'Service slots', 'Archived projects', 'Message ingress',
       'Conversation requests needing attention'])
     for (const card of cards) {

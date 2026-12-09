@@ -37,6 +37,7 @@ SUITES = [
     "tests/AssistantChatDocuments.test.js",
     "tests/AssistantSettings.test.js",
     "tests/AttachmentCards.test.js",
+    "tests/Broadcast.test.js",
     "tests/Chat.test.js",
     "tests/Clipboard.test.js",
     "tests/ComposerKeys.test.js",
