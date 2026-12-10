@@ -1393,6 +1393,7 @@ onUnmounted(() => {
         <AssistantChat v-if="uberSeen" :workspace="project" :now="now"
           :mood="paneMood" :mood-reason="paneMoodReason"
           :sitrep="sitrepFor(project.id)" :tasks-expand="tasksExpandByProject[project.id] || 0"
+          :time-tracking="!!timeStatus"
           @settings="openProjectSettings(project.id, $event)" @close="uberOpen = false"
           @questions="openAssistantQuestions"
           @replying="replyingByProject[project.id] = $event"

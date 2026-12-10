@@ -39,6 +39,8 @@ const props = defineProps({
   sitrep: { type: String, default: '' },
   // Bumped by the bar's task chip to expand the strip.
   tasksExpand: { type: Number, default: 0 },
+  // The operator's time tracking runs (the app has a time status).
+  timeTracking: { type: Boolean, default: false },
 })
 
 // `settings` carries the section to open: 'orders' for the standing-orders button.
@@ -307,7 +309,9 @@ onBeforeUnmount(() => {
     <div class="uber-body pa-3">
       <OperatorTasks :workspace-id="workspace.id" :count="status?.operator_tasks || 0"
         :unreadable="status?.operator_tasks === null" :tick="pollTick"
-        :sitrep="sitrep" :expand="tasksExpand" :now="now" />
+        :sitrep="sitrep" :expand="tasksExpand" :now="now"
+        :time-tracking="timeTracking" :session-id="running ? sessionId : ''" :ratchet-ready="running && !rotating && !restarting"
+        :restarting="rotating || restarting" />
       <!-- What Ratchet offers to be read (issue 702); opens in the one viewer (issue 769). -->
       <DocumentStrip v-if="sessionId" :session-id="sessionId" :owner="assistantName" :now="now" />
       <!-- A block between the alerts and the flex body: v-alert is `flex: 1 1`, so as

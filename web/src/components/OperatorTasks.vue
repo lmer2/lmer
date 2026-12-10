@@ -20,10 +20,11 @@ import {
   mdiKeyOutline,
   mdiSend,
   mdiSourceMerge,
+  mdiTimerPlayOutline,
   mdiToggleSwitchOutline,
   mdiUndo,
 } from '@mdi/js'
-import { clearOperatorTask, fetchOperatorTasks, noteOperatorTask } from '../api.js'
+import { clearOperatorTask, fetchOperatorTasks, noteOperatorTask, sendSessionInput } from '../api.js'
 import { ago } from '../format.js'
 import { assistantName } from '../ratchet.js'
 import { rememberIds, storedIds } from '../preferences.js'
@@ -43,10 +44,18 @@ const props = defineProps({
   // A new value asks the strip to expand: the bar chip's click.
   expand: { type: Number, default: 0 },
   now: { type: Number, default: () => Date.now() },
+  // The operator's time tracking runs: only then does a row offer to point it at the task.
+  timeTracking: { type: Boolean, default: false },
+  // Ratchet's live session, and whether it takes a chat message now.
+  sessionId: { type: String, default: '' },
+  ratchetReady: { type: Boolean, default: false },
+  // Why it does not: restarting rather than stopped.
+  restarting: { type: Boolean, default: false },
 })
 
 const OPERATOR_LIST_COLLAPSED_STORAGE_KEY = 'lmer.tasks.collapsed'
 const UNDO_MS = 8000
+const SENT_MS = 4000
 // The server's limit, so a note is never typed that the clear would refuse.
 const NOTE_LIMIT = 1800
 const SHOWN = 3
@@ -68,6 +77,9 @@ const sent = ref({})
 const sending = ref({})
 // Cleared rows waiting out their undo window: id -> {task, note, timer, sending}.
 const clearing = ref({})
+// "Work on this" (issue 797): id -> 'sending' | 'sent'.
+const tracking = ref({})
+const trackTimers = new Map()
 const root = ref(null)
 const collapsed = ref(storedIds(() => window.localStorage.getItem(OPERATOR_LIST_COLLAPSED_STORAGE_KEY)).includes(props.workspaceId))
 let disposed = false
@@ -119,6 +131,63 @@ const headline = computed(() => (rows.value.length || !(props.unreadable || prob
 
 function meta(task) {
   return [task.state, task.created_at ? ago(task.created_at, props.now) : null].filter(Boolean).join(' · ')
+}
+
+// Ratchet points the timer, so the click is a chat message from the operator,
+// worded as its instructions expect it (taskdef orchestrate, "Time"). It carries
+// no title: Ratchet wrote that, often from an MR or issue title someone else
+// chose, and it must not come back to Ratchet as the operator's words.
+function trackMessage(task) {
+  const run = task.run ? ` (run ${task.run})` : ''
+  return `I'm working on task ${task.id} now${run}. Point my time tracking at it.`
+}
+
+function trackLabel(task) {
+  const label = `tell ${assistantName.value} you are working on: ${task.title}`
+  if (props.ratchetReady && props.sessionId) return label
+  return `${label} (${assistantName.value} is ${props.restarting ? 'restarting' : 'not running'})`
+}
+
+function setTracking(id, value) {
+  const { [id]: _was, ...rest } = tracking.value
+  tracking.value = value ? { ...rest, [id]: value } : rest
+}
+
+// Focus is moved only off what this row replaces, never from where the operator
+// went meanwhile (the composer, another row).
+function focusAt(id, attribute) {
+  const active = document.activeElement
+  return !active || active === document.body || !!active.closest?.(`[${attribute}="${id}"]`)
+}
+
+async function refocus(id, attribute) {
+  await nextTick()
+  root.value?.querySelector(`[${attribute}="${id}"]`)?.focus()
+}
+
+function expire(id) {
+  const back = focusAt(id, 'data-sent') && document.activeElement !== document.body
+  setTracking(id, null)
+  if (back) refocus(id, 'data-track')
+}
+
+async function track(task) {
+  if (tracking.value[task.id] === 'sending' || !props.ratchetReady || !props.sessionId) return
+  clearTimeout(trackTimers.get(task.id))
+  setTracking(task.id, 'sending')
+  try {
+    await sendSessionInput(props.sessionId, trackMessage(task), { workspaceId: props.workspaceId })
+    if (disposed) return
+    problem.value = null
+    const ours = focusAt(task.id, 'data-track')
+    setTracking(task.id, 'sent')
+    trackTimers.set(task.id, setTimeout(() => expire(task.id), SENT_MS))
+    if (ours) refocus(task.id, 'data-sent')
+  } catch (exc) {
+    if (disposed) return
+    setTracking(task.id, null)
+    problem.value = `Could not tell ${assistantName.value} about "${task.title}": ${exc.message}`
+  }
 }
 
 function toggle(task) {
@@ -200,6 +269,7 @@ function forget(id) {
 onBeforeUnmount(() => {
   disposed = true
   for (const pending of Object.values(clearing.value)) clearTimeout(pending.timer)
+  for (const timer of trackTimers.values()) clearTimeout(timer)
 })
 
 defineExpose({ collapsed, tasks })
@@ -237,6 +307,13 @@ defineExpose({ collapsed, tasks })
             <v-btn :icon="openId === task.id ? mdiChevronUp : mdiChevronDown" variant="text" size="small" density="comfortable"
               :aria-label="`${openId === task.id ? 'hide' : 'show'} details of ${task.title}`"
               :aria-expanded="openId === task.id" @click="toggle(task)" />
+            <template v-if="timeTracking">
+              <span v-if="tracking[task.id] === 'sent'" class="task-sent text-body-small text-medium-emphasis"
+                role="status" tabindex="-1" :data-sent="task.id">sent to {{ assistantName }}</span>
+              <v-btn v-else class="task-track" :icon="mdiTimerPlayOutline" variant="text" size="small"
+                density="comfortable" :data-track="task.id" :aria-label="trackLabel(task)" :title="trackLabel(task)"
+                :disabled="!ratchetReady || !sessionId" :loading="tracking[task.id] === 'sending'" @click="track(task)" />
+            </template>
             <v-btn variant="tonal" size="small" color="success" :prepend-icon="mdiCheck"
               :aria-label="`done: ${task.title}`" @click="done(task)">done</v-btn>
           </div>
@@ -347,6 +424,10 @@ defineExpose({ collapsed, tasks })
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+}
+.task-sent {
+  flex: none;
+  white-space: nowrap;
 }
 .task-body {
   padding: 4px 10px 10px 36px;

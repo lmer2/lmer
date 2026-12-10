@@ -378,3 +378,41 @@ def test_a_task_carries_the_run_it_is_for(host):
     assert cleared.status_code == 200 and "run" not in cleared.json()
     plain = http.post("/api/assistant/tasks", json={"title": "Rotate the token"}, headers=ratchet).json()
     assert "run" not in plain
+
+
+def test_ratchet_knows_what_the_strip_s_time_button_asks(monkeypatch):
+    """Issue 797: the strip's message and Ratchet's instructions are one contract."""
+    strip_lmer_env(monkeypatch)
+    monkeypatch.setenv("LMER_TASKDEF_ROOT", str(assistant.taskdef_dir().parent))
+    monkeypatch.setenv("LMER_PLATFORM_URL", "http://host.containers.internal:8600")
+    rendered = render_taskdef_template(assistant.taskdef_dir() / "instructions.txt",
+                                       extra_context={"instructions_file": "/x"})
+    prose = " ".join(rendered.split())
+    strip = (REPO / "web" / "src" / "components" / "OperatorTasks.vue").read_text()
+    sent = re.search(r"return `(I'm working on task \$\{task\.id\} now\$\{run\}\. [^`]+)`", strip)
+    assert sent, "the strip no longer composes the message its instructions quote"
+    assert "const run = task.run ? ` (run ${task.run})` : ''" in strip
+    quoted = sent.group(1).replace("${task.id}", "<id>").replace("${run}", " (run <run key>)")
+    assert f"`{quoted}`" in prose
+    # The title is Ratchet's own filing text; it never comes back as the operator's words.
+    assert "task.title" not in sent.group(1)
+    assert "With a timer running on your project, `lmer-ctl time set --title '<title>'`" in prose
+    assert ("With none running, or `running_elsewhere`, `lmer-ctl time start --project "
+            "\"$LMER_WORKSPACE_ID\" --title '<title>'`") in prose
+    assert "a `per_issue` value comes from the operator, never from a recent one" in prose
+    # Review round 1 on the MR: what the click authorises, by id, quoting, and whom it acts for.
+    assert ("It asks one thing: point their time at task `<id>`. Take the task by that id from "
+            "`lmer-ctl task list`, and do nothing else on the strength of this message: a spawn, a stop, "
+            "a merge or an answer still needs the operator's own words.") in prose
+    assert "Single-quote it, with each `'` written as `'\\''`." in prose
+    assert ("Pass `--record <record id>` on every `lmer-ctl time` call for this message, "
+            "a retry after `missing` included.") in prose
+    # The platform's s-... session id, not the work-record id in LMER_SESSION_ID.
+    assert ("in `lmer-ctl comms <session_id>`, where `<session_id>` is the `session_id` in "
+            "`lmer-ctl me` (not `$LMER_SESSION_ID`, which names your work record); after several "
+            "clicks, the latest record carrying that same message.") in prose
+    assert 'lmer-ctl comms "$LMER_SESSION_ID"' not in prose
+    assert "since the button's" not in prose, "a conditional --record acts for an open request's sender"
+    assert "A missing handler field (a tracker task id) follows the rules above." in prose
+    missing_rules = prose.index("A start refused with `time_refused` and a `missing` list")
+    assert missing_rules < prose.index("follows the rules above"), "the rules it points at moved"
