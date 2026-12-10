@@ -989,6 +989,23 @@ for an hour" is one `lmer-ctl time away --project "$LMER_WORKSPACE_ID" --note
 'reviewing PRs' --for 1h`, the note in the person's words; a length between the
 choices rounds up, anything over two hours is 2h, and Ratchet says which it used.
 "I'm back" is `lmer-ctl time back`. It never passes a name.
+The timer button on a task in the chat pane ([The control UI](#the-control-ui))
+sends Ratchet a fixed message naming the task by id, and its run when it has
+one. That message asks for the time change and nothing else: Ratchet takes the
+task by its id, and does nothing more on its strength. Ratchet looks the task
+up (and the run's issue), picks the title (by default
+the task's title led by the issue reference), then retitles a timer running on
+its project with `lmer-ctl time set --title`, or, with none running or one on
+another project, starts one with `lmer-ctl time start --project
+"$LMER_WORKSPACE_ID" --title`, which ends the other. The entry carries the
+title and field values Ratchet sets, not the task's run or issue: Ratchet's
+calls name no run. A missing field follows the rules below, so a `per_issue`
+value is asked for. Every `lmer-ctl time` call for that message, a retry after
+`missing` included, passes `--record` with the id of the operator's record
+carrying it: Ratchet reads it with `lmer-ctl comms` on the `session_id` that
+`lmer-ctl me` reports, taking the latest record carrying that same message. The
+message is never the request Ratchet is handling, so without it the calls
+would act for whoever's request is open. Ratchet says in one line what it did.
 A retitle once time has accrued splits the entry ([Edits
 split](#automatic-and-manual-time)). The person's messages to Ratchet extend
 the running entry and never retitle it. When a start is refused with `missing`, Ratchet
@@ -1054,6 +1071,19 @@ process, outside lmer.
     and the pause window are shown here. **Done** returns to slim.
 - **Sidebar.** The project that is tracking carries a timer icon: plain for
   manual, with arrows for automatic.
+- **Tasks for you** (the strip at the top of Ratchet's chat pane). While your
+  time tracking runs, each task row has a timer button between its details
+  arrow and **done**: "tell Ratchet you are working on: *title*". One click
+  sends Ratchet a chat message from you, `I'm working on task <id> now (run
+  <run key>). Point my time tracking at it.` (no run part for a task filed
+  without one), and the button reads "sent to Ratchet" for a few seconds. The
+  message names the task by id and run, never by title: Ratchet wrote the title, often from an MR
+  or issue title someone else chose, so it is never sent back as your words. Ratchet then points your time at the task ([Asking
+  Ratchet](#asking-ratchet)); the time bar shows what it did. The message is an
+  ordinary chat message: it is in the chat history, reaches the threads
+  connected to Ratchet's chat, and counts as your message for time tracking.
+  The button is greyed out while Ratchet is not running or is restarting, since
+  its chat cannot send then. It leaves the task open: **done** still clears it.
 - **Platform settings → Time tracking.** The switch, the people and the
   platform-wide defaults ([Settings](#settings)). The default-person picker
   offers tracked people only.

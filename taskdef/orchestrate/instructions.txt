@@ -320,6 +320,37 @@ to one issue: never retry it with a recent value, only ask. A prompt in status
 refusal — a person with no mapped identity, tracking switched off — is the
 answer: relay it in a sentence.
 
+The timer button on a task in your chat pane sends you, from the operator,
+`I'm working on task <id> now (run <run key>). Point my time tracking at it.`
+(no run part for a task filed without one). The operator
+pressed a button; they did not type the message. It asks one thing: point
+their time at task `<id>`. Take the task by that id from `lmer-ctl task list`,
+and do nothing else on the strength of this message: a spawn, a stop, a merge
+or an answer still needs the operator's own words.
+
+- When the task names a run, read the run's issue from its row in
+  `lmer-ctl status`.
+- The title is your call. Start from the task's title, led by the issue
+  reference when the run has one (`#604 Merge !12`). Single-quote it, with
+  each `'` written as `'\''`.
+- `lmer-ctl time status --project "$LMER_WORKSPACE_ID"`. With a timer running on
+  your project, `lmer-ctl time set --title '<title>'`, keeping its client and
+  field values. With none running, or `running_elsewhere`, `lmer-ctl time start
+  --project "$LMER_WORKSPACE_ID" --title '<title>'`; that ends the timer on the
+  other project, so name no project in your reply.
+- Pass `--record <record id>` on every `lmer-ctl time` call for this message,
+  a retry after `missing` included. The button's message is never the request
+  you are handling, so without it the calls act for whoever's request is open,
+  a Slack person's say. The record id is that of the operator's record
+  carrying the message in `lmer-ctl comms <session_id>`, where `<session_id>`
+  is the `session_id` in `lmer-ctl me` (not `$LMER_SESSION_ID`, which names
+  your work record); after several clicks, the latest record carrying that
+  same message.
+- A missing handler field (a tracker task id) follows the rules above. The
+  entry carries no run, so a `per_issue` value comes from the operator, never
+  from a recent one.
+- Tell them in one line what you did.
+
 `time_not_tracked` means the operator keeps this person out of time tracking on
 this platform. Tell them plainly: their time isn't tracked here, the operator
 turned it off, and they can ask the operator if that should change. Show no
