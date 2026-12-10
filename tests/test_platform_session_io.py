@@ -1941,8 +1941,20 @@ def test_a_live_sessions_idle_reading_comes_off_its_control_plane(
         "idle_seconds": 1320.0,
         "work": {"state": "unknown", "waiting_on": None, "seconds": None,
                  "source": None, "reason": "not-reported", "valid_for": None},
+        "queued": None,
+        "background_shells": None,
     }
     assert [call["path"] for call in control_plane.calls] == ["/healthz"]
+
+
+@pytest.mark.parametrize("sent, read", [
+    (2, 2), (0, 0), (None, None), (True, None), (-1, None), (1.0, None), ("1", None),
+])
+def test_background_shells_crosses_only_as_a_count(platform_root, control_plane, sent, read):
+    """#783: a session that reads idle with a shell still running is not finished."""
+    control_plane.answer("/healthz", 200, {"ok": True, "idle_seconds": 1, "background_shells": sent})
+    plant_session("s-1", port=control_plane.port)
+    assert session_io.session_activity("s-1")["background_shells"] == read
 
 
 def test_the_idle_reading_is_asked_for_with_the_session_bearer_token(
@@ -2050,6 +2062,8 @@ def test_a_missing_timestamp_still_yields_the_measurement(
         "last_output_at": None, "idle_seconds": 0,
         "work": {"state": "unknown", "waiting_on": None, "seconds": None,
                  "source": None, "reason": "not-reported", "valid_for": None},
+        "queued": None,
+        "background_shells": None,
     }
 
 

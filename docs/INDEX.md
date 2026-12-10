@@ -291,6 +291,19 @@ on the assistant's send row means.
 
 ---
 
+### [SEND-NOW.md](./SEND-NOW.md)
+**Send now: delivering a message to a busy harness**
+
+How the operator or Ratchet gets a message into a harness mid-turn:
+- `lmer-ctl send --now` and `lmer-ctl send-now`, their routes and the `steer` scope they need
+- The per-harness table: claude's key, agy's submit key, why codex and pi have nothing to press
+- When lmer refuses to press, the note that reports what happened, and `queued` on `/healthz`
+- What the supervisor's screen model costs
+
+**Best for**: Steering a session that is busy with a long turn, or adding a harness's send-now key.
+
+---
+
 ### [SESSION-STATUS.md](./SESSION-STATUS.md)
 **The session status document (schema 1)**
 

@@ -99,6 +99,22 @@ def test_a_broadcast_arrives_exactly_as_a_message_typed_into_that_chat(client, t
             plane.stop()
 
 
+def test_a_broadcast_never_carries_send_now(client, tmp_path):
+    made, sessions, planes = _two_running(client, tmp_path)
+    try:
+        reply = client.post("/api/assistant/broadcast", json={
+            "text": TEXT, "workspace_ids": _ids(made), "now": True, "meta": {bus_comms.META_SEND_NOW: True},
+        })
+        assert reply.status_code == 200, reply.text
+        assert all("send_now" not in target for target in reply.json()["targets"])
+        for plane in planes:
+            [record] = _records(plane)
+            assert bus_comms.META_SEND_NOW not in record.meta
+    finally:
+        for plane in planes:
+            plane.stop()
+
+
 def test_the_body_cannot_set_any_part_of_the_stamp(client, tmp_path):
     made, sessions, planes = _two_running(client, tmp_path)
     try:

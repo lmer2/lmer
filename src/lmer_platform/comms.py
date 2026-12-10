@@ -744,6 +744,7 @@ class CommsHub:
         authority: Optional[str] = None,
         grant: Optional[Iterable[str]] = None,
         scope: Optional[Iterable[str]] = None,
+        send_now: bool = False,
     ) -> dict:
         """Post one record on *session_id*'s bus and journal it at once.
 
@@ -768,6 +769,8 @@ class CommsHub:
             body["grant"] = list(grant)
         if scope is not None:
             body["scope"] = list(scope)
+        if send_now:
+            body["send_now"] = True
         # Hashed before the wire, like `session_io.send_input`: the durable
         # record of the attempt (#197, spec §5.2) is what answers "did my
         # message reach the session?", and the chat composer, `lmer-ctl send`
@@ -823,6 +826,8 @@ class CommsHub:
         """Remember a non-milestone record for the next batched digest."""
         if projects.enabled():
             project_events.enqueue(event.session, event.message, event.run, event.session_kind)
+            return
+        if project_events.not_for_assistant(event.message):
             return
         with self._lock:
             self._pending_digest.setdefault(event.session, []).append(event)

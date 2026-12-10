@@ -433,6 +433,26 @@ class ActivityReporter:
             return raw.expires + hold
         return None
 
+    def waiting_on_now(self, idle_seconds: Optional[float]) -> Optional[str]:
+        """What the harness waits on right now, undebounced, or ``None`` if not waiting.
+
+        For send-now (docs/SEND-NOW.md), which must not press a key into a dialog
+        opened a moment ago. A report that cannot be read counts as waiting; one
+        the harness never wrote (``not-reported``) does not, so a harness without
+        activity reporting has no dialog guard (docs/SEND-NOW.md).
+        """
+        with self._lock:
+            try:
+                raw, _ = self._raw(idle_seconds, self._clock())
+            except Exception as exc:
+                self._warn(f"activity report failed: {exc!r}")
+                return "an unreadable activity report"
+        if raw.state == UNKNOWN and raw.reason == UNREADABLE:
+            return "an unreadable activity report"
+        if raw.state != WAITING:
+            return None
+        return raw.waiting_on or "a prompt"
+
     def report(self, idle_seconds: Optional[float]) -> dict:
         with self._lock:
             now = self._clock()

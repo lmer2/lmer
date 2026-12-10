@@ -515,6 +515,11 @@ def _reference_of(spec: str) -> dict:
 def _call_send(args) -> Call:
     """Send on the bus; the server assigns worker or peer UL provenance."""
     text = _text(args.text)
+    if getattr(args, "now", False):
+        if args.no_newline:
+            raise CtlError("--now delivers a message at once; raw keystrokes (--no-newline) are not one")
+        if args.ref is not None or args.generation is not None:
+            raise CtlError("--now does not reach a peer project's session (--ref, --generation)")
     if args.no_newline:
         if getattr(args, "scope", None) is not None:
             raise CtlError("--scope stamps a message; raw keystrokes (--no-newline) carry none")
@@ -532,8 +537,13 @@ def _call_send(args) -> Call:
     return Call(
         "POST",
         f"/api/sessions/{args.session}/comms",
-        body={"kind": "message", "text": text, **_given(args, ("ref", "generation", "scope"))},
+        body={"kind": "message", "text": text, **_given(args, ("ref", "generation", "scope")),
+              **({"now": True} if getattr(args, "now", False) else {})},
     )
+
+
+def _call_send_now(args) -> Call:
+    return Call("POST", f"/api/sessions/{args.session}/send-now")
 
 
 def _call_peers(args) -> Call:
@@ -1236,7 +1246,28 @@ def create_parser() -> argparse.ArgumentParser:
             "— not a message, nothing else sees it."
         ),
     )
+    send.add_argument(
+        "--now",
+        action="store_true",
+        help=(
+            "Deliver it at once where the harness can, instead of after the running turn. "
+            "The reply's send_now.accepted says only that the supervisor took the request; "
+            "a note on the bus says whether anything was pressed (docs/SEND-NOW.md). "
+            "Needs steer from the assistant."
+        ),
+    )
     send.set_defaults(call=_call_send)
+
+    send_now = sub.add_parser(
+        "send-now",
+        help=(
+            "Deliver the message queued in a busy session's harness now, if its screen shows one "
+            "queued; otherwise a 409 says why not. Needs steer from the assistant "
+            "(POST /api/sessions/{id}/send-now; docs/SEND-NOW.md)."
+        ),
+    )
+    send_now.add_argument("session", help="Session id.")
+    send_now.set_defaults(call=_call_send_now)
 
     peers = sub.add_parser("peers", help="Project UL metadata, explicit standing-order reads and native send receipts.")
     peer_verbs = peers.add_subparsers(dest="peer_action")

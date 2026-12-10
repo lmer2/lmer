@@ -289,6 +289,7 @@ THREAD_CHECK_RATE_LIMITED = "thread_check_rate_limited"
 #: more than the request's binding calls :func:`_count_action` itself.
 _ACTION_ROUTES = {
     ("POST", "/api/sessions/{session_id}/wind-down"): ("run_wind_down", True),
+    ("POST", "/api/sessions/{session_id}/send-now"): ("send_now", True),
     **{(method, path): ("housekeeping", False) for method, path in (
         ("POST", "/api/sessions/{session_id}/exit"),
         ("POST", "/api/runs/forget"),
@@ -2494,7 +2495,8 @@ def _caller_meta(meta: object, kind: str) -> Optional[dict]:
         return None
     kept = {key: value for key, value in meta.items()
             if key not in (bus_comms.META_AUTHORITY, META_CREDENTIAL, bus_comms.META_QUESTION_SCOPE,
-                           bus_comms.META_PERSON, bus_comms.META_PERSON_AUTHORITY)}
+                           bus_comms.META_PERSON, bus_comms.META_PERSON_AUTHORITY,
+                           bus_comms.META_SEND_NOW)}
     if kind != bus_comms.KIND_QUESTION:
         kept.pop(bus_comms.META_OPERATOR_ONLY, None)
     return kept
@@ -3009,6 +3011,15 @@ def create_app(
             content={"detail": detail},
             headers={"Retry-After": RETRY_AFTER_SECONDS},
         )
+
+    @app.exception_handler(session_io.SendNowRefused)
+    async def send_now_refused(_request, exc):
+        # Raised rather than returned, so the refusal is not counted as the
+        # operator's work (``require_secret`` counts only a handler that returns).
+        return JSONResponse(status_code=409, content={
+            "code": session_io.SEND_NOW_REFUSED, "reason": exc.reason,
+            "detail": f"send-now refused: {exc.reason}",
+        })
 
     @app.exception_handler(TimeRefusal)
     async def time_refusal(_request, exc):
@@ -4937,6 +4948,27 @@ def create_app(
                 ),
             )
 
+    def _require_send_now(caller: Caller, session_id: str) -> None:
+        """Send-now steers a busy run (#783): the operator may; the assistant needs
+        ``steer`` on a worker, like any steering message; nobody else may."""
+        if caller.kind == CALLER_OPERATOR:
+            return
+        if not caller.is_assistant:
+            raise HTTPException(status_code=403, detail="only the operator and the assistant may send now")
+        entry = read_session(session_id) or {}
+        if entry.get("kind") == ASSISTANT_KIND:
+            return
+        grant = authority.for_session(session_id)
+        if "steer" not in grant:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"session {session_id} does not grant the assistant steer "
+                    f"(it grants {supervisor_scopes.stamp(grant)}), and send-now steers: "
+                    "send it without --now, or take this to the operator"
+                ),
+            )
+
     def _declared_scope(caller: Caller, session_id: str, kind: str, value: object) -> tuple:
         """The scopes a comms post declares (``lmer-ctl send --scope``, #603).
 
@@ -5405,7 +5437,19 @@ def create_app(
         body when given), a project UL's as ``uber-lmer`` to workers or
         ``peer-ul`` to an explicit peer, and a connector's as its bound channel.
         Peer ULs receive messages only.
+
+        ``now`` (``lmer-ctl send --now``, #783) asks the supervisor to deliver the
+        message at once where the harness can; see docs/SEND-NOW.md.
         """
+        now = body.get("now", False)
+        if not isinstance(now, bool):
+            raise HTTPException(status_code=400, detail="'now' must be true or false")
+        if now and (project_api.capture().get("peer") or "generation" in body):
+            raise HTTPException(status_code=400, detail="send-now does not reach a peer project's session")
+        if now and (body.get("kind") or "message") != comms.KIND_MESSAGE:
+            raise HTTPException(status_code=400, detail="only a message can be sent now")
+        if now and body.get("ref") is not None:
+            raise HTTPException(status_code=400, detail="send-now does not take a ref")
         if project_api.capture().get("peer"):
             project_requests.preflight()
             return peers.send(caller, session_id, body, _require_hub())
@@ -5434,6 +5478,8 @@ def create_app(
             )
         _refuse_command_arguments(caller, session_id, kind, text)
         declared = _declared_scope(caller, session_id, kind, body.get("scope"))
+        if now:
+            _require_send_now(caller, session_id)
         options = body.get("options") or []
         attachments = body.get("attachments") or []
         if not isinstance(options, list) or not isinstance(attachments, list):
@@ -5449,10 +5495,18 @@ def create_app(
                 option=option,
                 options=[str(item) for item in options],
                 attachments=[item for item in attachments if isinstance(item, dict)],
+                send_now=now,
                 **_caller_stamp(caller, session_id, kind, author=body.get("author"), meta=body.get("meta"),
                                 declared=declared),
             )
         except comms.NoBus:
+            if now:
+                project_requests.refused_before_effect()  # the bus answered 404/503: nothing posted
+                raise HTTPException(
+                    status_code=409,
+                    detail=(f"session {session_id}'s image is too old for send-now (it has no message bus); "
+                            "nothing was sent: send it without --now"),
+                )
             if option is not None and kind == comms.KIND_ANSWER:
                 # Nothing on this path holds the question's options — a bus-less
                 # session's question lives in the ask directory, and `in_reply_to`
@@ -5480,7 +5534,47 @@ def create_app(
         except comms.CommsError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
         _note_check(caller, session_id=session_id)
+        if now:
+            # The supervisor stamps the request on the record; one that does not
+            # predates send-now and delivered it as a plain send. "accepted" is
+            # not "pressed": what happened arrives as the note on the bus.
+            stamped = ((result.get("message") or {}).get("meta") or {}).get(bus_comms.META_SEND_NOW) is True
+            result = {**result, "send_now": {"accepted": True} if stamped else {
+                "accepted": False,
+                "reason": f"session {session_id}'s image is too old for send-now; delivered as a plain send",
+            }}
         return {"session": session_id, **result}
+
+    @app.post("/api/sessions/{session_id}/send-now", dependencies=guard)
+    def session_send_now(session_id: str, caller: Caller = Depends(require_secret)):
+        """Deliver the message queued in *session_id*'s harness now (#783).
+
+        409 with ``code: send_now_refused`` and the supervisor's reason when the
+        harness shows nothing queued, is waiting on a dialog, has no such key, or
+        its screen cannot be read. docs/SEND-NOW.md.
+        """
+        if project_api.capture().get("peer"):
+            raise HTTPException(status_code=400, detail="send-now does not reach a peer project's session")
+        project_requests.preflight()
+        _require_send_now(caller, session_id)
+        try:
+            session_io.require_session(session_id)
+        except SessionIOError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        project_requests.effect()
+        try:
+            outcome = session_io.send_now(session_id)
+        except (session_io.SendNowRefused, session_io.SendNowUnsupported, session_io.ControlUnavailable) as exc:
+            # Nothing was pressed (ControlUnavailable is raised before the POST):
+            # the request action ends refused, not uncertain, so a retry gets through.
+            project_requests.refused_before_effect()
+            if isinstance(exc, session_io.SendNowRefused):
+                raise  # answered by the send_now_refused handler
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except SessionIOError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        _note_check(caller, session_id=session_id)
+        return {"session": session_id, **outcome}
 
     def _post_without_a_bus(
         session_id: str, kind: str, text: str, caller: Caller, body: dict,
