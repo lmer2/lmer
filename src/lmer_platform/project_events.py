@@ -7,6 +7,14 @@ import json
 from . import assistant, mute, projects, spool_merge, store
 
 
+def not_for_assistant(message) -> bool:
+    """A send-now note about someone else's message: that message's receipt,
+    not news for the assistant (docs/SEND-NOW.md)."""
+    meta = message.get("meta") or {}
+    return ((message.get("source") or {}).get("channel") == "platform" and "send_now_outcome" in meta
+            and meta.get("for_assistant") is not True)
+
+
 def enqueue(session, message, run=None, session_kind=None):
     if not projects.enabled():
         return
@@ -15,6 +23,8 @@ def enqueue(session, message, run=None, session_kind=None):
             or meta.get("notification_class") == "connector_health" or session_kind == "assistant"):
         return
     if mute.suppressed(session, message, run):
+        return
+    if not_for_assistant(message):
         return
     data = {"session": session, **{key: (run or {}).get(key) for key in ("host", "project", "slug")}}
     # Only a run that has a uid carries one, so a schema-1 payload keeps its shape.

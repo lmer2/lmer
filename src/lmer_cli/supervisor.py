@@ -82,6 +82,7 @@ from ask_channel.protocol import ASK_DIR_ENV
 
 from . import comms as _comms
 from . import harness_activity as _activity
+from . import send_now as _send_now
 from . import thread_requests as _threads
 from .codex_delivery import CodexDelivery
 from .harness import UnknownHarnessError, resolve_harness, resolve_harness_name
@@ -613,6 +614,8 @@ class _MessageBody(BaseModel):
     #: keeps the #594 ``authority`` level the daemon also sends.
     grant: Optional[list] = None
     scope: Optional[list] = None
+    #: ``lmer-ctl send --now`` (#783), daemon only; stored as ``meta.send_now``.
+    send_now: bool = False
 
 
 class _ThreadRequestBody(BaseModel):
@@ -1251,6 +1254,7 @@ def _submit_payload(
     settle: float = DEFAULT_SUBMIT_ENTER_DELAY,
     drain_timeout: float = SUBMIT_DRAIN_TIMEOUT_SECONDS,
     bracketed_paste: bool = False,
+    enter: Optional[bytes | Callable[[], bytes]] = None,
 ) -> tuple[int, str]:
     """Type *payload*, then press Enter **as a write of its own**.
 
@@ -1300,6 +1304,11 @@ def _submit_payload(
     A payload that is only an Enter (an operator answering a dialog) is written
     immediately: there is no text to be pasted, so there is nothing to wait for
     and nothing observed — no wait, no settle, and ``unknown``.
+
+    *enter* replaces the CR for a harness whose send-now is a submit key of its
+    own (agy's Alt-M, docs/SEND-NOW.md); it is written the same way. A callable
+    is asked at that moment, under the caller's lock, so the screen it reads is
+    the one the key lands on.
     """
     text = _split_submit_cr(payload)
     if not text:
@@ -1313,14 +1322,20 @@ def _submit_payload(
         written = _write_fully(write, data)
         if settle > 0:
             time.sleep(settle)
-        return written + write(_SUBMIT_CR), SUBMIT_TEXT_UNKNOWN
+        return written + write(_terminator(enter)), SUBMIT_TEXT_UNKNOWN
 
     baseline = probe()
     written = _write_fully(write, data)
     verdict = _wait_for_text_read(probe, baseline, timeout=drain_timeout)
     if settle > 0:
         time.sleep(settle)
-    return written + write(_SUBMIT_CR), verdict
+    return written + write(_terminator(enter)), verdict
+
+
+def _terminator(enter) -> bytes:
+    if callable(enter):
+        return enter() or _SUBMIT_CR
+    return enter or _SUBMIT_CR
 
 
 def _make_submit(
@@ -1357,7 +1372,7 @@ def _make_submit(
     """
     probe = None if slave_path is None else lambda: _tty_input_pending(slave_path)
 
-    def submit(payload: str) -> tuple[int, str]:
+    def submit(payload: str, enter=None) -> tuple[int, str]:
         with write_lock:
             return _submit_payload(
                 lambda data: os.write(fd, data),
@@ -1366,6 +1381,7 @@ def _make_submit(
                 settle=_resolve_submit_enter_delay(),
                 drain_timeout=drain_timeout,
                 bracketed_paste=_bracketed_paste_for(harness, payload),
+                enter=enter,
             )
 
     return submit
@@ -1480,12 +1496,15 @@ def _relay_message(
     submit: Callable[[str], tuple[int, str]],
     harness: str,
     codex_delivery=None,
+    after_submit: "Optional[_send_now.AfterSubmit]" = None,
 ) -> dict:
     """Deliver an inbound record with its transport receipt.
 
     Codex uses the durable record ID for native delivery; other runners use PTY
     submission. See docs/CODEX-DELIVERY.md for confirmation and recovery.
+    *after_submit* watches what the harness did with it (docs/SEND-NOW.md).
     """
+    now = message.meta.get(_comms.META_SEND_NOW) is True
     text, tagged = _comms.relay_payload(message, log.question_of(message))
     if not tagged:
         text = _rewrite_harness_command(text, harness)
@@ -1498,12 +1517,58 @@ def _relay_message(
         "tagged": tagged,
     }
     if codex_delivery is not None:
-        return {**receipt, **codex_delivery.deliver(text, client_id=message.id, adapter_converges=True)}
+        delivered = {**receipt, **codex_delivery.deliver(text, client_id=message.id, adapter_converges=True)}
+        _watch_after_submit(after_submit, message, now, None)
+        return delivered
+    chosen: list = []
     try:
-        written, verdict = submit(text)
+        if now and after_submit is not None and after_submit.profile.mode == _send_now.SEND_NOW_SUBMIT:
+            def choose_enter() -> bytes:
+                try:
+                    chosen.append(_send_now.submit_key(after_submit.profile, after_submit.screen))
+                except Exception:
+                    # The text is already typed: it still needs its terminator.
+                    logging.getLogger(__name__).exception("send_now_submit_key_failed id=%s", message.id)
+                    chosen.append((None, False))
+                return chosen[-1][0] or _SUBMIT_CR
+
+            written, verdict = submit(text, enter=choose_enter)
+        else:
+            written, verdict = submit(text)
     except OSError as exc:
         return {**receipt, "bytes_written": 0, "submit_text": SUBMIT_TEXT_UNKNOWN, "error": str(exc)}
+    _watch_after_submit(after_submit, message, now, *(chosen[-1] if chosen else (None, False)))
     return {**receipt, "bytes_written": written, "submit_text": verdict}
+
+
+def _post_send_now_note(log: "_comms.MessageLog", message_id: str, text: str, outcome: dict,
+                        for_assistant: bool = False) -> None:
+    """The one note on what became of *message_id* (docs/SEND-NOW.md).
+
+    Off the chat threads: it is the message's delivery record. Only a note
+    about the assistant's own message goes to its feed (``for_assistant``).
+    The ref makes a second one a duplicate.
+    """
+    log.append(
+        kind=_comms.KIND_NOTE, text=text,
+        source=_comms.Source(_comms.CHANNEL_PLATFORM, ref=f"send-now:{message_id}"),
+        meta={"regarding": message_id, "send_now_outcome": outcome, "for_assistant": for_assistant},
+        off_thread=True,
+    )
+
+
+def _watch_after_submit(after_submit, message: "_comms.Message", now: bool,
+                        enter: Optional[bytes], footer_read: bool = False) -> None:
+    if after_submit is None:
+        return
+    try:
+        after_submit.submitted(
+            message.id, now=now, from_assistant=message.source.channel == _comms.CHANNEL_UBER,
+            submit_key_used=enter, footer_read=footer_read,
+        )
+    except Exception:
+        # The message is already typed in; a watch that cannot start costs only its note.
+        logging.getLogger(__name__).exception("send_now_watch_failed id=%s", message.id)
 
 
 class _InboundRelay:
@@ -1512,11 +1577,13 @@ class _InboundRelay:
     Callers hold ``lock`` through append and enqueue, then flush outside it.
     """
 
-    def __init__(self, log, submit, harness, *, startup_pending=False, codex_delivery=None):
+    def __init__(self, log, submit, harness, *, startup_pending=False, codex_delivery=None,
+                 after_submit=None):
         self.log = log
         self.submit = submit
         self.harness = harness
         self.codex_delivery = codex_delivery
+        self.after_submit = after_submit
         self.lock = threading.RLock()
         self._submit_lock = threading.Lock()
         self._pending: list[tuple[_comms.Message, dict]] = []
@@ -1544,6 +1611,7 @@ class _InboundRelay:
                 try:
                     delivered = _relay_message(
                         self.log, message, self.submit, self.harness, self.codex_delivery,
+                        after_submit=self.after_submit,
                     )
                 except Exception as exc:
                     if self.codex_delivery is None:
@@ -1619,6 +1687,9 @@ def _build_fastapi_app(
     launch_settings: Optional[dict] = None,
     codex_delivery=None,
     activity: Optional[Callable[[Optional[float]], dict]] = None,
+    send_now: Optional[Callable[[], dict]] = None,
+    queued: Optional[Callable[[], Optional[bool]]] = None,
+    background_shells: Optional[Callable[[], Optional[int]]] = None,
 ):
     """Construct the FastAPI app exposing ``/input``, ``/output``, ``/resize``
     and, when a :class:`lmer_cli.comms.MessageLog` is supplied, the session
@@ -1663,9 +1734,16 @@ def _build_fastapi_app(
     zero dimension. So geometry read from ``/healthz`` is not automatically a
     valid ``/resize`` body; a client posts the size it wants, not the size it
     found.
+
+    ``send_now`` presses the harness's send-now key for a queued message and
+    ``queued`` says whether one shows (``POST /send-now`` and ``/healthz``'s
+    ``queued``; docs/SEND-NOW.md). Without them the route answers 503 and
+    ``queued`` is null. ``background_shells`` counts the shells the harness's
+    footer shows running in the background (``/healthz``), null where unknown.
     """
     # deferred: import cost — fastapi/starlette adds ~360 ms
     from fastapi import FastAPI, Header, HTTPException, Query
+    from fastapi.responses import JSONResponse
 
     app = FastAPI(title="lmer claude supervisor", version="1")
 
@@ -1810,8 +1888,8 @@ def _build_fastapi_app(
                     "vouches for them"
                 ),
             )
-        if (body.authority is not None or body.grant is not None or body.scope is not None) \
-                and caller != CALLER_CONTROL:
+        if (body.authority is not None or body.grant is not None or body.scope is not None
+                or body.send_now) and caller != CALLER_CONTROL:
             raise HTTPException(
                 status_code=403,
                 detail="authority is stamped by the platform, never by the session",
@@ -1845,6 +1923,7 @@ def _build_fastapi_app(
                     authority=body.authority,
                     grant=body.grant,
                     scope=body.scope,
+                    send_now=body.send_now,
                 )
                 if body.wait and message.kind == _comms.KIND_QUESTION:
                     log.claim(message.id, ttl=body.wait)
@@ -2042,6 +2121,17 @@ def _build_fastapi_app(
             raise _thread_refusal(exc)
         return {"request": request.to_dict()}
 
+    @app.post("/send-now")
+    def post_send_now(authorization: Optional[str] = Header(default=None)):
+        if _check_auth(authorization) != CALLER_CONTROL:
+            raise HTTPException(status_code=403, detail="send-now is the platform's to ask for, not the session's")
+        if send_now is None:
+            raise HTTPException(status_code=503, detail="send-now unavailable: this supervisor has no screen model")
+        outcome = send_now()
+        if not outcome.get("pressed"):
+            return JSONResponse(status_code=409, content=outcome)
+        return outcome
+
     @app.get("/healthz")
     def healthz(authorization: Optional[str] = Header(default=None)):
         _check_auth(authorization)
@@ -2093,6 +2183,11 @@ def _build_fastapi_app(
             **({"codex_delivery": codex_delivery.snapshot()} if codex_delivery is not None else {}),
             **_activity_report(idle_seconds),
             "work": work,
+            # Whether a message shows queued in the harness: null where that cannot be seen.
+            "queued": queued() if queued is not None else None,
+            # Shells the harness shows running in the background: its turn can end
+            # while they run (docs/SEND-NOW.md). Null where that cannot be seen.
+            "background_shells": background_shells() if background_shells is not None else None,
         }
 
     return app
@@ -3045,9 +3140,42 @@ def _run_supervisor(
         master_fd, write_lock, slave_path, harness=harness_name
     )
 
+    send_now_profile = _send_now.send_now_profile(harness_name)
+    screen = None
+    if options["fastapi"] and send_now_profile.mode != _send_now.SEND_NOW_REFUSE:
+        screen = _send_now.ScreenModel(*(_get_winsize(master_fd) or (24, 80)))
+
+    def write_under_held_lock(data: bytes) -> int:
+        return _write_all(master_fd, data)
+
+    def waiting_on_now() -> Optional[str]:
+        return activity_reporter.waiting_on_now(output.idle_seconds)
+
+    after_submit = None
+    if options["fastapi"]:
+        after_submit = _send_now.AfterSubmit(
+            # The platform's id for this session; the bus's own ids use another.
+            harness_name, os.environ.get("LMER_USAGE_PLATFORM_SESSION") or None, screen,
+            write_lock=write_lock, write=write_under_held_lock,
+            waiting_on=waiting_on_now, post_note=functools.partial(_post_send_now_note, comms_log),
+        )
+
+    def press_send_now() -> dict:
+        return _send_now.press(send_now_profile, screen, write_lock=write_lock,
+                               write=write_under_held_lock, waiting_on=waiting_on_now)
+
+    def queued_in_harness() -> Optional[bool]:
+        if screen is None:
+            return None
+        return _send_now.queued_now(send_now_profile, screen, settle=0.1)
+
+    def shells_in_background() -> Optional[int]:
+        return _send_now.shells_now(send_now_profile, screen, settle=0.1)
+
     inbound_relay = _InboundRelay(
         comms_log, submit_to_child, harness_name,
         codex_delivery=codex_delivery,
+        after_submit=after_submit,
         startup_pending=(
             not options["manual_start"] and bool(options.get("start_command", DEFAULT_START_COMMAND))
         ),
@@ -3113,6 +3241,8 @@ def _run_supervisor(
     # become an error response instead of a 200 for geometry that never landed.
     def set_child_winsize(rows: int, cols: int) -> None:
         _set_winsize(master_fd, rows, cols, strict=True)
+        if screen is not None:
+            screen.resize(rows, cols)
 
     def get_child_winsize() -> Optional[tuple[int, int]]:
         return _get_winsize(master_fd)
@@ -3139,6 +3269,9 @@ def _run_supervisor(
                 "model": os.environ.get("LMER_LLM_NAME") or None,
             },
             activity=activity_reporter.report,
+            send_now=press_send_now,
+            queued=queued_in_harness,
+            background_shells=shells_in_background,
         )
         server_thread, fastapi_shutdown = _start_fastapi_server(app, fastapi_host, fastapi_port)
         # Status line carries only host + port (no secret value): the bearer
@@ -3177,6 +3310,8 @@ def _run_supervisor(
         size = _get_winsize(stdin_fd)
         if _usable_host_winsize(size):
             _set_winsize(master_fd, *size)
+            if screen is not None:
+                screen.resize(*size)
 
     winsize_recheck_timer: Optional[threading.Timer] = None
     if os.isatty(stdin_fd) and options["winsize_recheck_delay"] > 0:
@@ -3298,6 +3433,8 @@ def _run_supervisor(
                     pending_stdin = b""
                     continue
                 output.append(chunk)
+                if screen is not None:
+                    screen.feed(chunk)
                 # Persisted before it is forwarded, deliberately: the file is the
                 # copy that has to survive, stdout is the copy that might not, and
                 # a record that lagged the stream derived from it would be the one

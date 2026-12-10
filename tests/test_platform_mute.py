@@ -909,3 +909,18 @@ def test_the_ui_toggle_goes_through_the_right_door():
     result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr or result.stdout
     assert "all assertions passed" in result.stdout
+
+
+def send_now_note(regarding, *, for_assistant):
+    return record("note", f"Sent {regarding} now: claude showed it queued.", ident=f"n-{regarding}",
+                  source={"channel": "platform", "ref": f"send-now:{regarding}"},
+                  meta={"regarding": regarding, "send_now_outcome": {"pressed": True},
+                        "for_assistant": for_assistant})
+
+
+def test_a_send_now_note_spools_only_for_the_assistants_own_message(project_spool):
+    """#783 review: the operator's own --now note is that message's receipt, not news for Ratchet."""
+    deliver(send_now_note("m-operator", for_assistant=False))
+    assert spooled() == []
+    deliver(send_now_note("m-ratchet", for_assistant=True))
+    assert any("m-ratchet" in note for note in spooled())

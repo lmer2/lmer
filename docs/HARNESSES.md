@@ -198,6 +198,14 @@ gracefully and are listed explicitly:
     have a Codex item onto it at launch; `repo`, `task`, `cost`, `duration`
     and `lines` cannot be shown. Details under `LMER_STATUSLINE` in
     [LMER-CLI.md](./LMER-CLI.md). pi has no lmer status line yet (#122).
+14. A message sent while a harness is busy waits for the turn to end, except
+    where the harness can take it sooner. `lmer-ctl send-now` presses claude's
+    `ctrl+x ctrl+s` while claude shows a message queued, and `send --now`
+    submits with agy's Alt-M while agy offers it. lmer sets agy to send
+    immediately by default, so any message to a busy agy session joins its
+    running turn after the current step. Codex is already steered natively and pi's Enter
+    already steers, so both report why there is nothing to press. Table,
+    refusals and cost: [SEND-NOW.md](./SEND-NOW.md).
 
 ## Authentication
 
@@ -811,6 +819,13 @@ below. A value outside those bounds means the harness runs with no transcript
 on the host, and the reason appears only in the platform daemon's log. What the
 mount does and does not buy the chat view is
 [Transcript visibility](#transcript-visibility-orchestrator-chat-view).
+
+`send_now` is optional and names the built-in harness, `claude` or `agy`, whose
+send-now profile this harness uses ([SEND-NOW.md](./SEND-NOW.md)). Without it, a
+harness whose `binary` is `claude` or `agy` uses that one's; any other gets none,
+and `lmer-ctl send-now` answers `no send-now is known for <name>`. Set it when
+`binary` is a wrapper around one of them. Any other value is warned about and
+ignored; the harness still loads.
 
 **Every user-harness mount below the container home** — both
 `credential_mounts` and `session_dir` — is **delivered via a staged mount plus

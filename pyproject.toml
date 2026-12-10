@@ -59,6 +59,11 @@ dependencies = [
     "slack-bolt>=1.18.0",
     "aiohttp>=3.9.0",
     "certifi>=2023.7.22",
+    # The supervisor's model of what a session's terminal shows right now
+    # (issue #783, docs/SEND-NOW.md): send-now presses a harness key only while
+    # the harness's own hint is on screen. Pure Python; LGPL-3.0, accepted by
+    # the operator. Minor-bounded: the Screen/ByteStream API is what we use.
+    "pyte>=0.8.2,<0.9",
 ]
 
 [tool.setuptools.packages.find]

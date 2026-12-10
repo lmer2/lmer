@@ -180,6 +180,7 @@ _agy_prepare_settings() {
         return 0
     fi
 
+    # queuedMessages default: messages reach a busy agy session mid-turn instead of waiting for the turn to end (#783).
     filter='
       (. // {})
       | .trustedWorkspaces = (
@@ -190,6 +191,7 @@ _agy_prepare_settings() {
       | (if ($danger == "1") or (has("allowNonWorkspaceAccess") | not) then .allowNonWorkspaceAccess = true else . end)
       | (if $danger == "1" then .toolPermission = "always-proceed" else . end)
       | (if has("colorScheme") | not then .colorScheme = "terminal" else . end)
+      | (if has("queuedMessages") | not then .queuedMessages = "send-immediately" else . end)
     '
 
     if [ -s "$config" ]; then
@@ -200,6 +202,7 @@ _agy_prepare_settings() {
             and (.enableTerminalSandbox == false)
             and (if $danger == "1" then (.allowNonWorkspaceAccess == true and .toolPermission == "always-proceed") else has("allowNonWorkspaceAccess") end)
             and has("colorScheme")
+            and has("queuedMessages")
         ' "$config" --args -- "${paths[@]}" >/dev/null 2>&1; then
             echo "✅ Folders already pre-trusted for agy: ${paths[*]}"
             return 0

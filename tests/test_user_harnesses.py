@@ -28,12 +28,15 @@ from lmer_cli.container.spawn_harness import (
 from lmer_cli.harness import (
     GENERIC_START_COMMAND,
     HARNESSES,
+    SEND_NOW_PROFILES,
+    SEND_NOW_REFUSE,
     UnknownHarnessError,
     build_exec_argv,
     get_harness,
     harness_for_model,
     known_harnesses,
     resolve_harness_selection,
+    send_now_profile,
 )
 from lmer_cli.mounts import (
     PlannedCredentialMount,
@@ -1001,3 +1004,43 @@ class TestRefresh:
         refresh_user_harnesses()
         refresh_user_harnesses()
         assert capsys.readouterr().err.count("User harness") == 1
+
+
+class TestSendNowBase:
+    """A user harness built on claude or agy gets that harness's send-now profile (#783)."""
+
+    @pytest.fixture
+    def harness_dir(self, monkeypatch, tmp_path):
+        monkeypatch.setenv(HARNESSES_DIR_ENV, str(tmp_path))
+        return tmp_path
+
+    @pytest.mark.parametrize("manifest, base", [
+        ({"schema": 1, "binary": "agy"}, "agy"),
+        ({"schema": 1, "binary": "/opt/agy/bin/agy"}, "agy"),
+        ({"schema": 1, "binary": "claude"}, "claude"),
+        ({"schema": 1, "binary": "agy-oauth-wrapper", "send_now": "agy"}, "agy"),
+        ({"schema": 1, "binary": "agy", "send_now": "claude"}, "claude"),
+    ])
+    def test_the_base_profile_applies(self, harness_dir, capsys, manifest, base):
+        write_harness(harness_dir, "agy-oauth", manifest)
+        assert send_now_profile("agy-oauth") is SEND_NOW_PROFILES[base]
+        assert capsys.readouterr().err == ""
+
+    @pytest.mark.parametrize("binary", ["acme", "codex", "pi"])
+    def test_no_base_refuses(self, harness_dir, binary):
+        write_harness(harness_dir, "wrapped", {"schema": 1, "binary": binary})
+        profile = send_now_profile("wrapped")
+        assert profile.mode == SEND_NOW_REFUSE
+        assert profile.reason == "no send-now is known for wrapped"
+
+    @pytest.mark.parametrize("bad", ["codex", "pi", "agy-oauth", 1, ""])
+    def test_a_bad_send_now_is_ignored_not_fatal(self, harness_dir, capsys, bad):
+        write_harness(harness_dir, "wrapped", {"schema": 1, "binary": "acme", "send_now": bad})
+        assert load_user_harnesses(harness_dir)["wrapped"].send_now is None
+        assert "send_now must name a built-in harness" in capsys.readouterr().err
+        assert send_now_profile("wrapped").mode == SEND_NOW_REFUSE
+
+    def test_send_now_is_a_known_key(self, harness_dir, capsys):
+        write_harness(harness_dir, "wrapped", {"schema": 1, "binary": "x", "send_now": "agy"})
+        assert load_user_harnesses(harness_dir)["wrapped"].send_now == "agy"
+        assert "unknown manifest key" not in capsys.readouterr().err

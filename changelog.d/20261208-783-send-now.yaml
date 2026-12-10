@@ -1,0 +1,8 @@
+added:
+  - "`lmer-ctl send --now` and `lmer-ctl send-now <session>` deliver a message to a harness busy with a turn instead of leaving it queued until the turn ends: claude's `ctrl+x ctrl+s` is pressed only while claude shows the message queued, and agy's Alt-M submits while agy offers it. Codex and pi report why there is nothing to press. Both need `steer` from the assistant; a refusal is a 409 with the reason (`POST /api/sessions/{id}/send-now`, `now: true` on `POST …/comms`; docs/SEND-NOW.md) (#783)."
+  - "When a message from Ratchet is left queued behind a running turn, an off-thread note on the session's bus says so, and `/healthz` and a session's activity reading carry `queued` (#783)."
+  - "On claude the send-now key moves a running foreground command to the background, and claude's turn can then end while it runs: `/healthz` and a session's activity reading carry `background_shells`, the count claude's footer shows, and a session that reads idle with it above 0 is not finished (#783)."
+  - "A user harness built on claude or agy gets that harness's send-now profile: the one its `harness.json` names in `send_now`, else the one whose binary it runs (#783)."
+  - "New core dependency `pyte` (pure Python, LGPL-3.0): the supervisor's model of what a session's terminal shows, used by send-now (#783)."
+changed:
+  - "The agy runner sets agy's `queuedMessages` to `send-immediately` when the host's settings leave it unset, so a message reaches a busy agy session after its current step; an explicit host value is kept (#783)."

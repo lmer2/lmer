@@ -409,3 +409,27 @@ def test_a_busy_refusal_never_counts_as_activity(client, activity, docs, monkeyp
     assert reply.status_code == 503, reply.text
     assert reply.json()["detail"]["code"] == "project_operation_busy"
     assert _outcomes(activity) == []
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["pressed", "refused"])
+def test_send_now_counts_a_press_and_not_a_refusal(client, activity, docs, worker, tracker, monkeypatch, refused):
+    """#783 review: a refused send-now is not the operator's work and starts no timer."""
+    monkeypatch.setattr(api.session_io, "require_session", lambda _session: None)
+
+    def send_now(_session):
+        if refused:
+            raise api.session_io.SendNowRefused("nothing queued on screen")
+        return {"pressed": True, "released": True}
+
+    monkeypatch.setattr(api.session_io, "send_now", send_now)
+    reply = client.post(f"/api/sessions/{SESSION}/send-now")
+    if refused:
+        assert reply.status_code == 409
+        assert reply.json() == {"code": "send_now_refused", "reason": "nothing queued on screen",
+                                "detail": "send-now refused: nothing queued on screen"}
+        assert _outcomes(activity) == []
+        assert _running(tracker) is None
+    else:
+        assert reply.status_code == 200, reply.text
+        assert _outcomes(activity) == [STARTED]
+        assert api._ACTION_ROUTES[("POST", "/api/sessions/{session_id}/send-now")] == ("send_now", True)

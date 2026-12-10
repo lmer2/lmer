@@ -311,6 +311,9 @@ class Harness:
     #: harness can never steal a built-in family name). Built-ins keep
     #: their hints in :data:`MODEL_HARNESS_HINTS` for match-order control.
     model_hints: Tuple[str, ...] = field(default_factory=tuple)
+    #: For user-installed harnesses: the built-in whose send-now profile this
+    #: one uses (manifest ``send_now``, issue #783); see :func:`send_now_base`.
+    send_now: Optional[str] = None
 
 
 HARNESSES: dict[str, Harness] = {
@@ -570,6 +573,114 @@ HARNESSES: dict[str, Harness] = {
         session_dir="/home/developer/.gemini/antigravity-cli/conversations",
     ),
 }
+
+
+SEND_NOW_KEY = "key"
+SEND_NOW_SUBMIT = "submit"
+SEND_NOW_REFUSE = "refuse"
+
+
+@dataclass(frozen=True)
+class SendNowProfile:
+    """How a harness delivers a queued message at once, if it can (issue #783).
+
+    ``mode`` is :data:`SEND_NOW_KEY` (press ``key`` for a message already
+    queued), :data:`SEND_NOW_SUBMIT` (submit a new message with ``key`` instead
+    of Enter; nothing for one already queued) or :data:`SEND_NOW_REFUSE`.
+
+    A message counts as queued while a row is ``queued_hint`` (any indent: output
+    can draw it too) and the composer row is ``queued_marker`` from column 0,
+    between full-width rules at the foot (the guard); ``submit_hint`` ends the
+    footer row while the harness's send-now submit is on offer. ``shells_segment``
+    is a pattern for one `` · ``-separated part of a row below the composer frame
+    that counts the shells running in the background. They are recorded
+    observations of each harness's screen, not an interface it promises:
+    ``source`` names where each was seen. A reworded hint makes send-now refuse rather than press blind.
+    ``docs/SEND-NOW.md`` has the table.
+    """
+
+    mode: str
+    key: bytes = b""
+    queued_hint: str = ""
+    queued_marker: str = ""
+    #: The composer row when it is empty; anything else under a queued row
+    #: (the marker, typed text, a dialog in its place) still means queued.
+    empty_composer: str = ""
+    submit_hint: str = ""
+    shells_segment: str = ""
+    reason: str = ""
+    source: str = ""
+
+
+SEND_NOW_PROFILES: dict[str, SendNowProfile] = {
+    "claude": SendNowProfile(
+        mode=SEND_NOW_KEY,
+        key=b"\x18\x13",
+        queued_hint="⎿  Queued · ctrl+x ctrl+s to send now",
+        queued_marker="❯ Press up to edit queued messages",
+        empty_composer="❯",
+        # "⏸ manual mode on · 1 shell · ↓ to manage" under the composer.
+        shells_segment=r"(\d+) shells?",
+        reason="nothing queued on screen: claude is not showing a queued message",
+        source="Claude Code 2.1.337, probed on a live session (chat:sendNow)",
+    ),
+    "agy": SendNowProfile(
+        mode=SEND_NOW_SUBMIT,
+        key=b"\x1bm",
+        submit_hint="to send immediately)",
+        reason="agy has no key for a message already queued; send it again with --now",
+        source="agy 1.5.26 release notes and UI strings in its binary; not probed live",
+    ),
+    "codex": SendNowProfile(
+        mode=SEND_NOW_REFUSE,
+        reason=(
+            "not needed: lmer already delivers Codex messages as native steering; "
+            "a steer is taken when the running tool call returns"
+        ),
+        source="docs/CODEX-DELIVERY.md",
+    ),
+    "pi": SendNowProfile(
+        mode=SEND_NOW_REFUSE,
+        reason=(
+            "no send-now in pi: Enter already steers, and the message is taken "
+            "when the current response and its tool calls finish"
+        ),
+        source="pi 1.8.0 docs/usage.md",
+    ),
+}
+
+
+#: The built-ins a user harness can take a send-now profile from: those with a
+#: key. A refusal's reason (codex's native steering) is about lmer's handling
+#: of that built-in by name, which a user harness does not get.
+SEND_NOW_BASES = tuple(sorted(name for name, profile in SEND_NOW_PROFILES.items()
+                              if profile.mode != SEND_NOW_REFUSE))
+
+
+def send_now_base(harness: "Harness") -> Optional[str]:
+    """The built-in harness whose send-now profile *harness* uses, or ``None``.
+
+    A built-in uses its own. A user harness uses the one its manifest names in
+    ``send_now``, else the built-in whose binary it runs (``"binary": "agy"``).
+    """
+    if harness.source_dir is None:
+        return harness.name if harness.name in SEND_NOW_PROFILES else None
+    if harness.send_now:
+        return harness.send_now
+    binary = os.path.basename(harness.binary)
+    return binary if binary in SEND_NOW_BASES else None
+
+
+def send_now_profile(name: str) -> SendNowProfile:
+    """*name*'s send-now profile; a harness with none refuses, saying so."""
+    profile = SEND_NOW_PROFILES.get(name)
+    if profile is not None:
+        return profile
+    harness = known_harnesses().get(name) if name else None
+    base = send_now_base(harness) if harness is not None else None
+    if base is not None:
+        return SEND_NOW_PROFILES[base]
+    return SendNowProfile(mode=SEND_NOW_REFUSE, reason=f"no send-now is known for {name or 'this harness'}")
 
 
 def known_harnesses() -> dict[str, Harness]:

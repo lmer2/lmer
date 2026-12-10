@@ -489,6 +489,7 @@ class TestAgyRunner:
         assert settings["enableTerminalSandbox"] is False
         assert settings["allowNonWorkspaceAccess"] is True
         assert settings["colorScheme"] == "terminal"
+        assert settings["queuedMessages"] == "send-immediately"
         onboarding = json.loads(
             (tmp_path / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json").read_text()
         )
@@ -600,6 +601,45 @@ class TestAgyRunner:
         settings = json.loads((cli_dir / "settings.json").read_text())
         assert settings["from"] == "existing"
         assert os.path.realpath(os.getcwd()) in settings["trustedWorkspaces"]
+
+    def test_host_queued_messages_setting_is_kept(self, tmp_path):
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        (cli_dir / "settings.host.json").write_text('{"queuedMessages":"queue"}\n')
+
+        run_harness_runner("agy", tmp_path)
+        settings = json.loads((cli_dir / "settings.json").read_text())
+        assert settings["queuedMessages"] == "queue"
+        assert os.path.realpath(os.getcwd()) in settings["trustedWorkspaces"]
+
+    @pytest.mark.parametrize("value", ["queue", None], ids=["queue", "null"])
+    def test_provisioned_queued_messages_setting_is_kept(self, tmp_path, value):
+        """#783 review: an explicit value from agent-files, null included, is not defaulted."""
+        global_dir = _global_agent_files(tmp_path, "agy/settings.json",
+                                         json.dumps({"queuedMessages": value}) + "\n")
+        run_harness_runner("agy", tmp_path, env={"LMER_GLOBAL_DIR": str(global_dir)})
+        settings = json.loads((tmp_path / ".gemini" / "antigravity-cli" / "settings.json").read_text())
+        assert "queuedMessages" in settings and settings["queuedMessages"] == value
+        assert os.path.realpath(os.getcwd()) in settings["trustedWorkspaces"]
+
+    def test_already_trusted_settings_gain_queued_messages_default(self, tmp_path):
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        settings_path = cli_dir / "settings.json"
+        run_harness_runner("agy", tmp_path)
+        settings = json.loads(settings_path.read_text())
+        assert settings["queuedMessages"] == "send-immediately"
+
+        # Fully configured settings short-circuit without a rewrite...
+        out, _, _ = run_harness_runner("agy", tmp_path)
+        assert "already pre-trusted" in out
+
+        # ...but one that only lacks queuedMessages is rewritten with the default.
+        settings.pop("queuedMessages")
+        settings_path.write_text(json.dumps(settings))
+        out, _, _ = run_harness_runner("agy", tmp_path)
+        assert "already pre-trusted" not in out
+        assert "Pre-trusted and configured" in out
+        assert json.loads(settings_path.read_text())["queuedMessages"] == "send-immediately"
 
     def test_pretrust_preserves_existing_workspaces_and_handles_danger_zone(self, tmp_path):
         cli_dir = tmp_path / ".gemini" / "antigravity-cli"

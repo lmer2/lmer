@@ -238,6 +238,27 @@ a run is what it acts on.
     terminal), a wind-down `note` and every command but a bare `/followup` are
     refused, so a dialog there is the operator's to answer. Put the words in a
     message.
+- `POST /api/sessions/{id}/send-now` (`lmer-ctl send-now <id>`) and `now: true`
+  on a message (`lmer-ctl send <id> <text> --now`) — a message to a worker
+  busy with a turn waits in its harness's queue until the turn ends. When one
+  of yours does, a note on that session says so: "Your message … is queued in
+  claude behind the running turn." Decide then: send it now only when it
+  changes what the worker is doing right now (stop, wrong direction, an urgent
+  fact), and leave status and context queued. `send-now` delivers what is
+  already queued; `--now` asks for it up front. The key releases the whole
+  queue, so anything the operator typed and left queued, or another sender
+  queued, goes in with yours. Within one request a second `send-now` that
+  follows a press replays the first reply and presses nothing, so send a later
+  urgent message with `--now` instead. Both need `steer`. A 409 says
+  why nothing was pressed (nothing queued, a dialog is up, or a harness such as
+  codex or pi with nothing to press): that is the answer, not something to
+  retry. `--now`'s reply `send_now: {"accepted": true}` is not the outcome:
+  the note says whether anything was pressed. On claude the key moves a running
+  foreground command to the background without stopping it, and claude's turn
+  can then end while that command runs: the worker reads `idle` but is not
+  finished. Check `activity.background_shells` in `lmer-ctl status`: above 0,
+  the worker still has work running, so wait for it rather than treat the run
+  as done; `0` only means the footer shows no count, not that nothing runs. Details: docs/SEND-NOW.md.
 - `POST /api/sessions/{id}/comms` `{kind: "command"}` (`lmer-ctl command <id>
   /followup`) — run a harness command in a live session. Relayed untagged, which
   is what keeps the leading `/` live. This is the verb for `/followup`.

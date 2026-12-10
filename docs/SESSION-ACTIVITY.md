@@ -332,6 +332,25 @@ The supervisor opens the file with `O_NOFOLLOW | O_NONBLOCK`, reads regular file
 only, and caps it at 16 KiB. Anything else reads `unknown` (`unreadable`), and so
 does any failure while building the value: `/healthz` never fails because of it.
 
+## Queued messages
+
+`/healthz` also reports `queued` beside `work`: `true` while the harness's screen
+shows a message waiting in its queue behind the running turn, `false` when it
+does not, and `null` where that cannot be seen (agy, which shows no queued line;
+codex, pi, an unknown harness, an older image). The platform passes it on in the session's activity reading as a
+boolean or `null`, and treats anything else as `null`. It is what
+`lmer-ctl send-now` acts on: [SEND-NOW.md](./SEND-NOW.md).
+
+Beside it, `background_shells` counts the shells claude's footer shows running
+in the background, `0` when the footer shows no count, and `null` where that
+cannot be seen (any other harness, or no composer frame on screen). `0` is not
+proof that nothing runs: a transient footer line can cover the count (Claude's
+`Press Ctrl-C again` does), and a reworded count reads `0` too. Claude's turn can end while such a
+shell runs, for example after a send-now moved a running command there; its
+hooks then report `idle` while the command is still going. So `work: idle` with
+`background_shells` above 0 is not finished. The platform passes it on as a
+non-negative integer or `null`.
+
 ## How the UI renders it
 
 There is one component, `web/src/components/ActivityChip.vue`, a small Vuetify

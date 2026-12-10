@@ -3,10 +3,16 @@ repos:
     rev: v4.5.0
     hooks:
       - id: trailing-whitespace
+        # Raw terminal recordings: bare CRs and no final newline are the data.
+        exclude: ^tests/fixtures/send_now/
       - id: end-of-file-fixer
+        # Raw terminal recordings: bare CRs and no final newline are the data.
+        exclude: ^tests/fixtures/send_now/
       - id: check-yaml
       - id: check-added-large-files
       - id: mixed-line-ending
+        # Raw terminal recordings: bare CRs and no final newline are the data.
+        exclude: ^tests/fixtures/send_now/
       - id: check-merge-conflict
       - id: check-json
       - id: pretty-format-json
