@@ -1,0 +1,35 @@
+{
+  "_comment": "Licences the control UI bundle may carry (ci/build_ui_bundle.py). A package outside this list fails the release build; widening it is a reviewed change. Elections and overrides are keyed by name@version, so a new version of such a package fails the build until its entry is reviewed again. docs/DEVELOPMENT.md 'The control UI in release distributions'.",
+  "licences": [
+    "MIT",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Apache-2.0",
+    "0BSD",
+    "Unlicense",
+    "Python-2.0"
+  ],
+  "elections": {
+    "dompurify@3.4.17": {
+      "expression": "(MPL-2.0 OR Apache-2.0)",
+      "licence": "Apache-2.0"
+    },
+    "elkjs@0.12.2": {
+      "expression": "EPL-2.0 OR GPL-3.0-or-later",
+      "licence": "EPL-2.0",
+      "source": "https://github.com/kieler/elkjs/tree/0.12.2 (tag 0.12.2, which commits the generated lib/ files this bundle minifies); they are generated from the Eclipse ELK Java sources of the matching release, https://github.com/eclipse/elk/tree/v0.12.2 (tag v0.12.2). elkjs records no exact ELK commit; the release line is the documented match.",
+      "copyright": [
+        "Copyright (c) 2017 Kiel University and others.",
+        "Copyright (c) 2021 Kiel University and others."
+      ],
+      "note": "Distributed in minified object-code form under EPL-2.0. The copyright lines above are the headers of elkjs's lib/ files, which minification removes from the bundle. The Source Code is available from the upstream repositories named above; it is not shipped with this distribution."
+    }
+  },
+  "overrides": {
+    "khroma@2.1.0": {
+      "licence": "MIT",
+      "reason": "its own 'license' file (MIT); its package.json declares no licence"
+    }
+  }
+}

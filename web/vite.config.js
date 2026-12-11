@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import vuetify from 'vite-plugin-vuetify'
+import { bundledPackages } from './bundled-packages.js'
 
 // The daemon serves the built assets itself (no CDN, no external hosts), so
 // everything is bundled and referenced with relative paths.
@@ -9,7 +10,7 @@ export default defineConfig({
   // the bundle carries those and not the whole framework. Styles stay Vuetify's
   // precompiled CSS — the sass path would buy a smaller stylesheet at the price
   // of a compiler in the operator's `npm ci`.
-  plugins: [vue(), vuetify()],
+  plugins: [vue(), vuetify(), bundledPackages()],
   base: './',
   build: {
     outDir: 'dist',

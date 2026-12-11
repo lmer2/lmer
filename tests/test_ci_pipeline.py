@@ -1010,3 +1010,25 @@ def test_no_job_sets_interruptible_inside_a_rule(pipeline):
             continue
         for rule in definition.get("rules", []) or []:
             assert "interruptible" not in rule, f"{name} sets interruptible inside a rule"
+
+
+# build-package carries the control UI into the wheel (issue 798): built before
+# `uv build` on every pipeline the job runs on, checked after it.
+
+def test_build_package_builds_the_ui_before_the_wheel_and_checks_it_after(jobs):
+    script = [str(line) for line in jobs["build-package"]["script"]]
+    ui = script.index("uv run --frozen --no-dev python ci/build_ui_bundle.py")
+    build = script.index("uv build")
+    check = script.index("python ci/check_dist_ui.py dist/")
+    assert ui < build < check
+    assert (REPO_ROOT / "ci" / "build_ui_bundle.py").is_file()
+    assert (REPO_ROOT / "ci" / "check_dist_ui.py").is_file()
+
+
+def test_build_package_still_runs_on_merge_requests_default_branch_and_tags(jobs):
+    rules = [rule["if"] for rule in jobs["build-package"]["rules"]]
+    assert rules == [
+        '$CI_PIPELINE_SOURCE == "merge_request_event"',
+        "$CI_COMMIT_TAG",
+        "$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH",
+    ]

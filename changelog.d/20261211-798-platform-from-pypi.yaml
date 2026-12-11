@@ -1,0 +1,6 @@
+added:
+  - "The PyPI package now carries the platform's web UI: `uv tool install lmer` then `lmer platform run`, with no clone or Node (#798)."
+changed:
+  - "On an install that carries its own web UI, `lmer platform setup-ui` builds nothing, and the packaged UI wins over an older setup-ui copy (#798)."
+fixed:
+  - "`lmer platform setup-ui` no longer fails when `NODE_ENV=production` is set in the environment (#798)."

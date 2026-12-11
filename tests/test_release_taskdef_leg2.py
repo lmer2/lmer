@@ -22,7 +22,10 @@
 Rendering conventions mirror tests/test_release_taskdef.py: builtin tier
 pinned to this checkout, LMER_* env stripped per test.
 """
+import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -456,3 +459,211 @@ class TestLeg2ConsumptionContracts:
                 if force_flag.search(line) or "+refs" in line:
                     offenders.append(line)
         assert not offenders, offenders
+
+
+class TestLeg2UIBundle:
+    """The UI the wheel carries is never in git (issue 798): leg 2 scans it
+    before anything is pushed and checks the wheel about to be published
+    carries that same UI."""
+
+    def _section(self, leg2, start, end):
+        return leg2[leg2.index(start):leg2.index(end)]
+
+    def test_the_bundle_is_scanned_after_the_rescan_and_before_the_candidate(self):
+        leg2 = _leg2()
+        rescan = leg2.index("### Step 2a — `leg2-leak-scan`")
+        ui = leg2.index("#### The UI bundle the wheel carries — receipt `ui-bundle-scan`")
+        candidate = leg2.index("### Step 2b — `leg2-ci-candidate`")
+        assert rescan < ui < candidate
+
+    def _ui_section(self):
+        return self._section(_leg2(), "#### The UI bundle the wheel carries", "### Step 2b")
+
+    def test_the_scan_builds_at_the_merge_sha_and_records_receipts(self):
+        section = _squash(self._ui_section())
+        assert "git worktree add --detach <scratch dir>/ui-src <merge-sha>" in section
+        assert ("work verify ui-bundle-build -- uv run --frozen --no-dev python "
+                "ci/build_ui_bundle.py --out <scratch dir>/ui-bundle") in section
+        assert "work verify ui-bundle-scan -- bash '<scratch dir>/scan-ui-bundle.sh'" in section
+        assert "Any finding → STOP exactly as above, before anything is pushed." in section
+
+    def test_only_a_repository_without_a_ui_bundle_skips_both_checks(self):
+        """The wheel goes to public PyPI whatever the mirror setting says."""
+        section = _squash(self._ui_section())
+        assert "git cat-file -e <merge-sha>:ci/build_ui_bundle.py" in section
+        assert "skip this and the digest check in step 5" in section
+        assert "Nothing else skips it: the wheel goes to public PyPI" in section
+        assert "`leak_scan.public_mirror` is `false` →" not in section
+
+    def _scan_script(self, tmp_path, *, bundle, public, out):
+        script = re.search(r"```bash\n(.*?)```", self._ui_section(), re.S).group(1)
+        script = "\n".join(line[6:] if line.startswith("      ") else line
+                           for line in script.splitlines())
+        for placeholder, value in (("<scratch dir>/ui-bundle", bundle),
+                                   ("<scratch dir>/ui-src/web/public", public),
+                                   ("<scratch dir>/ui-scan", out),
+                                   ("<resolved task.yaml>", tmp_path / "task.yaml")):
+            assert f"'{placeholder}'" in script
+            script = script.replace(placeholder, str(value))
+        path = tmp_path / "scan-ui-bundle.sh"
+        path.write_text(script, encoding="utf-8")
+        return path
+
+    def _run_scan(self, tmp_path, files, public_files=(), codes=None):
+        """Run the taskdef's scan script over *files* with a stub scanner.
+
+        The stub exits with *codes*[relative name] (default 0) and records
+        each file it was given."""
+        root = tmp_path / "scratch dir"
+        bundle, public, out = root / "ui-bundle", root / "ui-src/web/public", root / "ui-scan"
+        for rel, data in files.items():
+            (bundle / rel).parent.mkdir(parents=True, exist_ok=True)
+            (bundle / rel).write_bytes(data)
+        for rel, data in dict(public_files).items():
+            (public / rel).parent.mkdir(parents=True, exist_ok=True)
+            (public / rel).write_bytes(data)
+        stub_dir = tmp_path / "bin"
+        stub_dir.mkdir()
+        log = tmp_path / "scanned.log"
+        stub = stub_dir / "lmer-release-guard"
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"codes = {json.dumps(codes or {})}\n"
+            f"bundle = {str(bundle)!r} + '/'\n"
+            "args = sys.argv[1:]\n"
+            "f, out = args[1], args[args.index('--out') + 1]\n"
+            "rel = f[len(bundle):]\n"
+            f"open({str(log)!r}, 'a').write(rel + '\\n')\n"
+            "open(out, 'w').write(json.dumps({'file': rel}))\n"
+            "sys.exit(codes.get(rel, 0))\n", encoding="utf-8")
+        stub.chmod(0o755)
+        script = self._scan_script(tmp_path, bundle=bundle, public=public, out=out)
+        result = subprocess.run(
+            ["bash", str(script)], capture_output=True, text=True, timeout=60,
+            env={"PATH": f"{stub_dir}:{os.environ['PATH']}"})
+        scanned = sorted(log.read_text().split("\n")[:-1]) if log.exists() else []
+        return result, scanned, out
+
+    def test_the_scan_script_scans_every_file_once_and_names_results_by_path(self, tmp_path):
+        result, scanned, out = self._run_scan(tmp_path, {
+            "index.html": b"<html>", "a/app.js": b"1", "b/app.js": b"2",
+            "with space/x.js": b"3"})
+        assert result.returncode == 0, result.stderr
+        assert scanned == ["a/app.js", "b/app.js", "index.html", "with space/x.js"]
+        for rel in scanned:
+            assert json.loads((out / f"{rel}.json").read_text()) == {"file": rel}
+
+    def test_an_unscanned_file_wins_over_a_later_finding(self, tmp_path):
+        result, scanned, _ = self._run_scan(
+            tmp_path, {"a.js": b"1", "b.js": b"2", "c.js": b"3"}, codes={"a.js": 1, "b.js": 2})
+        assert result.returncode == 1
+        assert scanned == ["a.js", "b.js", "c.js"]
+
+    def test_a_finding_alone_exits_2(self, tmp_path):
+        result, _, _ = self._run_scan(tmp_path, {"a.js": b"1", "b.js": b"2"}, codes={"b.js": 2})
+        assert result.returncode == 2
+
+    def test_only_a_png_identical_to_web_public_is_skipped(self, tmp_path):
+        result, scanned, _ = self._run_scan(
+            tmp_path,
+            {"assets/ratchet/r.png": b"PNG1", "assets/changed.png": b"PNG2",
+             "assets/imported-abc.png": b"PNG3"},
+            public_files={"assets/ratchet/r.png": b"PNG1", "assets/changed.png": b"PNGx"})
+        assert result.returncode == 0, result.stderr
+        assert scanned == ["assets/changed.png", "assets/imported-abc.png"]
+        assert "scanned 2 files, skipped 1 PNGs" in result.stdout
+
+    def test_a_missing_bundle_is_a_hard_stop(self, tmp_path):
+        root = tmp_path / "scratch dir"
+        script = self._scan_script(tmp_path, bundle=root / "ui-bundle",
+                                   public=root / "public", out=root / "ui-scan")
+        result = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=60)
+        assert result.returncode == 1
+
+    def test_the_digest_is_checked_while_publish_waits_and_before_upload(self):
+        step5 = self._section(_leg2(), "### Step 5", "### Step 6")
+        flat = _squash(step5)
+        wait = flat.index("until the **Publish to PyPI** job is `waiting`")
+        download = flat.index("gh run download <run-id> --name dist --dir <scratch dir>/published-dist")
+        digest = flat.index("work verify ui-bundle-digest -- python3 '<scratch dir>/check_dist_ui.py' "
+                            "'<scratch dir>/published-dist' --expect <recorded digest>")
+        ask = flat.index("`lmer-signal ask --operator-only`")
+        watch = flat.index("- [ ] Otherwise, once the operator has approved, poll the run to completion")
+        green = flat.index("- [ ] Green → PyPI")
+        assert wait < download < digest < ask < watch < green
+        assert "do NOT watch the run to completion yet" in flat
+        assert "git show <merge-sha>:ci/check_dist_ui.py" in flat
+        assert "Never approve the environment yourself." in flat
+        assert "Whether to publish is the operator's call." in flat
+        assert "the digest check could not run before the upload" in flat
+
+    def test_without_a_ui_bundle_the_poll_is_unchanged(self):
+        flat = _squash(self._section(_leg2(), "### Step 5", "### Step 6"))
+        assert "Step 2a recorded no UI bundle digest → poll the run to completion" in flat
+
+    def test_an_answer_not_to_publish_stops_and_is_never_re_dispatched(self):
+        flat = _squash(self._section(_leg2(), "### Step 5", "### Step 6"))
+        ask = flat.index("`lmer-signal ask --operator-only`")
+        decline = flat.index("- [ ] The answer is not to publish")
+        watch = flat.index("- [ ] Otherwise, once the operator has approved, poll the run")
+        assert ask < decline < watch
+        branch = flat[decline:watch]
+        assert "rejects the `pypi` deployment in GitHub" in branch
+        assert "→ STOP:" in branch
+        assert ('`work release abort --reason "declined: the operator chose not to publish '
+                '<version> to PyPI (<Actions run URL>)"`') in branch
+        assert ("this launch's scheduled follow-up resolves the finished run and "
+                "`work release claim` refuses it") in branch
+        assert "A new release launch started later rolls the aborted run aside" in branch
+        assert "derives" not in branch
+        assert "critical_error" not in branch
+        assert "This is never the re-dispatch path below" in branch
+        assert ("- [ ] Red, with refs current (and not a publish the operator declined or "
+                "rejected: that is the STOP above) → re-dispatch") in flat
+
+    def test_a_re_dispatched_publish_is_checked_and_asked_about_again(self):
+        flat = _squash(self._section(_leg2(), "### Step 5", "### Step 6"))
+        start = flat.index("- [ ] Red, with refs current")
+        redispatch = flat[start:flat.index("- [ ] Red at **Publish to PyPI**, with PyPI", start)]
+        again = redispatch.index("Then poll again from the start of this step.")
+        steps = [redispatch.index(text, again) for text in (
+            "wait until it is `waiting` again",
+            "remove `<scratch dir>/published-dist`",
+            "download the new attempt's `dist`",
+            "check it against the step 2a digest",
+            "ask the operator again",
+        )]
+        assert steps == sorted(steps)
+        assert "The earlier answer approved the earlier attempt's `dist` only." in redispatch
+
+    def test_a_rejected_deployment_is_read_before_any_re_dispatch(self):
+        flat = _squash(self._section(_leg2(), "### Step 5", "### Step 6"))
+        approvals = flat.index("- [ ] Red at **Publish to PyPI** → before anything else")
+        redispatch = flat.index("- [ ] Red, with refs current")
+        assert approvals < redispatch
+        branch = flat[approvals:redispatch]
+        assert ("gh api 'repos/{owner}/{repo}/actions/runs/<run-id>/approvals' --jq "
+                "'[.[] | select(.state == \"rejected\")] | length'") in branch
+        assert 'export GH_REPO="<release.github_target>"' in branch
+        assert ("it succeeded and printed a number above `0` → the decline STOP above, "
+                "never a re-dispatch") in branch
+        assert "it succeeded and printed `0` → not a rejection; go on below" in branch
+        failed = branch[branch.index("anything else (a non-zero exit, empty or non-numeric output"):]
+        assert "the fail-loudly path below" in failed
+        assert ("Never `work release abort` and never a re-dispatch on a read that failed."
+                in failed)
+        assert "Anything but `0`" not in branch
+        leg2 = _leg2()
+        ladder = _squash(leg2[leg2.index("### The idempotency ladder"):])
+        assert ("| Actions run red at Publish to PyPI with a rejected deployment (the run's "
+                "approvals endpoint) | The decline STOP: `work release abort` — never a "
+                "re-dispatch |") in ladder
+        assert ladder.index("with a rejected deployment") < ladder.index(
+            "| Actions run red, refs current |")
+
+    def test_a_github_release_only_re_run_is_not_reported_as_unchecked(self):
+        flat = _squash(self._section(_leg2(), "### Step 5", "### Step 6"))
+        assert ("The one exception is a re-dispatch that did not re-run **Publish to PyPI** "
+                "(only `github-release` failed)") in flat
+        assert "do not report the check as not run" in flat

@@ -30,12 +30,12 @@ the resolution order and for the bug that distinction fixes. A non-editable
 mode says INSTALLED for a user who installed from a perfectly good checkout; a
 gate on install mode refused them.
 
-What remains genuinely unsupported is an install with no checkout anywhere —
-``uv tool install lmer --from git+…`` on a machine that never cloned the repo.
-Shipping the web sources inside the distribution, or prebuilt assets, is the
-follow-up that would lift that; until then the failure names every path it tried
-and the variable that overrides them, rather than asserting something false about
-the user's install.
+A release wheel does not need the sources at all: it carries the built UI
+(issue 798, :func:`packaged_ui_dir`), and ``setup-ui`` on such an install says it
+is not needed. What still has no UI is a non-release install with no checkout
+anywhere, such as ``uv tool install lmer --from git+…``. There the failure names
+every path it tried and the variable that overrides them, rather than asserting
+something false about the user's install.
 
 Where the *build output* goes
 ----------------------------
@@ -54,8 +54,13 @@ after it is location-independent.
 
 Where a bundle can come from instead
 ------------------------------------
-The follow-up named above — shipping prebuilt assets — arrives as an OCI overlay
-addon rather than as a wheel: the ``platform`` target in ``Containerfile.addons``
+A release wheel carries one: ``ci/build_ui_bundle.py`` builds it in CI with the
+same pinned Node, and ``setup.py`` packages it as ``lmer_resources/ui``. It comes
+from the same commit as the daemon, so :func:`served_ui` prefers it to a
+``setup-ui`` copy that an older version may have left in the state dir.
+
+The container route has one too, as an OCI overlay addon: the ``platform``
+target in ``Containerfile.addons``
 builds the UI during the image build and sets :data:`ENV_UI_DIST` via its
 entrypoint (issue #150), so a deployment that pulls that addon needs neither
 Node nor a checkout nor ``setup-ui``. The variable is
@@ -79,6 +84,7 @@ changes, and with the variable unset :func:`dist_dir` behaves exactly as before.
 from __future__ import annotations
 
 import hashlib
+import importlib.resources
 import json
 import logging
 import os
@@ -107,6 +113,7 @@ __all__ = [
     "ENV_UI_DIST", "node_dir", "dist_dir", "web_source_dir", "platform_key",
     "archive_name", "download_url", "ensure_node", "build_ui", "setup_ui",
     "is_built", "installed_ui_dir", "install_ui", "bundle_fingerprint",
+    "packaged_ui_dir", "served_ui",
 ]
 
 #: Pinned Node LTS. Bumping this requires updating NODE_CHECKSUMS in the same
@@ -198,6 +205,13 @@ ENV_WEB_DIR = "LMER_PLATFORM_WEB_DIR"
 #: see the module docstring for that and for why it is the first candidate
 #: :func:`dist_dir` tries. Unset changes nothing.
 ENV_UI_DIST = "LMER_PLATFORM_UI_DIST"
+
+#: How :func:`served_ui` names where the served UI came from.
+UI_SOURCE_ENVIRONMENT = "environment"
+UI_SOURCE_PACKAGE = "package"
+UI_SOURCE_SETUP_UI = "setup-ui"
+UI_SOURCE_CHECKOUT = "checkout"
+
 
 #: What a directory must call itself to be these sources. Guards the cwd probe
 #: below: a project of your own with a ``web/`` directory must not be mistaken for
@@ -305,31 +319,57 @@ def _configured_dist() -> Optional[Path]:
     return Path(configured).expanduser() if configured else None
 
 
-def dist_dir() -> Optional[Path]:
-    """The bundle to serve: a configured one, the installed copy, else the sources'.
+def packaged_ui_dir() -> Optional[Path]:
+    """The UI inside the installed distribution, or ``None`` when it carries none.
 
-    Order matters and is deliberate. :data:`ENV_UI_DIST` comes first because it is
-    somebody saying explicitly which bundle this deployment serves — the module
-    docstring has the two reasons, and the case that decides it is a container
-    image whose baked UI must not be shadowed by a host-built one on a mounted
-    state dir. The installed copy is next: it is the one ``setup-ui`` produced and
-    the only one reachable from an arbitrary directory. The in-source ``web/dist``
-    stays as a fallback for the developer loop — someone who just ran
-    ``npm run build`` by hand in ``web/`` expects to see that, and making them
-    re-run ``setup-ui`` to look at their own build would be silly.
-
-    A candidate has to hold an ``index.html`` to be chosen, so a path that is not
-    there — or a state dir mounted empty — falls through to the next one instead of
-    turning the UI off. Only ``web/dist`` is returned unchecked, which is what
-    lets :func:`is_built` and the daemon's startup notice say "not built" about a
-    checkout rather than "no UI anywhere".
+    Only a release-built wheel has one: ``ci/build_ui_bundle.py`` builds it and
+    ``setup.py`` packages it as ``lmer_resources/ui``. A checkout, an editable
+    install and a ``--from .`` install without that build have none.
     """
-    for candidate in (_configured_dist(), installed_ui_dir()):
-        if candidate is not None and (candidate / "index.html").is_file():
-            return candidate
+    try:
+        root = importlib.resources.files("lmer_resources")
+    except ModuleNotFoundError:
+        return None
+    candidate = Path(str(root)) / "ui"
+    return candidate if (candidate / "index.html").is_file() else None
 
+
+def served_ui() -> tuple[Optional[Path], Optional[str]]:
+    """The bundle to serve and where it came from; :func:`dist_dir` is its first half.
+
+    Order, first candidate holding an ``index.html`` wins:
+
+    1. :data:`ENV_UI_DIST`: somebody saying explicitly which bundle this
+       deployment serves. The module docstring has the case that decides it, a
+       container image whose baked UI must not be shadowed by a mounted state dir.
+    2. The UI inside the installed package (:func:`packaged_ui_dir`). It comes
+       from the same release as the daemon, so it wins over a ``setup-ui`` copy:
+       after ``uv tool upgrade lmer`` an old copy in the state dir must not
+       shadow the new UI (issue 798).
+    3. The installed copy ``setup-ui`` produced, reachable from any directory.
+    4. The in-source ``web/dist``, the developer loop's fallback, returned
+       unchecked so :func:`is_built` and the daemon's startup notice can say
+       "not built" about a checkout rather than "no UI anywhere".
+
+    A path that is not there, or a state dir mounted empty, falls through to
+    the next candidate instead of turning the UI off.
+    """
+    for candidate, source in (
+        (_configured_dist(), UI_SOURCE_ENVIRONMENT),
+        (packaged_ui_dir(), UI_SOURCE_PACKAGE),
+        (installed_ui_dir(), UI_SOURCE_SETUP_UI),
+    ):
+        if candidate is not None and (candidate / "index.html").is_file():
+            return candidate, source
     web = web_source_dir()
-    return None if web is None else web / "dist"
+    if web is None:
+        return None, None
+    return web / "dist", UI_SOURCE_CHECKOUT
+
+
+def dist_dir() -> Optional[Path]:
+    """The bundle to serve; the order and its reasons are on :func:`served_ui`."""
+    return served_ui()[0]
 
 
 def install_ui(dist: Path) -> Path:
@@ -581,16 +621,19 @@ def ensure_node(*, force: bool = False) -> NodeToolchain:
     return toolchain
 
 
-def _run(command: list, *, cwd: Path, toolchain: NodeToolchain, label: str) -> None:
+def _run(command: list, *, cwd: Path, toolchain: NodeToolchain, label: str,
+         base_env: Optional[dict] = None) -> None:
     """Run a Node command with the platform's own toolchain on PATH.
 
     ``PATH`` is prefixed rather than replaced because npm shells out to git and a
     system shell; the prefix ensures *our* node wins without hiding the rest of
-    the environment.
+    the environment. *base_env* replaces the inherited environment, for a build
+    whose output must not depend on the caller's (``ci/build_ui_bundle.py``).
     """
+    base = dict(os.environ if base_env is None else base_env)
     env = {
-        **os.environ,
-        "PATH": f"{toolchain.root / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+        **base,
+        "PATH": f"{toolchain.root / 'bin'}{os.pathsep}{base.get('PATH', '')}",
         # Keep npm's cache and any config inside the platform's state dir so a
         # build never writes to the operator's ~/.npm.
         "npm_config_cache": str(platform_dir() / "npm-cache"),
@@ -615,9 +658,14 @@ def _run(command: list, *, cwd: Path, toolchain: NodeToolchain, label: str) -> N
     logger.info("platform_ui_step_ok step=%s", label)
 
 
-def build_ui(toolchain: NodeToolchain) -> Path:
-    """Install pinned dependencies and build the bundle. Returns the dist dir."""
-    web = web_source_dir()
+def build_ui(toolchain: NodeToolchain, *, web: Optional[Path] = None,
+             env: Optional[dict] = None) -> Path:
+    """Install pinned dependencies and build the bundle. Returns the dist dir.
+
+    *web* defaults to :func:`web_source_dir`; *env*, when given, is the whole
+    environment npm and vite see (see :func:`_run`).
+    """
+    web = web_source_dir() if web is None else web
     if web is None:
         raise UIBuildError(
             "cannot find the UI sources (a web/ directory whose package.json is "
@@ -631,9 +679,12 @@ def build_ui(toolchain: NodeToolchain) -> Path:
     if not (web / "package-lock.json").is_file():
         raise UIBuildError(f"{web}/package-lock.json is missing; cannot run npm ci")
 
-    _run([str(toolchain.npm), "ci"], cwd=web, toolchain=toolchain, label="npm ci")
+    # --include=dev: vite is a devDependency, and NODE_ENV=production (which
+    # ci/build_ui_bundle.py sets, and an operator may have) makes npm omit those.
+    _run([str(toolchain.npm), "ci", "--include=dev"], cwd=web, toolchain=toolchain,
+         label="npm ci", base_env=env)
     _run([str(toolchain.npm), "run", "build"], cwd=web, toolchain=toolchain,
-         label="vite build")
+         label="vite build", base_env=env)
 
     dist = web / "dist"
     if not (dist / "index.html").is_file():

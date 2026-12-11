@@ -208,6 +208,26 @@ class TestRecordAbort:
         assert derived["version"] == "0.5.0"
         assert derived["bump_merged"] is True
 
+    def test_a_publish_declined_at_the_poll_stage_has_nothing_to_advance(self):
+        """Leg 2's decline STOP (#798) aborts with the tag pushed and Actions at
+        Publish to PyPI: the record derives no next step. What keeps a later
+        session from asking again is the terminal run (claim refuses it);
+        this pins only the derivation."""
+        merge = "b" * 40
+        release = {
+            "version": "0.5.0", "bump_mr_merge_sha": "a" * 40,
+            "release_mr_merge_sha": merge, "tag": {"name": "v0.5.0", "sha": merge},
+            "receipts": {"github-main-push": {"url": "u"}, "github-tag-push": {"url": "u"}},
+        }
+        assert release_run.derive_leg(release)["next_step"] == "leg2-poll-actions"
+
+        release["aborted"] = {"at": "2026-12-11T00:00:00Z",
+                              "reason": "declined: the operator chose not to publish"}
+        derived = release_run.derive_leg(release)
+
+        assert derived["leg"] == release_run.LEG_ABORTED
+        assert derived["next_step"] is None
+
     def test_aborted_is_not_a_ladder_step(self):
         # The frozen decision table cites STEPS one row per step — the
         # terminal abort is deliberately not a resume row.

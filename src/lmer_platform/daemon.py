@@ -81,8 +81,8 @@ from .spawn import CapacityError, RunAlreadyLive, SpawnError, SpawnRequest, spaw
 from .store import StoreError, append_event, platform_dir
 from .timetrack_live import TimeTracking, register_tracking
 from .ui_build import (
-    NODE_VERSION, UIBuildError, installed_ui_dir, is_built, node_dir, platform_key,
-    setup_ui,
+    ENV_UI_DIST, NODE_VERSION, UIBuildError, installed_ui_dir, is_built, node_dir,
+    packaged_ui_dir, platform_key, served_ui, setup_ui,
 )
 from .workrepo import (
     fold_registry,
@@ -438,6 +438,19 @@ def _access_notice() -> str:
     return " ".join(parts)
 
 
+def ui_startup_line() -> str:
+    """What `platform run` says at startup about the control UI it serves."""
+    if not is_built():
+        return (
+            "🖼  Control UI not built — serving the JSON API only. Build it with "
+            "`lmer platform setup-ui`, run once from your lmer checkout (only the "
+            "build needs the sources; the result is installed to "
+            f"{installed_ui_dir()} and read from there afterwards)."
+        )
+    ui_dir, ui_source = served_ui()
+    return f"🖼  Control UI: {ui_dir} (from {ui_source})"
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     # deferred: import cost — uvicorn (~85 ms) loads only for `platform run`
     import uvicorn
@@ -471,14 +484,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "view comes back empty.",
             flush=True,
         )
-    if not is_built():
-        print(
-            "🖼  Control UI not built — serving the JSON API only. Build it with "
-            "`lmer platform setup-ui`, run once from your lmer checkout (only the "
-            "build needs the sources; the result is installed to "
-            f"{installed_ui_dir()} and read from there afterwards).",
-            flush=True,
-        )
+    print(ui_startup_line(), flush=True)
 
     # Before the server accepts anything. Sessions outlive the daemon (spec R11)
     # but their host PTYs do not — the master fd died with whatever process ran
@@ -980,6 +986,11 @@ def _cmd_resume(args: argparse.Namespace) -> int:
 
 
 def _cmd_setup_ui(args: argparse.Namespace) -> int:
+    packaged = packaged_ui_dir()
+    if packaged is not None:
+        print(f"This lmer carries its own control UI ({packaged}); setup-ui is not needed.")
+        print(f"To serve a UI you built yourself, set {ENV_UI_DIST} to its directory.")
+        return 0
     print(f"⬇️  Fetching pinned Node {NODE_VERSION} for {platform_key()} "
           f"into {node_dir()} (nothing is installed system-wide)", flush=True)
     try:
