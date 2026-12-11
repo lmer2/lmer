@@ -10,7 +10,22 @@ minutes. The full reference for a container deploy is
 
 ## Install and first run
 
-From a checkout of this repository:
+```bash
+uv tool install lmer
+lmer platform run
+```
+
+The package from PyPI carries the web UI, built at release time from the same
+commit as the daemon, so nothing else is needed: no clone, no Node, no
+`setup-ui`. To update:
+
+```bash
+uv tool upgrade lmer
+# then restart `lmer platform run`
+```
+
+**From a checkout (development).** A checkout install carries no prebuilt UI;
+`setup-ui` builds one from `web/`:
 
 ```bash
 git pull
@@ -23,6 +38,19 @@ lmer platform run
 directory (`~/.lmer/platform/`), so `lmer platform run` afterwards works from
 any directory. Re-run it after every update — `npm run build` alone does not
 refresh what the daemon serves.
+
+**Which UI is served.** The first of these that holds an `index.html` wins,
+and the daemon's startup line names it (`Control UI: <dir> (from <source>)`):
+
+1. `LMER_PLATFORM_UI_DIST`, an explicit directory (the platform container
+   image sets it) — source `environment`;
+2. the UI inside the installed package — source `package`;
+3. `~/.lmer/platform/ui`, from `setup-ui` — source `setup-ui`;
+4. `web/dist` in a checkout — source `checkout`.
+
+So after `uv tool upgrade lmer`, a UI an earlier `setup-ui` left in the state
+directory is not served in place of the new one. On an install that carries
+its own UI, `setup-ui` builds nothing and says so.
 
 **Restart the daemon after an update, too.** The daemon reads the UI bundle from
 disk on every page load, but its routes are fixed when it starts. A daemon left

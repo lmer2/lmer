@@ -201,11 +201,25 @@ class TestBuildJob:
             if str(s.get("uses", "")).split("@")[0] == "actions/upload-artifact"
         )
         gate_idxs = [
-            i for i, s in enumerate(steps) if "ci/" in str(s.get("run", ""))
+            i for i, s in enumerate(steps)
+            if "ci/" in str(s.get("run", "")) and "ci/build_ui_bundle.py" not in str(s.get("run", ""))
         ]
         assert gate_idxs
         assert build_idx < min(gate_idxs)
         assert max(gate_idxs) < upload_idx
+
+    def test_build_makes_the_ui_before_the_distributions(self, jobs):
+        """The wheel carries the control UI (issue 798); setup.py packages only a
+        bundle stamped for this version, so it must exist before `uv build`."""
+        runs = [str(step.get("run", "")).strip() for step in jobs["build"]["steps"]]
+        ui = runs.index("uv run --frozen --no-dev python ci/build_ui_bundle.py")
+        assert ui < runs.index("uv build")
+
+    def test_build_checks_the_distributions_carry_the_ui(self, jobs):
+        runs = [str(step.get("run", "")).strip() for step in jobs["build"]["steps"]]
+        check = runs.index("python ci/check_dist_ui.py dist/")
+        assert runs.index("uv build") < check
+        assert (REPO_ROOT / "ci" / "check_dist_ui.py").is_file()
 
     def test_upload_fails_on_an_empty_dist(self, jobs):
         upload = _step_using(jobs["build"], "actions/upload-artifact")

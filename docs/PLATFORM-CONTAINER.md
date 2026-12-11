@@ -34,10 +34,11 @@ and `lmer platform setup-ui`.
 Against a bare-host install, the difference is only in how the platform
 itself is deployed:
 
-- **Bare host** — from a checkout, `uv tool install --force --from . lmer`,
-  then `lmer platform setup-ui` (it needs the checkout's `web/` sources, which
-  the PyPI package does not ship; it fetches a pinned Node into `~/.lmer/platform/node`, builds `web/`,
-  installs the bundle to `~/.lmer/platform/ui`), then `lmer platform run`.
+- **Bare host** — `uv tool install lmer`, then `lmer platform run`: the PyPI
+  package carries the UI. From a checkout instead,
+  `uv tool install --force --from . lmer`, then `lmer platform setup-ui` (it
+  fetches a pinned Node into `~/.lmer/platform/node`, builds `web/`, installs
+  the bundle to `~/.lmer/platform/ui`), then `lmer platform run`.
 - **Containerized (`lmer platform --container`)** — launches the `core` image
   with `--mount=type=image` overlays for `service` and `platform` and
   `--entrypoint /opt/addons/platform/bin/entrypoint`, serving the prebuilt UI

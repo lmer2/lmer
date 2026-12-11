@@ -77,22 +77,23 @@ remote later is a `git push --mirror`. See
 
 ### 2. Install and start the platform
 
-The web UI is built from source, so install from a checkout:
-
 ```bash
-git clone https://github.com/lmer2/lmer
-cd lmer
-uv tool install --force --from . lmer
-lmer platform setup-ui      # builds the web UI; re-run after every update
+uv tool install lmer
 lmer platform run           # starts the daemon and Ratchet
 ```
 
 Open <http://127.0.0.1:8600>. Log in with any username; the password is
 printed by `lmer platform secret`. The session image is pulled from
-`ghcr.io/lmer2/lmer` on first use.
+`ghcr.io/lmer2/lmer` on first use. The package carries the web UI, so you need
+no clone and no Node.
 
-To update later: `git pull`, the same `uv tool install --force --from . lmer`,
-`lmer platform setup-ui`, then restart `lmer platform run`.
+To update later: `uv tool upgrade lmer`, then restart `lmer platform run`.
+Until you restart, the UI shows a banner asking for it.
+
+**From a checkout (development):** `uv tool install --force --from . lmer`
+in the clone, then `lmer platform setup-ui` to build the web UI from `web/`,
+and `lmer platform run`. Repeat the install and `setup-ui` after each
+`git pull`.
 
 More: [PLATFORM-QUICKSTART.md](docs/PLATFORM-QUICKSTART.md) covers remote
 access behind a reverse proxy, settings, digests and uploads.
@@ -347,3 +348,8 @@ lmer is developed on GitLab and mirrored read-only to
 [github.com/lmer2/lmer](https://github.com/lmer2/lmer). GitLab has the most
 polished integration; GitHub works, with some rough edges still being smoothed
 out.
+
+lmer is Apache-2.0. The package also carries the platform's web UI, built from
+third-party npm packages under their own licences; each is listed, with its
+licence text, in `THIRD-PARTY-LICENSES.txt` beside the UI in the installed
+package (`lmer_resources/ui/`).

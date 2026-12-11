@@ -118,6 +118,10 @@ tests:
     # `Path(__file__).resolve().parents[1]`, an idiom the scanner does not
     # model, and scans src/ and web/src/ for a tracker's name (#604).
     - tests/test_time_tracking_agnostic.py
+    # Reads MANIFEST.in, .gitignore, .dockerignore, web/vite.config.js,
+    # web/package-lock.json, docs/RELEASE-FLOW.md, the release-resume taskdef
+    # and the licence allow-list, so a change to any of them must run it (#798).
+    - tests/test_ui_bundle_packaging.py
     - tests/test_user_harnesses.py
     - tests/test_wave4_migration_and_guards.py
     # Reads the golden INDEX.md files under tests/fixtures/knowledge-index/.
