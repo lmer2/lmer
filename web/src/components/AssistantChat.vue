@@ -7,11 +7,11 @@ import {
   mdiCogOutline,
   mdiPlayCircleOutline,
   mdiRestart,
-  mdiScriptTextOutline,
   mdiStopCircleOutline,
   mdiUnfoldMoreHorizontal,
 } from '@mdi/js'
 import ThreadLinks from './ThreadLinks.vue'
+import TemporaryOrders from './TemporaryOrders.vue'
 import ActivityChip from './ActivityChip.vue'
 import Chat from './Chat.vue'
 import RatchetFace from './RatchetFace.vue'
@@ -43,7 +43,7 @@ const props = defineProps({
   timeTracking: { type: Boolean, default: false },
 })
 
-// `settings` carries the section to open: 'orders' for the standing-orders button.
+// `settings` carries the section to open: 'orders' for the standing-orders menu's permanent entry.
 const emit = defineEmits(['close', 'settings', 'questions', 'replying', 'open-questions'])
 const POLL_MS = 10000
 
@@ -229,14 +229,13 @@ onBeforeUnmount(() => {
         title="project settings"
         @click="emit('settings')"
       />
-      <v-btn
-        :icon="mdiScriptTextOutline"
-        variant="text"
-        size="small"
-        density="comfortable"
-        aria-label="standing orders"
-        title="standing orders — opens project settings"
-        @click="emit('settings', 'orders')"
+      <TemporaryOrders
+        :workspace-id="workspace.id"
+        :count="status?.temporary_orders?.active || 0"
+        :unreadable="!!status && status.temporary_orders === null"
+        :now="now"
+        @permanent="emit('settings', 'orders')"
+        @changed="load"
       />
       <v-spacer />
       <v-btn

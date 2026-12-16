@@ -70,6 +70,7 @@ SUITES = [
     "tests/SessionsPerTarget.test.js",
     "tests/StaleDaemon.test.js",
     "tests/StatusStrip.test.js",
+    "tests/TemporaryOrders.test.js",
     "tests/TerminalBundle.test.js",
     "tests/TerminalQueries.test.js",
     "tests/TerminalReplies.test.js",

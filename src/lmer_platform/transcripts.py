@@ -467,7 +467,7 @@ PARTIES = (PARTY_OPERATOR, PARTY_AGENT, PARTY_RATCHET, PARTY_PEER, PARTY_PLATFOR
 
 #: ``source.ref`` prefixes of the records the daemon posts on the operator's
 #: channel for itself: a rotation request, a thread reference announcement.
-_PLATFORM_REFS = ("rotate-request:", "reference:")
+_PLATFORM_REFS = ("rotate-request:", "reference:", "standing-order:")
 
 #: A connector's retry note answered by a recovery inside this many seconds was
 #: a blip, flagged when history is read the way the connector no longer posts it.

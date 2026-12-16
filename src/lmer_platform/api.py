@@ -129,6 +129,7 @@ from . import reattach
 from . import relations
 from . import rotate_requests
 from . import run_transition
+from . import temporary_orders
 from . import schema_report
 from . import session_io
 from . import session_threads
@@ -319,6 +320,9 @@ _ACTION_ROUTES = {
         ("POST", "/api/assistant/requests/{request_id}/release"),
         ("POST", "/api/threads/release"),
         ("POST", "/api/assistant/instructions"),
+        ("POST", "/api/assistant/instructions/temporary"),
+        ("PATCH", "/api/assistant/instructions/temporary/{order_id}"),
+        ("DELETE", "/api/assistant/instructions/temporary/{order_id}"),
         ("POST", "/api/assistant/handoff"),
     )},
 }
@@ -913,7 +917,7 @@ def _handoff_reply(state) -> dict:
     }
 
 
-def _instructions_reply(state) -> dict:
+def _instructions_reply(state, assistant_name: str = bus_comms.DEFAULT_ASSISTANT_NAME) -> dict:
     """The body both standing-instruction routes answer with (T87).
 
     Shaped like :func:`_handoff_reply` on purpose — one read/write shape, the
@@ -933,12 +937,23 @@ def _instructions_reply(state) -> dict:
     "it was clean when we stored it" is not a property this end can assume.
     """
     document = state.instructions
-    return {
+    workspace_id = project_scope.current()
+    reply = {
         "instructions": transcripts._scrub(document) if document else None,
         "instructions_at": state.instructions_at,
         "limit": assistant.MAX_INSTRUCTIONS_CHARS,
         "note": None if document else _NO_INSTRUCTIONS_NOTE,
     }
+    # Issue 448: read after the permanent document, which they never count against.
+    # An unreadable store must not cost the permanent document its read.
+    try:
+        reply["temporary"] = temporary_orders.in_force(workspace_id)
+        reply["temporary_text"] = temporary_orders.render(workspace_id, assistant_name)
+    except StoreError as exc:
+        logger.warning("platform_temporary_orders_unreadable error=%s", exc)
+        reply.update(temporary=None, temporary_text=None,
+                     temporary_note=f"temporary standing orders are unreadable: {exc}")
+    return reply
 
 
 #: What both assistant-config routes have to say out loud, every time (issue
@@ -3495,6 +3510,16 @@ def create_app(
             "                               writes after the operator states a\n"
             "                               standing preference in chat. Re-read\n"
             "                               first; this is not a patch\n"
+            "  GET  /api/assistant/instructions/temporary  every temporary\n"
+            "                               order here, in force or not; the ones\n"
+            "                               in force also ride the GET above as\n"
+            "                               temporary and temporary_text\n"
+            "  POST /api/assistant/instructions/temporary  add one {title,\n"
+            "                               text, expires_at?, scope?: project|all}\n"
+            "  PATCH  /api/assistant/instructions/temporary/{id}  {version,\n"
+            "                               title?, text?, expires_at?, scope?};\n"
+            "                               a stale version is 409\n"
+            "  DELETE /api/assistant/instructions/temporary/{id}?version=N\n"
             "  GET  /api/projects          list named workspaces and assistant lifecycle\n"
             "  GET  /api/assistant/peers    peer UL names, live session/generation and thread links\n"
             "  GET  /api/assistant/peers/{peer_id}/instructions  explicit purpose, offset, limit (max 4000)\n"
@@ -7221,6 +7246,11 @@ def create_app(
             body = projects.status(project_scope.current())
         else:
             body = assistant.status().to_dict()
+        try:
+            body["temporary_orders"] = temporary_orders.counts(project_scope.current())
+        except StoreError as exc:
+            logger.warning("platform_temporary_orders_unreadable error=%s", exc)
+            body["temporary_orders"] = None
         return _with_assistant_activity(body)
 
     @app.get("/api/assistant/history/{session_id}", dependencies=guard)
@@ -7490,7 +7520,7 @@ def create_app(
         stated a preference, which the taskdef has to be able to tell apart from a
         route this build does not serve.
         """
-        return _instructions_reply(assistant.read_state())
+        return _instructions_reply(assistant.read_state(), config.assistant_name)
 
     @app.post("/api/assistant/instructions", dependencies=guard)
     def set_assistant_instructions(body: dict) -> dict:
@@ -7505,7 +7535,61 @@ def create_app(
             state = assistant.set_instructions(body.get("instructions"))
         except AssistantError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
-        return _instructions_reply(state)
+        return _instructions_reply(state, config.assistant_name)
+
+    def _order_author(caller: Caller) -> str:
+        if caller.kind == CALLER_ASSISTANT:
+            return "assistant"
+        if caller.kind == CALLER_OPERATOR:
+            return "operator"
+        raise HTTPException(status_code=403, detail="temporary standing orders are changed by the "
+                            "operator or an assistant, not by a connector")
+
+    def _order_change(action: str, caller: Caller, run) -> dict:
+        author = _order_author(caller)
+        workspace_id = project_scope.current()
+        try:
+            result = run(workspace_id, author)
+        except temporary_orders.OrderConflict as exc:
+            raise HTTPException(status_code=exc.status, detail={"message": str(exc), "current": exc.current}) from exc
+        except temporary_orders.OrderError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        before, order = result
+        told = temporary_orders.announce(
+            action, order, author=author, workspace_id=workspace_id, before=before,
+            session_id=caller.session_id if author == "assistant" else None,
+            assistant_name=config.assistant_name)
+        return {"order": order, **told}
+
+    @app.get("/api/assistant/instructions/temporary", dependencies=guard)
+    def temporary_orders_list() -> dict:
+        """Every temporary order visible here, in force or not (issue 448)."""
+        workspace_id = project_scope.current()
+        return {
+            "orders": temporary_orders.listing(workspace_id, named=True),
+            "limits": {"title": temporary_orders.MAX_TITLE_CHARS, "text": temporary_orders.MAX_TEXT_CHARS,
+                       "per_scope": temporary_orders.MAX_PER_SCOPE},
+        }
+
+    @app.post("/api/assistant/instructions/temporary", dependencies=guard, status_code=201)
+    def temporary_order_add(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """Add one {title, text, expires_at?, scope?}; scope ``all`` reaches every project."""
+        return _order_change("added", caller,
+                             lambda where, who: (None, temporary_orders.add(where, body or {}, author=who)))
+
+    @app.patch("/api/assistant/instructions/temporary/{order_id}", dependencies=guard)
+    def temporary_order_edit(order_id: str, body: Optional[dict] = None,
+                             caller: Caller = Depends(require_secret)) -> dict:
+        """Change the named fields; ``version`` is required and a stale one is 409."""
+        return _order_change("edited", caller,
+                             lambda where, who: temporary_orders.edit(where, order_id, body or {}, author=who))
+
+    @app.delete("/api/assistant/instructions/temporary/{order_id}", dependencies=guard)
+    def temporary_order_remove(order_id: str, version: Optional[str] = None,
+                               caller: Caller = Depends(require_secret)) -> dict:
+        """Delete one; ``?version=`` is required and a stale one is 409."""
+        return _order_change("removed", caller,
+                             lambda where, _who: (None, temporary_orders.remove(where, order_id, version)))
 
     @app.post("/api/assistant/requests", dependencies=guard)
     def assistant_request(body: dict, caller: Caller = Depends(require_secret)) -> dict:
