@@ -28,9 +28,12 @@ the one where a screenshot helps most.
 
 What is here that the ask channel has no need for is the **type** decision. The
 browser's declared MIME type and the filename's extension are the sender's
-claims about its own content; what this module accepts or refuses on is the
-bytes (:func:`sniff`). An allowed-type list a rename could defeat would not be
-a policy.
+claims about its own content; what this module labels a file by is its bytes
+(:func:`sniff`). By default any file is accepted (issue #737) and the type only
+decides the label, the stored name's extension and whether the pane may show it
+inline. An operator can still narrow uploads to named types, and that list is
+checked against the bytes too: an allowed-type list a rename could defeat would
+not be a policy.
 
 Nothing here pushes anything anywhere. An upload can hold whatever was on the
 operator's screen, credentials included: the directories are 0700, the files
@@ -42,6 +45,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import logging
 import os
 import re
@@ -62,7 +66,7 @@ logger = logging.getLogger("lmer_platform.uploads")
 __all__ = [
     "CONTAINER_UPLOADS_DIR", "UPLOADS_DIR_ENV", "SESSION_DIR_SUFFIX",
     "ASSISTANT_DIRNAME", "DIR_MODE", "FILE_MODE", "KNOWN_TYPES",
-    "DEFAULT_TYPES", "DEFAULT_MAX_BYTES", "REFERENCE_PREFIX", "MAX_NAME_CHARS",
+    "ANY_TYPE", "FALLBACK_KIND", "DEFAULT_TYPES", "DEFAULT_MAX_BYTES", "REFERENCE_PREFIX", "MAX_NAME_CHARS",
     "UploadError", "StoreUnavailable", "UploadTooLarge", "UploadTypeRefused",
     "UploadNotFound", "UploadRejected",
     "StoredUpload", "UploadKind",
@@ -151,11 +155,17 @@ class UploadKind:
     magic: tuple = ()
     text: bool = False
     inline: bool = False
+    #: Other spellings of :attr:`extension` a stored name may already end in,
+    #: so ``photo.jpeg`` is not filed as ``photo.jpeg.jpg``.
+    aliases: tuple = ()
+
+    @property
+    def extensions(self) -> tuple:
+        return (self.extension, *self.aliases)
 
 
-#: Every type that can be *enabled*, which is deliberately wider than the set
-#: enabled by default: a configurable allowlist an operator can only narrow is
-#: not much of a knob. Each entry is recognisable from the bytes — a type this
+#: Every type this module recognises from the bytes, and so every name an
+#: operator's narrowing list may hold besides :data:`ANY_TYPE`. A type this
 #: module cannot identify has no business on the list, since the allowlist would
 #: then rest on the sender's word for it.
 KNOWN_TYPES = {
@@ -167,6 +177,7 @@ KNOWN_TYPES = {
         ),
         UploadKind(
             "jpeg", "image/jpeg", ".jpg", magic=(b"\xff\xd8\xff",), inline=True,
+            aliases=(".jpeg",),
         ),
         UploadKind(
             "gif", "image/gif", ".gif",
@@ -182,8 +193,17 @@ KNOWN_TYPES = {
     )
 }
 
-#: What the operator asked for as the default (clarification 6).
-DEFAULT_TYPES = ("png", "jpeg", "txt")
+#: What a file is when its bytes are neither a known signature nor text: a zip,
+#: a tarball, a binary. Accepted under :data:`ANY_TYPE`, never shown inline, and
+#: served back as a download. Not in :data:`KNOWN_TYPES` because it is not
+#: recognised, only left over.
+FALLBACK_KIND = UploadKind("file", "application/octet-stream", ".bin")
+
+#: The type-list entry that admits every file, recognised or not (issue #737).
+ANY_TYPE = "any"
+
+#: Any file, size permitting (issue #737; #246's default was png, jpeg, txt).
+DEFAULT_TYPES = (ANY_TYPE,)
 
 #: Per file, and generous for what this is for: a phone screenshot is a few
 #: hundred KB. The cap exists so a mistake (or a paste of something enormous)
@@ -221,6 +241,11 @@ _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x9f]")
 #: bounds the read the *read* path makes, which is looking at a file the session
 #: may have replaced with something enormous.
 HEAD_BYTES = 64
+
+#: How much of a stored file the read path decodes to tell text from binary
+#: when it has no signature. A prefix, so the label is a judgement on the start
+#: of the file; the response is a download either way.
+TEXT_PROBE_BYTES = 8192
 
 #: Anything else in a filename is replaced. Deliberately narrow: the name ends
 #: up in a path that an agent will type at a shell.
@@ -265,7 +290,7 @@ class UploadTooLarge(UploadError):
 
 
 class UploadTypeRefused(UploadError):
-    """The bytes are not one of the types this platform accepts."""
+    """The bytes are not one of the types this host was narrowed to."""
 
     status = 415
 
@@ -529,26 +554,26 @@ def _signature_kind(head: bytes, names=None) -> Optional[UploadKind]:
     return None
 
 
-def sniff(raw: bytes, allowed) -> UploadKind:
-    """Which allowed type *raw* actually is, or a refusal.
+def sniff(raw: bytes, allowed=DEFAULT_TYPES) -> UploadKind:
+    """What *raw* actually is, refused only when *allowed* narrows it out.
 
     The bytes decide. A browser's ``File.type`` and the filename's extension are
     the sender's claims about its own content, and an allowlist that could be
     got past by renaming a file would not be one — so neither is consulted here.
 
-    ``txt`` is last and is the only type without a signature, so what stands in
-    for one is :func:`_is_text` — still a measurement of the bytes rather than a
-    guess. Anything carrying one of the signatures above is that type even when
-    it would also pass as text.
+    A known signature wins, then :func:`_is_text` (still a measurement of the
+    bytes rather than a guess), then :data:`FALLBACK_KIND`. With
+    :data:`ANY_TYPE` in *allowed* every one of those is accepted; otherwise the
+    kind has to be named there, and :data:`FALLBACK_KIND` never is.
     """
+    kind = _signature_kind(raw[:HEAD_BYTES]) or (
+        KNOWN_TYPES["txt"] if _is_text(raw) else FALLBACK_KIND
+    )
+    if ANY_TYPE in allowed:
+        return kind
     names = [name for name in allowed if name in KNOWN_TYPES]
-    signature = _signature_kind(raw[:HEAD_BYTES], names)
-    if signature is not None:
-        return signature
-    for name in names:
-        kind = KNOWN_TYPES[name]
-        if kind.text and _is_text(raw):
-            return kind
+    if kind.name in names:
+        return kind
     raise UploadTypeRefused(
         "that is not a file type this platform accepts. Allowed: "
         f"{', '.join(names) or 'nothing (LMER_PLATFORM_UPLOAD_TYPES is empty)'} "
@@ -556,17 +581,19 @@ def sniff(raw: bytes, allowed) -> UploadKind:
     )
 
 
-def _is_text(raw: bytes) -> bool:
+def _is_text(raw: bytes, *, partial: bool = False) -> bool:
     """Whether *raw* is text, decided the way ``git`` decides it.
 
     Decoding as UTF-8 is necessary and not sufficient: a run of NUL bytes decodes
-    perfectly, so "it decoded" would make ``txt`` — which is on by default — an
-    allowlist entry that accepts arbitrary binary, which is the hole the whole
-    type check exists to close. A control character no text file carries
-    disqualifies it, whitespace excepted.
+    perfectly, so "it decoded" would make a ``txt``-only allowlist accept
+    arbitrary binary, and would label a binary ``text/plain``. A control
+    character no text file carries disqualifies it, whitespace excepted.
+
+    *partial* says *raw* is a prefix of the file, so a multi-byte character cut
+    at its end is not a decoding failure.
     """
     try:
-        text = raw.decode("utf-8")
+        text = codecs.getincrementaldecoder("utf-8")().decode(raw, final=not partial)
     except UnicodeDecodeError:
         return False
     return not _CONTROL_CHARS.search(text)
@@ -585,18 +612,43 @@ def _join_dots_tightly(text: str) -> str:
     return ".".join([first.rstrip("-"), *(part.strip("-") for part in middle), last.lstrip("-")])
 
 
+#: Every extension a recognised type is stored under. A name ending in one of
+#: these claims that type, so it is kept only when the bytes agree.
+_CLAIMED_EXTENSIONS = frozenset(
+    extension for kind in KNOWN_TYPES.values() for extension in kind.extensions
+)
+
+#: Longest tail after the last dot that still counts as the operator's
+#: extension. Past it, ``my.notes from tuesday`` is a name with a dot in it.
+_MAX_EXTENSION_CHARS = 16
+
+
+def _split_extension(text: str) -> tuple:
+    """``(stem, extension)`` of a sanitised name; ``extension`` may be empty."""
+    stem, dot, tail = text.rpartition(".")
+    if not dot or not stem or len(tail) + 1 > _MAX_EXTENSION_CHARS:
+        return text, ""
+    return stem, f".{tail}"
+
+
 def stored_name(name: object, kind: UploadKind, *, now: Optional[datetime] = None) -> str:
     """The name an upload is filed under: a timestamp, then the operator's name.
 
     The operator's filename is kept because they will read it back in a chat
-    message, and sanitised because an agent is going to type this path at a
-    shell. The timestamp is what makes two pastes of ``image.png`` two files:
-    overwriting the first would lose a file the session may not have read yet,
-    and it is invisible from the sending end.
+    message, and always rewritten — every character outside a narrow safe set
+    replaced — because an agent is going to type this path at a shell. The
+    timestamp is what makes two pastes of ``image.png`` two files: overwriting
+    the first would lose a file the session may not have read yet, and it is
+    invisible from the sending end.
 
-    The extension is the *sniffed* type's, appended when the sanitised name does
-    not already end in it — so a PNG called ``notes.txt`` is stored as
-    ``notes.txt.png`` rather than under a name that lies about its contents.
+    The extension has to be true of the bytes (issue #737):
+
+    * a recognised type, text included, gets its own extension unless the name
+      already ends in it, so a PNG called ``notes.txt`` is ``notes.txt.png``
+      and ``notes.md`` is ``notes.md.txt`` (the operator's decision on #737);
+    * an unrecognised file keeps the operator's extension (``backup.tar.gz``),
+      since nothing in the bytes says what a better one would be, unless it is
+      missing or claims a recognised type the bytes are not; then ``.bin``.
     """
     stamp = (now or datetime.now(timezone.utc)).strftime(NAME_TS_FORMAT)
     text = _UNSAFE_NAME_CHARS.sub("-", str(name or "").strip())
@@ -606,14 +658,22 @@ def stored_name(name: object, kind: UploadKind, *, now: Optional[datetime] = Non
     text = _join_dots_tightly(text).strip("-._")
     if not text:
         text = "upload"
+    stem, extension = _split_extension(text)
+    lowered = extension.lower()
+    if kind is not FALLBACK_KIND:
+        keep = lowered in kind.extensions
+    else:
+        keep = bool(extension) and lowered not in _CLAIMED_EXTENSIONS
+    if keep:
+        suffix = extension
+    else:
+        stem, suffix = text, kind.extension
     # Room for the stamp, its separator and the extension, so the bound holds
-    # for the whole name rather than for the part the operator chose.
-    room = MAX_NAME_CHARS - len(stamp) - 1 - len(kind.extension)
-    if len(text) > room:
-        text = text[:room].rstrip("-._") or "upload"
-    if not text.lower().endswith(kind.extension):
-        text = f"{text}{kind.extension}"
-    return store.path_component(f"{stamp}-{text}")
+    # for the whole name and trimming never cuts the extension off.
+    room = MAX_NAME_CHARS - len(stamp) - 1 - len(suffix)
+    if len(stem) > room:
+        stem = stem[:room].rstrip("-._") or "upload"
+    return store.path_component(f"{stamp}-{stem}{suffix}")
 
 
 def _collision_name(filename: str, kind: UploadKind, attempt: int) -> str:
@@ -625,11 +685,13 @@ def _collision_name(filename: str, kind: UploadKind, attempt: int) -> str:
     ``…aaa.png.2.png``: over :data:`MAX_NAME_CHARS` and carrying the extension
     twice, which is a name an operator reads and an agent types (!272 review).
     The marker goes before the extension, and the stem is trimmed to make room.
+    *kind* is unused since names may keep the operator's extension; the
+    extension is read off *filename* instead.
     """
-    stem = filename[: -len(kind.extension)] if filename.endswith(kind.extension) else filename
+    stem, extension = _split_extension(filename)
     marker = f"-{attempt}"
-    room = MAX_NAME_CHARS - len(marker) - len(kind.extension)
-    return f"{stem[:room].rstrip('-._')}{marker}{kind.extension}"
+    room = MAX_NAME_CHARS - len(marker) - len(extension)
+    return f"{stem[:room].rstrip('-._')}{marker}{extension}"
 
 
 def store_upload(
@@ -772,15 +834,18 @@ def open_stored(session_id: str, entry: Optional[dict], name: str) -> tuple:
                 raise UploadNotFound(
                     f"{wanted!r} is not a file this store can serve"
                 )
-            head = handle.read(HEAD_BYTES)
+            head = handle.read(TEXT_PROBE_BYTES)
             handle.seek(0)
         except Exception:
             handle.close()
             raise
         # Whatever it is now: with no signature it is not an image, and is served
-        # as a download rather than rendered — which is what a file of unknown
-        # shape should be.
-        return handle, _signature_kind(head) or KNOWN_TYPES["txt"], candidate.name
+        # as a download rather than rendered — labelled text only when it is.
+        kind = _signature_kind(head[:HEAD_BYTES])
+        if kind is None:
+            text = _is_text(head, partial=len(head) == TEXT_PROBE_BYTES)
+            kind = KNOWN_TYPES["txt"] if text else FALLBACK_KIND
+        return handle, kind, candidate.name
     raise UploadNotFound(f"no upload named {wanted!r} in this session's store")
 
 

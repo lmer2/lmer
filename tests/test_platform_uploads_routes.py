@@ -154,12 +154,35 @@ def test_an_unknown_session_is_a_404(client, platform_root):
     assert reply.status_code == 404
 
 
-def test_a_refused_type_is_a_415_naming_what_is_accepted(client, platform_root):
-    """A GIF on a host running the default allowlist — and the refusal says what
+def test_a_refused_type_is_a_415_naming_what_is_accepted(client, platform_root, monkeypatch):
+    """A GIF on a host narrowed to png, jpeg and txt — and the refusal says what
     would have been taken, since the operator cannot see the config."""
+    monkeypatch.setenv(cfg.ENV_UPLOAD_TYPES, "png,jpeg,txt")
+    client = TestClient(api.create_app(cfg.load(), SECRET))
     reply = post(client, register(), name="shot.gif", raw=GIF)
     assert reply.status_code == 415
     assert "png" in reply.json()["detail"]
+
+
+ZIP = b"PK\x03\x04\x14\x00\x00\x00\x08\x00" + bytes(range(256))
+
+
+def test_by_default_any_file_is_stored_and_served_back_as_a_download(client, platform_root):
+    """Issue #737: a zip is taken on a default host, named as the operator named
+    it, and never rendered by the browser."""
+    session_id = register()
+    reply = post(client, session_id, name="logs.zip", raw=ZIP)
+    assert reply.status_code == 201
+    body = reply.json()
+    assert body["name"].endswith("-logs.zip")
+    assert body["content_type"] == "application/octet-stream"
+    assert body["container_path"] in body["reference"]
+    served = client.get(f"/api/sessions/{session_id}/uploads/{body['name']}", headers=auth())
+    assert served.status_code == 200
+    assert served.content == ZIP
+    assert served.headers["content-type"] == "application/octet-stream"
+    assert served.headers["content-disposition"].startswith("attachment")
+    assert served.headers["x-content-type-options"] == "nosniff"
 
 
 def test_an_over_cap_file_is_a_413(client, platform_root, monkeypatch):

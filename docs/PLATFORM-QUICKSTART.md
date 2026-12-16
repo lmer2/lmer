@@ -1297,12 +1297,21 @@ the message, and the message names the path the agent will find it at.
   credentials included. It stays on this host unless a run deliberately commits
   it — and the work repo is shared with every developer using lmer, which the
   prompt fragment tells the agent in as many words.
-- **What is accepted** is `png`, `jpeg` and `txt` by default, up to 8 MiB per
-  file, both configurable (`LMER_PLATFORM_UPLOAD_TYPES`,
+- **What is accepted** is any file up to 8 MiB by default: screenshots, logs,
+  zips, tarballs. Both are configurable (`LMER_PLATFORM_UPLOAD_TYPES`,
   `LMER_PLATFORM_UPLOAD_MAX_BYTES`, or the matching `config.json` keys; see
-  [docs/LMER-CLI.md](./LMER-CLI.md)). The type is decided by the file's **bytes**,
-  not its name: a PNG called `notes.txt` is stored as a PNG, and an allowlist
-  cannot be got past by renaming a file.
+  [docs/LMER-CLI.md](./LMER-CLI.md)); the type list can narrow uploads to named
+  types. The type is decided by the file's **bytes**, not its name: a PNG called
+  `notes.txt` is stored as a PNG, and a narrowed list cannot be got past by
+  renaming a file. Only images are shown inline; everything else is served back
+  as a download.
+- **How a file is named.** The stored name is a timestamp, then your filename
+  with every character outside letters, digits, `.`, `_` and `-` replaced, so the
+  agent can type the path at a shell. The extension has to be true of the bytes:
+  an image, PDF or text file gets its own extension if the name lacks it
+  (`notes.txt` holding a PNG becomes `notes.txt.png`, `notes.md` becomes
+  `notes.md.txt`); any other file keeps yours (`backup.tar.gz`) and gets `.bin`
+  only when there is none or it claims a type the bytes are not.
 - **A session started before this shipped cannot be handed a file.** Its
   container has no such mount and nothing can add one, so the upload is refused
   with a sentence naming the restart rather than stored where nothing reads it.

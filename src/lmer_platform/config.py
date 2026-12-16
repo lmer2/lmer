@@ -106,7 +106,7 @@ from lmer_cli.user_harnesses import refresh_user_harnesses
 # ``uploads`` reaches only ``registry`` and ``store``, and neither reaches back
 # here (!272 review). The type table lives with the code that sniffs bytes; this
 # module only needs to know which names are checkable.
-from .uploads import KNOWN_TYPES
+from .uploads import ANY_TYPE, KNOWN_TYPES
 from .thread_targets import validate_thread_targets
 from .people import parse_registry
 # The forge names are the URL builder's, imported rather than spelled again here:
@@ -157,7 +157,7 @@ __all__ = [
     "ROTATION_SETTING_KEYS", "DEFAULT_ROTATION_CONTEXT_THRESHOLD",
     "ENV_ROTATION_CONTEXT_THRESHOLD", "rotation_settings",
     "UPLOAD_SETTING_KEYS", "ENV_UPLOAD_TYPES", "ENV_UPLOAD_MAX_BYTES",
-    "DEFAULT_UPLOAD_TYPES", "DEFAULT_UPLOAD_MAX_BYTES", "MAX_UPLOAD_MAX_BYTES",
+    "DEFAULT_UPLOAD_TYPES", "FAILSAFE_UPLOAD_TYPES", "DEFAULT_UPLOAD_MAX_BYTES", "MAX_UPLOAD_MAX_BYTES",
     "upload_settings", "upload_types", "chat_settings", "dock_settings",
     "DEFAULT_STALL_IDLE_SECONDS", "DEFAULT_STALL_BACKSTOP_SECONDS",
     "ENV_STALL_IDLE_SECONDS", "ENV_STALL_BACKSTOP_SECONDS",
@@ -234,10 +234,14 @@ DEFAULT_UPLOAD_MAX_BYTES = 8 * 1024 * 1024
 #: thing to change (multipart, ``docs/PLATFORM-QUICKSTART.md``) rather than the
 #: number.
 MAX_UPLOAD_MAX_BYTES = 64 * 1024 * 1024
-#: Which file types a chat upload may be — the operator's default (issue #246).
-#: Names from :data:`lmer_platform.uploads.KNOWN_TYPES`, which is wider: an
-#: allowlist an operator can only narrow would not be much of a knob.
-DEFAULT_UPLOAD_TYPES = ("png", "jpeg", "txt")
+#: Which file types a chat upload may be. ``any`` admits every file, size
+#: permitting (issue #737); an operator can narrow it to names from
+#: :data:`lmer_platform.uploads.KNOWN_TYPES`.
+DEFAULT_UPLOAD_TYPES = (ANY_TYPE,)
+#: What a type list that cannot be read resolves to. Narrow, not the default:
+#: a host narrowed in ``config.json`` must not open to every file because the
+#: file is corrupt or the value has the wrong shape (#737 review).
+FAILSAFE_UPLOAD_TYPES = ("png", "jpeg", "txt")
 
 #: How long a live session may produce nothing before halt detection considers
 #: it (#243). An operator's number, not a derived one; silence alone does not
@@ -785,7 +789,8 @@ class PlatformConfig:
     rotation_context_threshold: int = DEFAULT_ROTATION_CONTEXT_THRESHOLD
     terminal_confirm_seconds: int = DEFAULT_TERMINAL_CONFIRM_SECONDS
     #: What a file attached to a chat may weigh, and which types are accepted
-    #: (issue #246). The type list is names, normalised and filtered against
+    #: (issue #246). The type list is ``("any",)`` by default (issue #737), or
+    #: names normalised and filtered against
     #: :data:`lmer_platform.uploads.KNOWN_TYPES` by :func:`_upload_types_value`;
     #: an empty one is a valid setting and means this host takes no uploads.
     upload_max_bytes: int = DEFAULT_UPLOAD_MAX_BYTES
@@ -1133,7 +1138,8 @@ def _upload_types_value(value: object) -> tuple:
     ``config.json`` and a comma-separated string in
     :data:`ENV_UPLOAD_TYPES`, each the natural form where it is written. Names
     are lower-cased and de-duplicated, and their order is kept — it is the order
-    the refusal message lists.
+    the refusal message lists. ``any`` anywhere in the list makes it ``("any",)``:
+    nothing else in it could narrow what that admits.
 
     A name :mod:`lmer_platform.uploads` cannot *identify from the bytes* is
     dropped with a warning rather than raising: this resolves inside ``load()``,
@@ -1151,25 +1157,27 @@ def _upload_types_value(value: object) -> tuple:
     else:
         logger.warning(
             "platform_config_unusable field=upload_types value=%r — expected a "
-            "list of type names or a comma-separated string; using the default "
-            "%s", value, ", ".join(DEFAULT_UPLOAD_TYPES),
+            "list of type names or a comma-separated string; uploads are narrowed "
+            "to %s until it is fixed", value, ", ".join(FAILSAFE_UPLOAD_TYPES),
         )
-        return DEFAULT_UPLOAD_TYPES
+        return FAILSAFE_UPLOAD_TYPES
     names: list = []
     unknown: list = []
     for part in raw:
         name = str(part).strip().lower()
         if not name or name in names:
             continue
-        if name not in KNOWN_TYPES:
+        if name != ANY_TYPE and name not in KNOWN_TYPES:
             unknown.append(name)
             continue
         names.append(name)
+    if ANY_TYPE in names:
+        return (ANY_TYPE,)
     if unknown:
         logger.warning(
             "platform_upload_types_unknown names=%s known=%s — dropped; chat "
             "uploads of those types are refused",
-            ", ".join(unknown), ", ".join(KNOWN_TYPES),
+            ", ".join(unknown), ", ".join((ANY_TYPE, *KNOWN_TYPES)),
         )
     return tuple(names)
 
@@ -2059,10 +2067,10 @@ def upload_types() -> tuple:
         stored = read_json(config_path())
     except StoreError as exc:
         logger.error(
-            "platform_config_unreadable error=%s — upload types resolve from "
-            "the default only", exc,
+            "platform_config_unreadable error=%s — uploads are narrowed to %s "
+            "until it can be read", exc, ", ".join(FAILSAFE_UPLOAD_TYPES),
         )
-        stored = None
+        return FAILSAFE_UPLOAD_TYPES
     if isinstance(stored, dict) and "upload_types" in stored:
         return _upload_types_value(stored["upload_types"])
     return DEFAULT_UPLOAD_TYPES

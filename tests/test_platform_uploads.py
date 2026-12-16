@@ -18,6 +18,7 @@ import os
 import re
 import stat
 import time
+from datetime import datetime, timezone
 
 import pytest
 
@@ -193,17 +194,19 @@ def test_text_is_identified_by_decoding_rather_than_by_a_signature(platform_root
     stored = uploads.store_upload(entry['id'], entry, "log.bin", encoded("héllo\n".encode("utf-8")))
     assert stored.kind == "txt"
     with pytest.raises(uploads.UploadTypeRefused):
-        uploads.store_upload(entry['id'], entry, "log.txt", encoded(b"\xff\xfe\x00binary"))
+        uploads.store_upload(entry['id'], entry, "log.txt", encoded(b"\xff\xfe\x00binary"),
+                             allowed=("txt",))
 
 
 def test_binary_that_happens_to_decode_is_not_text(platform_root):
-    """``txt`` is on by default, so "it decoded as UTF-8" would make it an
-    allowlist entry that takes arbitrary binary: a run of NUL bytes decodes
+    """"It decoded as UTF-8" would make ``txt`` an allowlist entry that takes
+    arbitrary binary, and label binary as text: a run of NUL bytes decodes
     perfectly. Control characters no text file carries are what rules it out."""
     entry = worker_entry()
     with pytest.raises(uploads.UploadTypeRefused):
         uploads.store_upload(entry["id"], entry, "blob.txt",
-                             encoded(b"GIF89a" + b"\x00" * 32))
+                             encoded(b"\x00" * 32), allowed=("png", "txt"))
+    assert uploads.sniff(b"\x00" * 32) is uploads.FALLBACK_KIND
     stored = uploads.store_upload(entry["id"], entry, "notes.txt",
                                   encoded(b"line one\r\n\tline two\n"))
     assert stored.kind == "txt"
@@ -225,7 +228,8 @@ def test_every_known_type_is_recognisable_from_its_own_bytes():
     for name, raw in (("png", PNG), ("jpeg", JPEG), ("gif", GIF), ("webp", WEBP),
                       ("pdf", b"%PDF-1.7\n\xff\xfe"), ("txt", b"plain")):
         assert uploads.sniff(raw, uploads.KNOWN_TYPES).name == name
-    assert set(uploads.DEFAULT_TYPES) <= set(uploads.KNOWN_TYPES)
+        assert uploads.sniff(raw).name == name
+    assert uploads.DEFAULT_TYPES == (uploads.ANY_TYPE,)
 
 
 def test_an_empty_allowlist_refuses_everything_and_says_so(platform_root):
@@ -235,6 +239,90 @@ def test_an_empty_allowlist_refuses_everything_and_says_so(platform_root):
     with pytest.raises(uploads.UploadTypeRefused) as refusal:
         uploads.store_upload(entry['id'], entry, "shot.png", encoded(PNG), allowed=())
     assert "LMER_PLATFORM_UPLOAD_TYPES" in str(refusal.value)
+
+
+# --- any file (issue #737) -----------------------------------------------------
+
+ZIP = b"PK\x03\x04\x14\x00\x00\x00\x08\x00" + bytes(range(256))
+TARGZ = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03" + bytes(range(256))
+
+
+@pytest.mark.parametrize("name,raw,expected", [
+    ("logs.zip", ZIP, ".zip"),
+    ("backup.tar.gz", TARGZ, ".tar.gz"),
+    ("random", os.urandom(64) + b"\x00", "random.bin"),
+])
+def test_by_default_any_file_is_accepted_and_keeps_its_name(platform_root, name, raw, expected):
+    """Size is the only gate by default. A file nothing recognises keeps the
+    operator's extension, since its bytes name no better one, and is labelled
+    as a download."""
+    entry = worker_entry()
+    stored = uploads.store_upload(entry["id"], entry, name, encoded(raw))
+    assert stored.kind == "file"
+    assert stored.content_type == "application/octet-stream"
+    assert stored.name.endswith(expected)
+    assert stored.path.read_bytes() == raw
+    assert stored.container_path in stored.to_dict()["reference"]
+    assert "application/octet-stream" in stored.to_dict()["reference"]
+
+
+def test_an_unrecognised_file_reads_back_as_a_download(platform_root):
+    entry = worker_entry()
+    stored = uploads.store_upload(entry["id"], entry, "logs.zip", encoded(ZIP))
+    handle, kind, _name = uploads.open_stored(entry["id"], entry, stored.name)
+    handle.close()
+    assert kind is uploads.FALLBACK_KIND
+    assert kind.inline is False
+
+
+def test_text_reads_back_as_text_even_when_the_probe_cuts_a_character(platform_root):
+    """The read path decodes a prefix; a multi-byte character split at its end
+    is not binary."""
+    entry = worker_entry()
+    raw = b"a" * (uploads.TEXT_PROBE_BYTES - 1) + "é".encode("utf-8") + b"tail"
+    stored = uploads.store_upload(entry["id"], entry, "notes.md", encoded(raw))
+    handle, kind, _name = uploads.open_stored(entry["id"], entry, stored.name)
+    handle.close()
+    assert kind.name == "txt"
+
+
+NOW = datetime(2026, 12, 15, 1, 2, 3, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("name,kind,expected", [
+    ("shot.png", "png", "shot.png"),
+    ("notes.txt", "png", "notes.txt.png"),
+    ("photo.jpeg", "jpeg", "photo.jpeg"),
+    ("photo.JPG", "jpeg", "photo.JPG"),
+    ("notes.md", "txt", "notes.md.txt"),
+    ("notes.txt", "txt", "notes.txt"),
+    ("README", "txt", "README.txt"),
+    ("fake.png", "txt", "fake.png.txt"),
+    ("backup.tar.gz", "file", "backup.tar.gz"),
+    ("blob", "file", "blob.bin"),
+    ("binary.txt", "file", "binary.txt.bin"),
+    ("shot.pdf", "file", "shot.pdf.bin"),
+    ("$(rm -rf ~).sh", "txt", "rm--rf.sh.txt"),
+    ("my notes; from tuesday morning", "txt", "my-notes-from-tuesday-morning.txt"),
+])
+def test_a_stored_name_is_escaped_and_carries_an_extension_true_of_the_bytes(name, kind, expected):
+    """Close to what the operator sent, rewritten to a shell-safe set, and never
+    an extension that claims a recognised type the bytes are not."""
+    upload_kind = uploads.FALLBACK_KIND if kind == "file" else uploads.KNOWN_TYPES[kind]
+    assert uploads.stored_name(name, upload_kind, now=NOW) == f"20261215-010203-{expected}"
+
+
+def test_trimming_a_long_name_keeps_the_operator_s_extension():
+    stored = uploads.stored_name("x" * 400 + ".zip", uploads.FALLBACK_KIND, now=NOW)
+    assert len(stored) <= uploads.MAX_NAME_CHARS
+    assert stored.endswith("x.zip")
+
+
+def test_a_collision_marker_goes_before_the_operator_s_extension():
+    filename = uploads.stored_name("backup.tar.gz", uploads.FALLBACK_KIND, now=NOW)
+    assert uploads._collision_name(filename, uploads.FALLBACK_KIND, 2) == (
+        "20261215-010203-backup.tar-2.gz"
+    )
 
 
 # --- size --------------------------------------------------------------------
@@ -539,7 +627,7 @@ def test_the_mount_flag_and_the_variable_name_one_path(platform_root):
 
 def test_the_defaults_are_the_ones_the_operator_asked_for(platform_root):
     config = cfg.load()
-    assert config.upload_types == ("png", "jpeg", "txt")
+    assert config.upload_types == ("any",)
     assert config.upload_max_bytes == cfg.DEFAULT_UPLOAD_MAX_BYTES
 
 
@@ -565,6 +653,41 @@ def test_a_type_nobody_can_check_is_dropped_rather_than_taken_on_trust(
         "platform_upload_types_unknown" in record.getMessage()
         for record in caplog.records
     )
+
+
+def test_any_in_a_type_list_admits_everything(platform_root, monkeypatch):
+    """Nothing beside ``any`` could narrow what it admits, so it stands alone."""
+    monkeypatch.setenv(cfg.ENV_UPLOAD_TYPES, "png, ANY, txt")
+    assert cfg.load().upload_types == ("any",)
+    assert cfg.upload_types() == ("any",)
+
+
+def test_a_narrowed_list_refuses_an_unrecognised_file(platform_root):
+    entry = worker_entry()
+    with pytest.raises(uploads.UploadTypeRefused) as refusal:
+        uploads.store_upload(entry["id"], entry, "logs.zip", encoded(ZIP),
+                             allowed=("png", "jpeg", "txt"))
+    assert "png, jpeg, txt" in str(refusal.value)
+
+
+def test_an_unusable_type_list_narrows_rather_than_opens(platform_root, caplog):
+    """A wrong-shaped value or an unreadable file must not turn a narrowed host
+    into one that takes every file."""
+    assert cfg.load(overrides={"upload_types": 5}).upload_types == cfg.FAILSAFE_UPLOAD_TYPES
+    store.write_json(cfg.config_path(), {"upload_types": 5})
+    assert cfg.upload_types() == cfg.FAILSAFE_UPLOAD_TYPES
+    cfg.config_path().write_text("{not json")
+    assert cfg.upload_types() == cfg.FAILSAFE_UPLOAD_TYPES
+    assert uploads.ANY_TYPE not in cfg.FAILSAFE_UPLOAD_TYPES
+
+
+def test_an_unknown_name_beside_any_is_not_warned_as_refused(platform_root, monkeypatch, caplog):
+    for value in ("bogus, any", "any, bogus"):
+        monkeypatch.setenv(cfg.ENV_UPLOAD_TYPES, value)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="lmer_platform.config"):
+            assert cfg.upload_types() == ("any",)
+        assert not any("platform_upload_types_unknown" in r.getMessage() for r in caplog.records)
 
 
 def test_the_type_list_can_be_emptied_to_take_no_uploads(platform_root):
