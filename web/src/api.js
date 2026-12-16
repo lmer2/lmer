@@ -1020,6 +1020,30 @@ export function sendBroadcast(text, workspaceIds) {
   })
 }
 
+// Temporary standing orders (issue 448): titled rules after the permanent document,
+// for this project or for every project ('all'). Edits and deletes name the
+// version they were read at; a stale one is a 409.
+export function fetchTemporaryOrders(workspaceId) {
+  return request(workspacePath('api/assistant/instructions/temporary', workspaceId))
+}
+
+export function addTemporaryOrder(workspaceId, order) {
+  return request(workspacePath('api/assistant/instructions/temporary', workspaceId), {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify(order),
+  })
+}
+
+export function editTemporaryOrder(workspaceId, id, changes) {
+  return request(workspacePath(`api/assistant/instructions/temporary/${encodeURIComponent(id)}`, workspaceId), {
+    method: 'PATCH', headers: jsonHeaders, body: JSON.stringify(changes),
+  })
+}
+
+export function removeTemporaryOrder(workspaceId, id, version) {
+  const path = `api/assistant/instructions/temporary/${encodeURIComponent(id)}?version=${encodeURIComponent(version)}`
+  return request(workspacePath(path, workspaceId), { method: 'DELETE' })
+}
+
 export function fetchAssistantInstructions(workspaceId) {
   return request(workspacePath('api/assistant/instructions', workspaceId))
 }

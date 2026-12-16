@@ -242,7 +242,8 @@ consult relevant prior exchanges when context is missing.
   remains available across rotations, reloads, and daemon restarts.
   The drawer's one compact toolbar, on a neutral surface a shade darker than the
   pane, holds the Slack and matrix icons, restart, stop, project settings,
-  standing orders (opens project settings with **Standing instructions**
+  standing orders (a menu of [temporary standing orders](#temporary-standing-orders),
+  whose last entry opens project settings with **Standing instructions**
   expanded), the count of loaded messages, earlier messages, and close. Hover, tap
   or focus the robot icon for the incarnation's generation and how long ago it
   started; a tap elsewhere puts it away. The
@@ -1135,6 +1136,50 @@ another principal with `X-Lmer-Principal` (the Matrix bridge acting for a
 sender). That header is identification, not a boundary: the shared secret is
 the credential. One `assistant_broadcast_sent` event records each project's outcome
 and the text's length, never the text.
+
+### Temporary standing orders
+
+Rules with an end, such as "until the weekly limit resets, dev runs use astra", sit beside the permanent standing orders as short, titled **temporary orders** (issue #448). Each Ratchet reads the orders in force right after its permanent document. They never count against that document's 4000 characters. While in force, a temporary order overrides any permanent order it contradicts; when it ends, the permanent order applies again.
+
+After upgrading to a version with temporary orders, rotate running Ratchets (`POST /api/assistant/rotate-all`): a running Ratchet picks up the instructions for them only at its next start.
+
+- **In the pane.** The standing-orders button in Ratchet's toolbar carries an orange badge with the number of orders in force; with none in force it looks as it always did. The button opens a menu with:
+  - one line per order, with its end date, and **all projects** for a host-wide order;
+  - an **Inactive** group;
+  - **+ Add temporary order**;
+  - **Permanent standing orders…**, which opens project settings.
+
+  Each order's line opens **View**, **Edit** (**Reactivate** when inactive), **Sync to all Ratchets** and **Delete**.
+- **In chat.** Tell Ratchet the rule. It confirms a title and the wording with you in one line, then stores it. Ratchet stores an order only on the operator's word, never on a request from someone else in a thread. A change Ratchet makes shows in its pane as an *lmer platform* line. A change you make reaches Ratchet as a `standing_orders_changed` digest.
+- **All projects.** A host-wide order is one record. To make one, switch **All projects** on in the dialog, or use **Sync to all Ratchets** on a project order to move it there.
+  - Editing or deleting it from any project changes it everywhere.
+  - It records who set it and who last changed it, and for a Ratchet, from which project. View, `lmer-ctl orders list` and each Ratchet's `temporary_text` show it.
+  - Every running Ratchet gets a digest.
+  - A stopped Ratchet, or a project created later, reads the current list at its next start.
+- **End dates.** End dates are optional. A bare date means the end of that day, UTC. Past it, the order is **inactive**:
+  - it stays stored and listed, but is no longer served to any Ratchet;
+  - each running Ratchet it applied to gets one digest saying so.
+
+  To reactivate it, give it a new date, or none. Nothing is ever deleted automatically.
+- **Limits.** Titles are 1–80 characters and text 1–1000, with at most 20 orders per project and 20 for all projects. A refusal names the field.
+- **Conflicts.** Every edit and delete names the `version` it read. A stale version is refused with 409, so two writers never silently overwrite each other. The edit dialog then offers a reload; Sync and Delete ask you to open the menu again. An edit that changes no value is refused with 400.
+
+Routes (each is scoped to a project, like the rest of `/api/assistant/*`):
+
+| Route | Does |
+|---|---|
+| `GET /api/assistant/instructions` | also answers `temporary` (orders in force) and `temporary_text` (the block Ratchet reads: a heading, then per order a `### "title"  (platform note)` line and its text with every line quoted by `> `) |
+| `GET /api/assistant/instructions/temporary` | every order visible here, each with `active` |
+| `POST /api/assistant/instructions/temporary` | `{title, text, expires_at?, scope?}`, where `scope` is `project` or `all` |
+| `PATCH /api/assistant/instructions/temporary/{id}` | `{version, title?, text?, expires_at?, scope?}` |
+| `DELETE /api/assistant/instructions/temporary/{id}?version=N` | delete one |
+
+Other surfaces:
+- `GET /api/assistant` carries `temporary_orders: {active, inactive}` for the badge.
+- `lmer-ctl orders list|add|edit|rm` mirror the routes; `orders get|set` remain the permanent document.
+- The store is `temporary_orders.json` in the platform directory.
+- Every stored change appends a `temporary_order_*` event carrying the title and the text's length, not the text. Telling the running Ratchets is best effort: if it fails, the reply and the event carry `announce_error`, and the pane says no Ratchet was told.
+- An entry in `temporary_orders.json` that a hand edit left malformed is skipped and logged, and kept on disk. A whole file that no longer parses is different: the platform's store renames it to `temporary_orders.json.bad-*` and starts afresh, so no orders are served until you restore it from that copy.
 
 ### Ratchet's task list
 

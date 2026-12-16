@@ -602,20 +602,21 @@ def test_the_drawer_shows_the_digest_count_and_can_never_drain_the_spool():
 # --- the standing orders ------------------------------------------------------
 
 def test_the_standing_orders_button_opens_them_in_project_settings():
-    """Issue 575 replaced the drawer's read-only panel with a toolbar button: the
-    orders are read and edited in one place, Project settings, which the button
-    opens with that panel expanded. Kept that simple because #448 (temporary
-    standing orders) will rework this UI."""
+    """Issue 575 replaced the drawer's read-only panel with a toolbar button, and
+    issue 448 made that button a menu of temporary orders whose last entry opens
+    the permanent document in Project settings, the one place it is edited."""
     text = _read(DRAWER)
     toolbar = text[text.index("<v-toolbar"):text.index("</v-toolbar>")]
-    button = re.search(r"<v-btn\b[^>]*aria-label=\"standing orders\"[^>]*/>", toolbar, re.S)
-    assert button and "emit('settings', 'orders')" in button.group(0), (
-        "the standing-orders button does not ask the shell for that settings section"
+    menu = re.search(r"<TemporaryOrders\b.*?/>", toolbar, re.S)
+    assert menu and "@permanent=\"emit('settings', 'orders')\"" in menu.group(0), (
+        "the standing-orders menu does not ask the shell for that settings section"
     )
-    assert "fetchAssistantInstructions" not in text, (
-        "the drawer still reads the orders itself, a second view of one document"
-    )
-    assert 'setAssistantInstructions' not in text, 'the chat drawer must remain a reader'
+    orders = _read(DRAWER.parent / "TemporaryOrders.vue")
+    for drawer_part in (text, orders):
+        assert "fetchAssistantInstructions" not in drawer_part, (
+            "the drawer still reads the permanent orders itself, a second view of one document"
+        )
+        assert 'setAssistantInstructions' not in drawer_part, 'the chat drawer must not write the permanent orders'
 
     app = _read(APP)
     assert '@settings="openProjectSettings(project.id, $event)"' in app

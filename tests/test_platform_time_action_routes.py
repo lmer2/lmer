@@ -211,8 +211,9 @@ def _route(client, method, path):
 def _request(client, method, path, docs):
     url = (path.replace("{session_id}", SESSION).replace("{workspace_id}", docs)
            .replace("{thread_id}", "t-1").replace("{reference_id}", "r-1").replace("{name}", "notes.md")
-           .replace("{request_id}", "q-1"))
-    params = {"workspace_id": docs} if "{" not in path and "/runs/" not in path else None
+           .replace("{request_id}", "q-1").replace("{order_id}", "o-1"))
+    # An order id binds no project of its own, so the request names one.
+    params = {"workspace_id": docs} if "{" not in path.replace("{order_id}", "") and "/runs/" not in path else None
     body = dict(RUN) if "/runs/" in path else {}
     return client.request(method, url, params=params, json=body)
 
