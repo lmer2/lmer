@@ -233,6 +233,35 @@ slash command (which produces no Bash `tool_use` block), a subagent, or an MCP
 tool is invisible, so silence from this hook means "nothing to report" rather
 than "nothing happened".
 
+## SessionStart Hooks
+
+### standing_orders.py
+
+Registered as `SessionStart` with matcher `compact` in
+`agent-files/claude/settings.json`, and as `[[hooks.SessionStart]]` with
+matcher `compact` in `agent-files/codex/requirements.toml` (issue #818). After
+a compaction it writes the block that `GET /api/assistant/instructions/resend`
+serves as SessionStart `additionalContext` JSON: a Ratchet's permanent and
+temporary standing orders, every line of the operator's text quoted. Both
+harnesses add it to the model's context as system or developer text. It is
+JSON, not plain stdout, because codex reads stdout that starts with `[` as JSON.
+When the platform cannot be read within 6 seconds in all (under the 10 s
+the settings give the hook, whose output the harness discards if it kills it),
+it writes the one-line pointer to `lmer-ctl orders get` instead. It never follows a redirect, so the credential
+goes nowhere else.
+
+It prints nothing unless all of these hold:
+- the session is a Ratchet's (`LMER_SESSION_KIND=assistant`);
+- it is not a fan-out child;
+- the platform URL and credential are set;
+- the process is the session's own harness: on claude, the activity hook's
+  ancestry check; on codex, past any shells, the supervisor's child or the child
+  of a `node` the supervisor started (`codex app-server` via the npm wrapper).
+
+Stdlib only, always exits 0. pi gets the same block from
+`libexec/pi-standing-orders.js`. See
+[PLATFORM-QUICKSTART.md](../docs/PLATFORM-QUICKSTART.md#standing-orders-after-a-compaction).
+
 ## Testing
 
 ```bash

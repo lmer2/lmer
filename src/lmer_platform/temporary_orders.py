@@ -135,21 +135,33 @@ def _has_content(value: str) -> bool:
 
 
 def _clean_title(value: str) -> str:
-    """One line, without control or format characters (bidi overrides, zero-width, BOM).
+    """One line, without control or format characters (bidi overrides, zero-width, BOM) or lone surrogates.
 
     Applied on read as well as on write: a hand-edited title must not span lines.
     """
     kept = "".join(char for char in _scrub(value)
-                   if char.isspace() or unicodedata.category(char) not in ("Cc", "Cf"))
+                   if char.isspace() or unicodedata.category(char) not in ("Cc", "Cf", "Cs"))
     return " ".join(kept.split())
 
 
 def _clean_text(value: str) -> str:
     """Every line boundary ``str.splitlines`` knows (\\r, U+2028, form feed…) as one ``\\n``,
-    control characters dropped (tabs kept), and runs of blank lines collapsed."""
-    lines = ["".join(char for char in line if char == "\t" or unicodedata.category(char) != "Cc")
+    control characters and lone surrogates dropped (tabs kept), and runs of blank lines collapsed.
+
+    A lone surrogate, which only a hand edit of the file can leave, cannot be encoded."""
+    lines = ["".join(char for char in line if char == "\t" or unicodedata.category(char) not in ("Cc", "Cs"))
              for line in _scrub(value).splitlines()]
     return _BLANK_RUNS.sub("\n\n", "\n".join(lines)).strip()
+
+
+def has_text(value: str) -> bool:
+    """Whether *value* keeps anything visible once cleaned as an order's text is."""
+    return _has_content(_clean_text(value))
+
+
+def quoted_text(value: str) -> str:
+    """*value* cleaned as an order's text is, every line prefixed with ``> `` (issue 818 shares it)."""
+    return "\n".join(f"> {line}" for line in _clean_text(value).split("\n"))
 
 
 def _title(value: object) -> str:
@@ -314,8 +326,7 @@ def render(workspace_id: Optional[str], assistant_name: str = bus_comms.DEFAULT_
             notes.append(f"until {item['expires_at'][:10]} {item['expires_at'][11:16]} UTC")
         # Every line quoted, so no line of an order can read as a heading, a tag or another order;
         # cleaned again because the file is hand-editable.
-        text = "\n".join(f"> {line}" for line in _clean_text(item["text"]).split("\n"))
-        parts.append(f"### {_quoted(item)}  ({' · '.join(notes)})\n{text}")
+        parts.append(f"### {_quoted(item)}  ({' · '.join(notes)})\n{quoted_text(item['text'])}")
     if inactive:
         parts.append(f"({inactive} inactive temporary {'order is' if inactive == 1 else 'orders are'} "
                      "kept; the operator can reactivate them.)")
@@ -462,20 +473,27 @@ def _running_targets() -> list:
     return [target for target in rotate_requests.targets() if target["running"] and target["session_id"]]
 
 
-def _spool(targets: list, note: str, order: dict) -> list:
-    """One digest per running Ratchet; a stopped one reads the list at its next start."""
+def spool(targets: list, note: str, data: dict) -> list:
+    """One ``standing_orders_changed`` digest per running Ratchet; a stopped one reads at its next start.
+
+    Shared with the permanent document's digest (issue 818).
+    """
     reached = []
     for target in targets:
-        data = {"order": order["id"]}
+        payload = dict(data)
         if target["workspace_id"]:
-            data["workspace_id"] = target["workspace_id"]
+            payload["workspace_id"] = target["workspace_id"]
         try:
-            if assistant.notify(note, kind=DIGEST_KIND, data=data):
+            if assistant.notify(note, kind=DIGEST_KIND, data=payload):
                 reached.append(target["workspace_id"])
         except Exception as exc:  # noqa: BLE001 - one project's spool must not cost the others theirs
-            logger.warning("platform_temporary_order_digest_failed workspace=%s order=%s error=%s",
-                           target["workspace_id"], order["id"], exc)
+            logger.warning("platform_standing_orders_digest_failed workspace=%s data=%s error=%s",
+                           target["workspace_id"], data, exc)
     return reached
+
+
+def _spool(targets: list, note: str, order: dict) -> list:
+    return spool(targets, note, {"order": order["id"]})
 
 
 def _pane_line(session_id: str, workspace_id: Optional[str], text: str, order: dict, action: str) -> bool:

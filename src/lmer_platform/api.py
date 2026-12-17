@@ -130,6 +130,7 @@ from . import relations
 from . import rotate_requests
 from . import run_transition
 from . import temporary_orders
+from . import standing_orders
 from . import schema_report
 from . import session_io
 from . import session_threads
@@ -3510,6 +3511,10 @@ def create_app(
             "                               writes after the operator states a\n"
             "                               standing preference in chat. Re-read\n"
             "                               first; this is not a patch\n"
+            "  GET  /api/assistant/instructions/resend  the permanent and\n"
+            "                               temporary orders as one quoted block\n"
+            "                               {text, form: full|pointer, bytes}, for\n"
+            "                               the hook that runs after a compaction\n"
             "  GET  /api/assistant/instructions/temporary  every temporary\n"
             "                               order here, in force or not; the ones\n"
             "                               in force also ride the GET above as\n"
@@ -7522,28 +7527,43 @@ def create_app(
         """
         return _instructions_reply(assistant.read_state(), config.assistant_name)
 
+    @app.get("/api/assistant/instructions/resend", dependencies=guard)
+    def assistant_instructions_resend() -> dict:
+        """The standing orders as one block for a Ratchet whose context was compacted (issue 818).
+
+        ``{text, form: full|pointer, bytes}``; read by the harness hook and the pi extension.
+        """
+        return standing_orders.resend(assistant.read_state().instructions, project_scope.current(),
+                                      config.assistant_name)
+
     @app.post("/api/assistant/instructions", dependencies=guard)
-    def set_assistant_instructions(body: dict) -> dict:
+    def set_assistant_instructions(body: dict, caller: Caller = Depends(require_secret)) -> dict:
         """Replace the scoped document and return its bounded, scrubbed value.
 
         The operator can edit project settings or direct the assistant in chat.
-        Instructions persist even when the assistant is stopped.
+        Instructions persist even when the assistant is stopped. A change by
+        anyone but the assistant tells the project's running Ratchet (issue 818).
         """
         try:
             # Uncoerced, as with the handoff: a non-string keeps the module's own
             # refusal rather than being stored as ``str()`` of whatever arrived.
-            state = assistant.set_instructions(body.get("instructions"))
+            before, state = assistant.replace_instructions(body.get("instructions"))
         except AssistantError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        standing_orders.announce_permanent(_writer_kind(caller), project_scope.current(),
+                                           before, state.instructions)
         return _instructions_reply(state, config.assistant_name)
 
+    def _writer_kind(caller: Caller) -> str:
+        """``assistant``, ``operator`` or ``connector``: who wrote a standing order."""
+        return {CALLER_ASSISTANT: "assistant", CALLER_OPERATOR: "operator"}.get(caller.kind, "connector")
+
     def _order_author(caller: Caller) -> str:
-        if caller.kind == CALLER_ASSISTANT:
-            return "assistant"
-        if caller.kind == CALLER_OPERATOR:
-            return "operator"
-        raise HTTPException(status_code=403, detail="temporary standing orders are changed by the "
-                            "operator or an assistant, not by a connector")
+        author = _writer_kind(caller)
+        if author == "connector":
+            raise HTTPException(status_code=403, detail="temporary standing orders are changed by the "
+                                "operator or an assistant, not by a connector")
+        return author
 
     def _order_change(action: str, caller: Caller, run) -> dict:
         author = _order_author(caller)

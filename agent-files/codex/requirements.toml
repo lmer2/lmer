@@ -15,3 +15,13 @@ type = "command"
 command = "python3 /Agents/global/hooks/codex_ask_guard.py"
 timeout = 3600
 statusMessage = "Waiting for the operator's lmer-ask answer"
+
+# Issue 818: a Ratchet gets its standing orders back after a compaction. The
+# hook's stdout becomes developer-role context; it prints nothing outside a Ratchet.
+[[hooks.SessionStart]]
+matcher = "compact"
+
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "python3 /Agents/global/hooks/standing_orders.py"
+timeout = 10
