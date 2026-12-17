@@ -87,7 +87,9 @@ class TestSchemaTwoLiveness:
             status="complete", stop_reason="complete", signed_out=False))
         actions = _plan(tree).actions
         assert [a for a in actions if a.kind == "move"] == []
-        assert any("possibly orphaned" in (a.detail or "") for a in actions)
+        details = [a.detail or "" for a in actions]
+        assert any(d.startswith("closed without sign-out (kept; --archive-stale") for d in details)
+        assert not any("orphaned" in d for d in details)
 
     def test_an_unreadable_record_is_never_moved_even_with_archive_stale(self, tmp_path):
         tree = build_schema2_plexus(tmp_path / "plexus")
@@ -127,7 +129,42 @@ class TestSchemaTwoLiveness:
         tree.add(DEFAULT_PROJECT, RecordSpec(
             uid_for(1), "chat", stamp(1, month=1), stamp(1, month=1), signed_out=False))
         assert [a for a in _plan(tree).actions if a.kind == "move"] == []
-        assert [a for a in _plan(tree, archive_stale=True).actions if a.kind == "move"]
+        moves = [a for a in _plan(tree, archive_stale=True).actions if a.kind == "move"]
+        assert len(moves) == 1
+        assert moves[0].policy == "stale >14d"
+
+    def test_archive_stale_keeps_unsigned_complete_and_question_for_90d_policy(self, tmp_path):
+        # Issue #790: 30 days old (>14d stale window, <90d runs TTL).
+        # Unsigned in-progress moves under --archive-stale, while unsigned complete,
+        # archived, and stop_reason=question records stay until >90d.
+        tree = build_schema2_plexus(tmp_path / "plexus")
+        day_30 = stamp(1, month=2)
+        in_prog = uid_for(1)
+        complete = uid_for(2)
+        archived = uid_for(3)
+        question = uid_for(4)
+        tree.add(DEFAULT_PROJECT, RecordSpec(in_prog, "chat", day_30, day_30, status="in-progress", signed_out=False))
+        tree.add(DEFAULT_PROJECT, RecordSpec(complete, "chat", day_30, day_30, status="complete", signed_out=False))
+        tree.add(DEFAULT_PROJECT, RecordSpec(archived, "chat", day_30, day_30, status="archived", signed_out=False))
+        tree.add(DEFAULT_PROJECT, RecordSpec(
+            question, "chat", day_30, day_30, status="in-progress", stop_reason="question", signed_out=False))
+
+        policy = housekeep.resolve_policy(tree.root)
+        entries = housekeep.project_dirs(tree.root, DEFAULT_PROJECT)
+        day_35 = datetime(2026, 3, 8, tzinfo=timezone.utc)
+        plan_early = housekeep.build_plan(tree.root, entries, policy, ["runs"], now=day_35, archive_stale=True)
+        early_moves = {Path(a.src).name: a for a in plan_early.actions if a.kind == "move"}
+        assert list(early_moves) == [in_prog]
+        assert early_moves[in_prog].policy == "stale >14d"
+
+        # Past the 90-day runs TTL, --archive-stale retires them with explicit policy labels.
+        day_120 = datetime(2026, 6, 5, tzinfo=timezone.utc)
+        plan_late = housekeep.build_plan(tree.root, entries, policy, ["runs"], now=day_120, archive_stale=True)
+        late_moves = {Path(a.src).name: a for a in plan_late.actions if a.kind == "move"}
+        assert set(late_moves) == {in_prog, complete, archived, question}
+        assert late_moves[complete].policy == "90d (no sign-out)"
+        assert late_moves[archived].policy == "90d (no sign-out)"
+        assert late_moves[question].policy == "90d (waiting on question, no sign-out)"
 
     def test_archive_stale_is_refused_under_noninteractive(self, tmp_path, monkeypatch):
         from types import SimpleNamespace

@@ -1663,7 +1663,7 @@ Both surfaces work in a legacy tree too. There one shared run dir per target hol
 
 #### `work sessions` — what is recorded, and what is live
 
-`work sessions` lists this project's run records, one row per launch, **grouped by slug and in start order within a slug** (the walk is group order; only the timestamp-first session ids inside one group make that start order, so `created` is not monotonic across the whole listing). It is **read-only and always exits `0`**: no run context (a `chat` session with no repo target, or a work repo whose manifest cannot be read) is a normal state and is reported with the cause it actually has, never as a failure.
+`work sessions [--running] [--json] [--project NAME]` lists a project's run records, one row per launch, **grouped by slug and in start order within a slug** (the walk is group order; only the timestamp-first session ids inside one group make that start order, so `created` is not monotonic across the whole listing). Outside a container session (where `LMER_REPO_HOST`/`LMER_REPO_PROJECT` are unset), `--project NAME` targets any project in the work repository by short name or relative path, or running `work sessions` inside `<work-repo>/<project>/…` infers the project from CWD; when `/work` and `LMER_WORK_REPO_PATH` are absent, operator commands also discover `_lmer.yaml` by walking up from CWD (stopping at `.git`). It is **read-only and always exits `0`** without `--project` (exits `2` if `--project` cannot find the work repository or names an unknown project): no run context (a `chat` session with no repo target, or a work repo whose manifest cannot be read) is a normal state and is reported with the cause it actually has, never as a failure.
 
 ```
 $ work sessions
@@ -1704,7 +1704,7 @@ Sessions: 3 (1 active, 1 ended not closed, 1 closed)
 - **`active`** — in progress, no sign-out recorded, `updated` within the last 14 days (the validator's `record.session-stale` window).
 - **`stale`** — in progress, no sign-out recorded, quiet for longer than that. A reading of the record, not a verdict on the run: nothing here ever ends a run, and age or silence never means signed out.
 
-The header buckets are spelled `seeded`, `ended not closed` and `waiting on question`. A schema-1 record that still sits in a schema-2 tree (one recorded before the migration) keeps its schema-1 row — no `state=` tail — and is not counted in the buckets. `⚠️  state unreadable` marks only a record whose state file really could not be parsed; it never appears on a readable schema-2 row. **`--running`** keeps its meaning — in progress with something live in it — which on schema 2 is "no sign-out recorded", i.e. the `active` and `stale` rows; the header stays `Running sessions: <n>`.
+The header buckets are spelled `seeded`, `ended not closed` and `waiting on question`. In a mixed schema-2 listing carrying older readable schema-1 records, those schema-1 rows also receive a `state` (in the `state=` tail and the `--json` entry) derived by the same rule from their own `status`, `stop_reason`, `updated` and sign-out — never from their schema-1 `orphaned` claim verdict — and count toward the header buckets so the header totals stay consistent. A schema-1-only listing is unchanged. `⚠️  state unreadable` marks only a record whose state file really could not be parsed; it never appears on a readable schema-2 row. **`--running`** keeps its meaning — in progress with something live in it — which on schema 2 is "no sign-out recorded", i.e. the `active` and `stale` rows; the header stays `Running sessions: <n>`.
 
 **`--json`** emits `{"form": …, "count": N, "sessions": [...]}` on one line — `form` is `"schema"` or `"legacy"`, and with no run context the document carries `"detail"` with the reason and an empty list. Each session entry carries `id`, `dir_name`, `path` (absolute, in-container), `address` (`<slug>/<session-id>`, the run-area-relative name), `slug`, `name`, `status`, `stop_reason`, `phase`, `created`, `updated`, `owner` and `orphaned`; a schema-2 entry also carries `session` (the launch metadata block), `signed_out` and `state` — the same word the text row prints.
 
@@ -1775,9 +1775,7 @@ refreshes each touched project's README). Areas run in execution order
   final `session_end`, or as a never-started `work seed`. An unknown
   lifecycle is never moved; a started record past the staleness window is
   INFO `possibly orphaned`.
-- **`--archive-stale`** is human-only and moves such an unsigned record. It
-  is refused (exit 2) under `LMER_NONINTERACTIVE=1`, because scheduled runs
-  must never pass it. The only deletion is a stale `.new-*` orphan.
+- **`--archive-stale`** is human-only and moves unsigned `in-progress` records older than the 14-day staleness window (`stale >14d`). It is refused (exit 2) under `LMER_NONINTERACTIVE=1`, because scheduled runs must never pass it. Unsigned `complete`, `archived`, and `stop_reason: question` records are NOT moved early at 14 days — they keep the configured `runs.archive_after` retention (default 90d) even with `--archive-stale`. The only deletion is a stale `.new-*` orphan.
 - Inside a session every applied change is one event in the caller's own
   record; from an operator shell the per-change lines go into the commit
   body. See the unattended recipe in

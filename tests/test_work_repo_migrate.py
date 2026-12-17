@@ -483,6 +483,22 @@ class TestPreconditions:
         assert rc == 1 and "LMER_WORK_REPO_PATH" in text
         assert _git(work, "status", "--porcelain") == ""
 
+    def test_missing_work_repo_root_refuses_explicitly(self, tmp_path):
+        missing = tmp_path / "no-such-work-repo"
+        rc, text = _render(missing)
+        assert rc == 1
+        assert "work repository not found at" in text
+        assert str(missing) in text
+
+    def test_instance_missing_work_repo_root_refuses_explicitly(self, tmp_path):
+        missing = tmp_path / "no-such-work-repo"
+        lines = []
+        rc = migrate.migrate_instance(root=missing, apply=False, out=lines.append, err=lines.append)
+        text = "\n".join(lines)
+        assert rc == 1
+        assert "work repository not found at" in text
+        assert str(missing) in text
+
 
 # ---------------------------------------------------------------------------
 # The shared read-only lifecycle preflight (§1.6, astra PR3)

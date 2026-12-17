@@ -205,6 +205,14 @@ class TestPlanAndApply:
             assert housekeep.cmd_housekeep(_args(apply=True)) == 0
         commit.assert_not_called()
 
+    def test_missing_work_repo_root_exits_with_error(self, tmp_path, monkeypatch, capsys):
+        missing = tmp_path / "no-such-work-repo"
+        monkeypatch.setenv("LMER_WORK_REPO_PATH", str(missing))
+        assert housekeep.cmd_housekeep(_args()) == 1
+        err = capsys.readouterr().err
+        assert "work repository not found at" in err
+        assert str(missing) in err
+
 
 class TestRegistration:
     def test_dry_run_journals_nothing_and_apply_has_a_project_scope(self, tmp_path, monkeypatch):

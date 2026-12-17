@@ -1011,7 +1011,7 @@ tier: a corrupt state file is broken in every form.
 | `record.session-dir-without-state` | WARN | | machine | a NON-EMPTY session directory with no `state.yaml`: a session SHOULD carry one. An empty one is a prepared address and is passed over |
 | `record.session-id-malformed` | WARN | | machine | a session directory whose name is not `<session-id>[--<name>]` in the `LMER_SESSION_ID` form |
 | `record.seed-dir-leftover` | WARN | | machine | a `.new-<session-id>-*` seed directory left behind by a crash — transient state the cleaner sweeps |
-| `record.session-stale` | INFO | | machine | an `in-progress` session untouched for longer than the staleness window: possibly orphaned, resumable, never auto-ended |
+| `record.session-stale` | INFO | | machine | an unsigned-out `in-progress` session untouched for longer than the staleness window (excluding `stop_reason: question`, seeded records, and records with a trailing `session_end`): possibly orphaned, resumable, never auto-ended |
 | `record.masterplan-nested` | INFO | | opaque | a masterplan bundle in the pre-schema-1 nested `masterplan/<mp-slug>/` shape; reported for migration, never an error |
 | `record.plain-session-slug` | ERROR | | machine | a pre-A1 plain-session leftover: the slug is the obsolete derivation of the record's own target (`chat-.`, `chat-<repo>.git`); `work migrate <project>` folds it |
 

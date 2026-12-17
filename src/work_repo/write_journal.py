@@ -44,6 +44,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from .utils import work_repo_root
+
 from lmer_cli import gate_lock
 from lmer_cli.private_tmp import open_private, read_no_follow, write_private
 
@@ -200,7 +202,7 @@ def journal_path(
 def resolve_work_repo(path: Optional[str] = None) -> str:
     """One canonical spelling for the work repo path, shared by writer and
     guard so their records compare equal (symlinks resolved)."""
-    raw = path or os.environ.get("LMER_WORK_REPO_PATH", "/work")
+    raw = path if path is not None else str(work_repo_root())
     try:
         return str(Path(raw).resolve())
     except (OSError, RuntimeError):

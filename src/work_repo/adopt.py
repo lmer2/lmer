@@ -398,6 +398,11 @@ def plan_adoption(
         ) from exc
 
     root = Path(root) if root is not None else work_repo_root()
+    if not root.is_dir():
+        raise AdoptError(
+            f"work repository not found at {root}; run from a work-repo checkout "
+            "or set LMER_WORK_REPO_PATH"
+        )
     rel = _bucket_rel(bucket)
     if rel is None:
         raise AdoptError(

@@ -304,8 +304,31 @@ def _plan_runs(plan, *, root, project, policy, archive_stale=False, now=None, **
         if schema_form:
             if is_stopped(state, events):
                 eligible = age > policy
+                move_policy = f"{policy}d"
+            elif state.get("status") in ("complete", "archived"):
+                if archive_stale and age > policy:
+                    eligible = True
+                    move_policy = f"{policy}d (no sign-out)"
+                else:
+                    if age > stale_days:
+                        plan.add(Action(
+                            "info", "runs", rel,
+                            detail=("closed without sign-out (kept; "
+                                    f"--archive-stale moves it past {policy}d)"),
+                        ))
+                    continue
+            elif state.get("stop_reason") == "question":
+                if archive_stale and age > policy:
+                    eligible = True
+                    move_policy = f"{policy}d (waiting on question, no sign-out)"
+                else:
+                    if age > stale_days:
+                        plan.add(Action("info", "runs", rel,
+                                        detail="waiting on question (no sign-out)"))
+                    continue
             elif age > stale_days and archive_stale:
                 eligible = True
+                move_policy = f"stale >{int(stale_days)}d"
             else:
                 if age > stale_days:
                     plan.add(Action("info", "runs", rel, detail="possibly orphaned"))
@@ -314,9 +337,11 @@ def _plan_runs(plan, *, root, project, policy, archive_stale=False, now=None, **
             status = state.get("status")
             if status in ("complete", "archived"):
                 eligible = age > policy
+                move_policy = f"{policy}d"
             elif run_state._is_orphaned(state, now_iso, 60):
                 if archive_stale:
                     eligible = True
+                    move_policy = "orphaned"
                 else:
                     plan.add(Action("info", "runs", rel, detail="orphaned"))
                     continue
@@ -333,7 +358,7 @@ def _plan_runs(plan, *, root, project, policy, archive_stale=False, now=None, **
         if dst_rel.exists():
             plan.add(Action("info", "runs", rel, detail=f"destination exists: {dst_rel.relative_to(root).as_posix()}"))
             continue
-        plan.add(Action("move", "runs", rel, dst_rel.relative_to(root).as_posix(), f"{policy}d"))
+        plan.add(Action("move", "runs", rel, dst_rel.relative_to(root).as_posix(), move_policy))
         for link, _sub in _links_under(project_dir, rdir.relative_to(project_dir).as_posix()):
             plan.add(Action(
                 "retarget", "runs", link.relative_to(root).as_posix(),
@@ -540,7 +565,7 @@ def _plan_napkin(plan, *, root, project, policy, now=None, **_):
     bare = root / "napkin"
     if bare.is_dir() and any(p.is_file() for p in bare.rglob("*.md")):
         plan.add(Action("info", "napkin", "napkin",
-                        detail="bare napkin/ is report-only; move notes under _napkin/ to decay them"))
+                        detail="bare napkin/ is report-only (subdir mode still writes napkin/; not decayed until _napkin/ is supported)"))
     # Report-only: a separately mounted napkin repository.
     mounted = os.environ.get("LMER_NAPKIN_PATH")
     if mounted:
@@ -991,6 +1016,13 @@ def _record_events(caller: Optional[Path], lines: list[str]) -> Optional[str]:
 def cmd_housekeep(args) -> int:
     """The ``work housekeep`` entry point."""
     root = work_repo_root()
+    if not root.is_dir():
+        print(
+            f"❌ work repository not found at {root}; run from a work-repo "
+            "checkout or set LMER_WORK_REPO_PATH",
+            file=sys.stderr,
+        )
+        return 1
     policy = resolve_policy(root)
     areas = [args.area] if args.area else list(AREAS)
     try:
