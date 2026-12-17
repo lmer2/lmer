@@ -53,12 +53,16 @@ from .transactions import (
     work_mutation, work_transaction,
 )
 from .utils import (
+    CoreUnavailableError,
     MANIFEST_PROBLEM,
     SchemaContextError,
+    core_module,
+    load_work_manifest,
     redact_secrets,
     task_target_dir,
     work_repo_form,
     work_repo_layout,
+    work_repo_root,
     no_run_context_error,
     no_run_context_reason,
 )
@@ -529,6 +533,10 @@ Examples:
         "--json", action="store_true", dest="as_json",
         help="Emit the rows as JSON",
     )
+    sessions_parser.add_argument(
+        "--project", metavar="NAME",
+        help="List sessions for this registered project or host bucket (host/project)",
+    )
 
     # artifact command
     artifact_parser = subparsers.add_parser(
@@ -981,7 +989,7 @@ def cmd_report(file_path: str) -> int:
             print(no_run_context_error(), file=sys.stderr)
             return 1
 
-        work_repo_path = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work"))
+        work_repo_path = work_repo_root()
         if not work_repo_path.exists():
             print(f"❌ Work repository not found at {work_repo_path}", file=sys.stderr)
             return 1
@@ -2537,7 +2545,9 @@ def _format_sessions(rows: list[dict], running_only: bool) -> str:
     has no `orphaned` verdict, so it ends with the state the listing derived
     from the record and its own clock — `state=<word>` — and a listing with
     any such row heads with the non-zero state buckets instead of the
-    schema-1 running/orphaned pair. Nothing is derived here: `state` is
+    schema-1 running/orphaned pair. A schema-1 row in such a mixed listing
+    carries a `state` too, derived by the same rule, and is counted and
+    tailed the same way. Nothing is derived here: `state` is
     `list_sessions`'s. `⚠️  state unreadable` marks a record whose state
     really could not be read (every state field None), never a readable
     record that simply has no claim verdict. A schema-1-only listing prints
@@ -2547,9 +2557,10 @@ def _format_sessions(rows: list[dict], running_only: bool) -> str:
         return "No sessions running" if running_only else "No sessions recorded"
     id_width = max(len(row["id"] or "-") for row in rows)
     slug_width = max(len(str(row["slug"] or "?")) for row in rows)
+    has_schema2 = any("signed_out" in row for row in rows)
     if running_only:
         head = f"Running sessions: {len(rows)}"
-    elif any("signed_out" in row for row in rows):
+    elif has_schema2:
         head = f"Sessions: {len(rows)}{_state_buckets(rows)}"
     else:
         orphaned = sum(1 for row in rows if row["orphaned"] is True)
@@ -2568,7 +2579,7 @@ def _format_sessions(rows: list[dict], running_only: bool) -> str:
                 parts.append(f"{key}={row[key]}")
         if row["orphaned"] is True:
             parts.append("⚠️  orphaned (no live owner)")
-        if "signed_out" in row:
+        if "state" in row:
             parts.append(f"state={row['state']}")
         if row["orphaned"] is None and row["slug"] is None and row["status"] is None:
             parts.append("⚠️  state unreadable")
@@ -2606,7 +2617,7 @@ def _state_buckets(rows: list[dict]) -> str:
     return f" ({shown})" if shown else ""
 
 
-def _session_json_entry(row: dict) -> dict:
+def _session_json_entry(row: dict, base: Path | None = None) -> dict:
     """One `work sessions --json` entry: the row, or the unreadable shape.
 
     `run_state.list_sessions` hands back what `yaml.safe_load` produced, and
@@ -2631,7 +2642,14 @@ def _session_json_entry(row: dict) -> dict:
     """
     entry = dict(row)
     entry["path"] = str(row["path"])
-    entry["address"] = run_state.run_area_rel_name(row["path"])
+    # The rows came from *base* when one is given (`--project`, CWD
+    # inference) — address against THAT area, not this session's own, which
+    # would drop the `<slug>/` level for a record outside it.
+    entry["address"] = (
+        run_state.area_rel_name(base, row["path"])
+        if base is not None
+        else run_state.run_area_rel_name(row["path"])
+    )
     try:
         json.dumps(entry)
     except (TypeError, ValueError):
@@ -2647,7 +2665,75 @@ def _session_json_entry(row: dict) -> dict:
     return entry
 
 
-def cmd_sessions(running_only: bool = False, as_json: bool = False) -> int:
+def _runs_dir_for_project(project_dir: Path, schema_form: bool) -> Path:
+    """Run area inside *project_dir*, honoring adopted-but-unmigrated ``runs/``."""
+    if schema_form:
+        schema_runs = project_dir / "_runs"
+        legacy_runs = project_dir / "runs"
+        if not schema_runs.is_dir() and legacy_runs.is_dir():
+            return legacy_runs
+        return schema_runs
+    return project_dir / "runs"
+
+
+def _project_entries(root: Path, project: str | None = None):
+    """Project entries from the shared walk, plus whether *root* is schema form.
+
+    The walk and the name rule are :func:`housekeep.project_dirs`'s — a
+    registry short name or a legacy ``{host}/{project}`` path — so both verbs
+    that take ``--project`` resolve a name the same way. A registry the core
+    refuses to build (two projects naming one remote, say) is a manifest this
+    reader cannot use: it surfaces as :class:`SchemaContextError`, never as a
+    traceback out of a read-only listing.
+    """
+    try:
+        entries = housekeep.project_dirs(root, project)
+    except housekeep.UnknownProject:
+        return [], False
+    except Exception as exc:
+        if isinstance(exc, core_module("manifest").ManifestError):
+            raise SchemaContextError(str(exc)) from exc
+        raise
+    return entries, load_work_manifest(root) is not None
+
+
+def _resolve_project_runs_base(root: Path, project: str) -> Path | None:
+    """Resolve ``work sessions --project NAME`` to that project's runs directory."""
+    entries, schema_form = _project_entries(root, project)
+    if not entries:
+        return None
+    return _runs_dir_for_project(entries[0].path, schema_form)
+
+
+def _infer_cwd_runs_base() -> Path | None:
+    """Infer the project runs dir when CWD sits inside a work-repo project."""
+    root = work_repo_root()
+    if not root.is_dir():
+        return None
+    try:
+        entries, schema_form = _project_entries(root)
+        cwd = Path.cwd().resolve()
+    except (SchemaContextError, CoreUnavailableError, OSError, ValueError):
+        return None
+    matches: list[tuple[int, Path]] = []
+    for entry in entries:
+        try:
+            resolved = entry.path.resolve()
+        except OSError:
+            continue
+        if cwd == resolved or resolved in cwd.parents:
+            matches.append((len(resolved.parts), _runs_dir_for_project(entry.path, schema_form)))
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return matches[0][1]
+
+
+def cmd_sessions(
+    running_only: bool = False,
+    as_json: bool = False,
+    project: str | None = None,
+) -> int:
     """Execute `work sessions` — what is running in this project (D22).
 
     One verb for both forms, because "what is running" is one question: in
@@ -2667,12 +2753,32 @@ def cmd_sessions(running_only: bool = False, as_json: bool = False) -> int:
     nothing has started in it — D13): it is listed without the flag, and the
     `--json` entry carries `seeded` so a reader can tell it from a crash.
 
-    Read-only, and always exits 0 — the `work ledger` convention. No run
-    context is a normal state (a `chat` session without a repo), not a
-    failure, and it is reported with the cause it actually has; so is a
-    record JSON cannot represent (:func:`_session_json_entry`).
+    Read-only, and always exits 0 without ``--project`` — the `work ledger`
+    convention. No run context is a normal state (a `chat` session without
+    a repo), not a failure, and it is reported with the cause it actually
+    has; so is a record JSON cannot represent (:func:`_session_json_entry`).
     """
-    base = run_state.runs_base()
+    if project is not None:
+        root = work_repo_root()
+        if not root.is_dir():
+            print(
+                f"❌ work repository not found at {root}; run from a work-repo "
+                "checkout or set LMER_WORK_REPO_PATH",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            base = _resolve_project_runs_base(root, project)
+        except (SchemaContextError, CoreUnavailableError, ValueError) as exc:
+            print(f"❌ {exc}", file=sys.stderr)
+            return 2
+        if base is None:
+            print(f"❌ no project named {project!r} in {root}", file=sys.stderr)
+            return 2
+    else:
+        base = run_state.runs_base()
+        if base is None:
+            base = _infer_cwd_runs_base()
     if base is None:
         detail = no_run_context_reason()
         if as_json:
@@ -2691,7 +2797,7 @@ def cmd_sessions(running_only: bool = False, as_json: bool = False) -> int:
             )
         ]
     if as_json:
-        payload = [_session_json_entry(row) for row in rows]
+        payload = [_session_json_entry(row, base=base) for row in rows]
         print(json.dumps({"form": work_repo_form(), "count": len(payload),
                           "sessions": payload}, ensure_ascii=False))
         return 0
@@ -3083,7 +3189,7 @@ def cmd_seed(args) -> int:
 
 def _work_repo_root() -> Path:
     """The work-repo checkout the claim verbs run their git plumbing in."""
-    return Path(os.environ.get("LMER_WORK_REPO_PATH", "/work"))
+    return work_repo_root()
 
 
 def _cas_stage_rels(extra_rels: list[str] | None = None) -> list[str]:
@@ -5045,7 +5151,7 @@ def _dispatch(args, parser) -> int:
     elif args.command == "resume":
         return cmd_resume(args.as_json, args.session)
     elif args.command == "sessions":
-        return cmd_sessions(args.running, args.as_json)
+        return cmd_sessions(args.running, args.as_json, project=args.project)
     elif args.command == "artifact":
         return cmd_artifact(args.name, args.file, args.sync)
     elif args.command == "specs-index":

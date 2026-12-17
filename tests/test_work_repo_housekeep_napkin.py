@@ -85,7 +85,9 @@ def test_the_bare_napkin_dir_is_report_only(tmp_path):
     bare.mkdir(parents=True)
     (bare / "note.md").write_text("# Bare note\n")
     infos = [a for a in _plan(tree).actions if a.kind == "info"]
-    assert any("bare napkin/" in (a.detail or "") for a in infos)
+    napkin_infos = [a for a in infos if "bare napkin/" in (a.detail or "")]
+    assert napkin_infos
+    assert "work migrate --instance" not in (napkin_infos[0].detail or "")
 
 
 def test_a_second_run_is_a_noop(tmp_path):

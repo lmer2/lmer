@@ -787,6 +787,11 @@ def _resolve_project_dir(root: Path, project: str) -> Path:
             f"floor for a schema-form tree ({exc}); update lmer on this host first"
         ) from exc
 
+    if not root.is_dir():
+        raise MigrateError(
+            f"work repository not found at {root}; run from a work-repo checkout "
+            "or set LMER_WORK_REPO_PATH"
+        )
     manifest = root / MANIFEST_NAME
     if not (manifest.is_symlink() or manifest.exists()):
         raise MigrateError(
@@ -1527,6 +1532,11 @@ def plan_instance(*, root: Optional[Path] = None, work_repo_url=None) -> Instanc
     Read-only. Raises :class:`MigrateError` when the running release cannot
     read the manifest tier (the fold would switch declared sources off)."""
     root = Path(root) if root is not None else work_repo_root()
+    if not root.is_dir():
+        raise MigrateError(
+            f"work repository not found at {root}; run from a work-repo checkout "
+            "or set LMER_WORK_REPO_PATH"
+        )
     if not _instance_probe():
         raise MigrateError(
             "this lmer does not read the manifest `sources:` tier (no "

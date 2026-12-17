@@ -16,7 +16,7 @@ import sys
 import threading
 import uuid
 
-from .utils import MANIFEST_NAME
+from .utils import MANIFEST_NAME, work_repo_root
 
 OWNER_ENV = "LMER_WORK_REPO_TRANSACTION_OWNERS"
 _guard = threading.RLock()
@@ -101,7 +101,7 @@ def checkout_lock(root: Path):
 
 def configured_checkout() -> Path:
     """The work-repo checkout this process was launched against."""
-    return Path(os.environ.get("LMER_WORK_REPO_PATH", "/work"))
+    return work_repo_root()
 
 
 def checkout_of(tree: Path, root: Path | None = None) -> Path | None:

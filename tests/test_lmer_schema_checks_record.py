@@ -1073,12 +1073,17 @@ class TestSessionUnitShape:
 
 
 class TestStaleness:
-    def _in_progress(self, tree, updated):
-        path = _session_dir(tree) / "state.yaml"
+    def _write_events(self, rdir, events):
+        (rdir / "events.jsonl").write_text(pf._events_jsonl(events), encoding="utf-8")
+
+    def _in_progress(self, tree, updated, *, extra_state=""):
+        rdir = _session_dir(tree)
+        path = rdir / "state.yaml"
         path.write_text(
-            f"schema: 1\nslug: {tree.slug}\nstatus: in-progress\nupdated: '{updated}'\n",
+            f"schema: 1\nslug: {tree.slug}\nstatus: in-progress\n{extra_state}updated: '{updated}'\n",
             encoding="utf-8",
         )
+        self._write_events(rdir, pf._SECOND_SESSION_EVENTS)
 
     def test_an_old_in_progress_session_is_possibly_orphaned(self, schema_plexus):
         self._in_progress(schema_plexus, "2026-07-01T10:00:00Z")
@@ -1101,6 +1106,57 @@ class TestStaleness:
         )
         assert _codes(_report(schema_plexus)) == []
 
+    def test_a_cleanly_signed_out_in_progress_session_is_not_stale(self, schema_plexus):
+        rdir = _session_dir(schema_plexus)
+        # Schema 1 with trailing session_end
+        self._in_progress(schema_plexus, "2026-07-01T10:00:00Z")
+        self._write_events(rdir, pf._FIRST_SESSION_EVENTS)
+        assert _codes(_report(schema_plexus)) == []
+
+        # Schema 2 with matching uid directory and trailing session_end
+        uid = "a" * 32
+        s2_dir = rdir.parent / uid
+        s2_dir.mkdir()
+        (s2_dir / "state.yaml").write_text(
+            f"schema: 2\nslug: {schema_plexus.slug}\nstatus: in-progress\n"
+            f"session:\n  uid: '{uid}'\nupdated: '2026-07-01T10:00:00Z'\n",
+            encoding="utf-8",
+        )
+        self._write_events(s2_dir, pf._FIRST_SESSION_EVENTS)
+        assert _codes(_report(schema_plexus)) == []
+
+    def test_a_restarted_session_after_session_end_is_stale(self, schema_plexus):
+        rdir = _session_dir(schema_plexus)
+        self._in_progress(schema_plexus, "2026-07-01T10:00:00Z")
+        self._write_events(rdir, [
+            *pf._FIRST_SESSION_EVENTS,
+            pf._event("2026-07-01T09:50:00Z", rdir.name, "session_start"),
+        ])
+        assert _codes(_report(schema_plexus)) == ["record.session-stale"]
+
+    def test_a_waiting_on_question_session_is_not_stale(self, schema_plexus):
+        self._in_progress(schema_plexus, "2026-07-01T10:00:00Z", extra_state="stop_reason: question\n")
+        assert _codes(_report(schema_plexus)) == []
+
+    def test_a_seeded_session_is_not_stale(self, schema_plexus):
+        rdir = _session_dir(schema_plexus)
+        (rdir / "state.yaml").write_text(
+            f"schema: 1\nslug: {schema_plexus.slug}\nstatus: in-progress\n"
+            f"session:\n  seeded_by: '{'b' * 32}'\nupdated: '2026-07-01T10:00:00Z'\n",
+            encoding="utf-8",
+        )
+        self._write_events(rdir, [pf._event("2026-07-01T10:00:00Z", rdir.name, "run_seeded")])
+        assert _codes(_report(schema_plexus)) == []
+
+    def test_missing_or_corrupt_events_still_reports_stale(self, schema_plexus):
+        rdir = _session_dir(schema_plexus)
+        self._in_progress(schema_plexus, "2026-07-01T10:00:00Z")
+        (rdir / "events.jsonl").unlink()
+        assert _codes(_report(schema_plexus)) == ["record.session-stale"]
+
+        (rdir / "events.jsonl").write_text("{broken\n", encoding="utf-8")
+        assert "record.session-stale" in _codes(_report(schema_plexus))
+
     def test_the_window_is_a_parameter(self, schema_plexus):
         self._in_progress(schema_plexus, "2026-08-23T10:00:00Z")
         assert _codes(_report(schema_plexus)) == []
@@ -1117,11 +1173,13 @@ class TestStaleness:
     def test_a_naive_stamp_reads_as_utc(self, schema_plexus):
         # PyYAML parses an unquoted timestamp into a datetime; RUN-STATE.md
         # stamps are UTC whether or not the offset was written.
-        path = _session_dir(schema_plexus) / "state.yaml"
+        rdir = _session_dir(schema_plexus)
+        path = rdir / "state.yaml"
         path.write_text(
             "schema: 1\nstatus: in-progress\nupdated: 2026-07-01 10:00:00\n",
             encoding="utf-8",
         )
+        self._write_events(rdir, pf._SECOND_SESSION_EVENTS)
         assert _codes(_report(schema_plexus)) == ["record.session-stale"]
 
     def test_staleness_is_not_reported_for_a_legacy_shared_run_dir(self, legacy_plexus):

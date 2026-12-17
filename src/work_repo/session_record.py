@@ -17,7 +17,7 @@ from pathlib import Path
 
 import yaml
 
-from .utils import is_secret_env_name, redact_secrets, redact_token_shapes, load_work_manifest
+from .utils import is_secret_env_name, redact_secrets, redact_token_shapes, load_work_manifest, work_repo_root
 
 UID_RE = re.compile(r"[0-9a-f]{32}")
 METADATA_ENV = "LMER_SESSION_METADATA"
@@ -27,7 +27,7 @@ SOURCE_ACK_ENV = "LMER_ALLOW_UNSIGNED_SOURCE"
 
 def schema_version(root: Path | None = None) -> int:
     """Read the actual tree version, refusing a present unusable manifest."""
-    root = root or Path(os.environ.get("LMER_WORK_REPO_PATH", "/work"))
+    root = root or work_repo_root()
     manifest = load_work_manifest(root)
     return manifest.schema if manifest is not None else 0
 

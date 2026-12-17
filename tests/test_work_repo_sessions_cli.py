@@ -526,6 +526,131 @@ class TestSchemaTwoRowsCarryADerivedState:
         assert all("state" not in entry for entry in payload["sessions"])
         assert [entry["stop_reason"] for entry in payload["sessions"]] == ["complete", None]
 
+    def test_mixed_schema_one_and_schema_two_rows_share_header_buckets(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        tree = self._tree(tmp_path, monkeypatch, [
+            RecordSpec(uid=uid_for(1), slug="chat", started_at=stamp(1), updated=stamp(1, 12),
+                       status="complete", signed_out=True),
+        ])
+        legacy_dir = tree.root / "widgets" / "_runs" / "chat" / "20260705-010101-1-11111"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / run_state.STATE_FILE).write_text(
+            f"schema: 1\nslug: chat\nstatus: complete\ncreated: '{stamp(2)}'\nupdated: '{stamp(2, 12)}'\n",
+            encoding="utf-8",
+        )
+        assert _main(["sessions"]) == 0
+        header, *rows = capsys.readouterr().out.splitlines()
+        assert header == "Sessions: 2 (2 closed)"
+        assert len(rows) == 2
+        assert all(line.endswith("state=closed") for line in rows)
+
+    def test_mixed_schema_one_in_progress_rows_take_the_fourteen_day_rule(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """A schema-1 row's `orphaned` claim verdict is NOT its state word: a
+        record touched minutes ago with no owner (how every schema-1 run
+        looks between sessions) is `active`, and one quiet for weeks that
+        still holds a fresh claim is `stale` — the schema-2 14-day rule."""
+        from datetime import datetime, timedelta, timezone
+
+        tree = self._tree(tmp_path, monkeypatch, [
+            RecordSpec(uid=uid_for(1), slug="chat", started_at=stamp(1), updated=stamp(1, 12),
+                       status="complete", signed_out=True),
+        ])
+        now = datetime.now(timezone.utc)
+        recent = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old = (now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        group = tree.root / "widgets" / "_runs" / "chat"
+        recent_dir = group / "20260705-010101-1-22222"
+        recent_dir.mkdir(parents=True)
+        (recent_dir / run_state.STATE_FILE).write_text(
+            f"schema: 1\nslug: chat\nstatus: in-progress\n"
+            f"created: '{recent}'\nupdated: '{recent}'\n",
+            encoding="utf-8",
+        )
+        old_dir = group / "20260706-010101-1-33333"
+        old_dir.mkdir(parents=True)
+        (old_dir / run_state.STATE_FILE).write_text(
+            f"schema: 1\nslug: chat\nstatus: in-progress\n"
+            f"created: '{old}'\nupdated: '{old}'\n"
+            f"owner:\n  session: someone\n  claimed_at: '{recent}'\n",
+            encoding="utf-8",
+        )
+        assert _main(["sessions"]) == 0
+        header, *rows = capsys.readouterr().out.splitlines()
+        assert header == "Sessions: 3 (1 active, 1 stale, 1 closed)"
+        by_dir = {line.split()[1]: line for line in rows}
+        assert _state_tail(by_dir[recent_dir.name]) == "active"
+        assert _state_tail(by_dir[old_dir.name]) == "stale"
+
+        assert _main(["sessions", "--json"]) == 0
+        entries = {e["dir_name"]: e for e in json.loads(capsys.readouterr().out)["sessions"]}
+        # The claim verdict is still reported, under its own name.
+        assert entries[recent_dir.name]["orphaned"] is True
+        assert entries[recent_dir.name]["state"] == "active"
+        assert entries[old_dir.name]["orphaned"] is False
+        assert entries[old_dir.name]["state"] == "stale"
+        assert "signed_out" not in entries[recent_dir.name]
+
+    def test_project_flag_json_address_is_relative_to_that_project(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """Inside a session whose own run area is another project, the
+        `--project` rows are addressed against the area they came from."""
+        tree = build_schema2_plexus(tmp_path / "plexus2", {
+            "widgets": [RecordSpec(uid=uid_for(1), slug="chat", started_at=stamp(1),
+                                   updated=stamp(1, 12), status="complete", signed_out=True)],
+            "other": [],
+        })
+        make_env(monkeypatch, tree.root, "other")
+        assert run_state.runs_base() is not None
+        assert _main(["sessions", "--project", "widgets", "--json"]) == 0
+        (entry,) = json.loads(capsys.readouterr().out)["sessions"]
+        assert entry["address"] == f"chat/{uid_for(1)}"
+
+    def test_a_registry_the_core_refuses_is_an_error_not_a_traceback(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """Two projects naming one remote parse, but the registry refuses
+        them: `--project` exits 2 with the reason, and the flagless CWD
+        inference on a host shell still exits 0."""
+        shared = "git.example.test/acme/shared"
+        tree = build_schema2_plexus(tmp_path / "plexus2", {"widgets": [], "gadgets": []},
+                                    repos={"widgets": shared, "gadgets": shared})
+        strip_lmer_env(monkeypatch)
+        monkeypatch.setenv("LMER_WORK_REPO_PATH", str(tree.root))
+        utils._ANNOUNCED_MANIFEST_PROBLEMS.clear()
+        assert _main(["sessions", "--project", "widgets"]) == 2
+        assert capsys.readouterr().err.startswith("❌ ")
+
+        monkeypatch.chdir(tree.root / "widgets")
+        assert work_cli._infer_cwd_runs_base() is None
+        assert _main(["sessions"]) == 0
+
+    def test_project_flag_and_cwd_inference_resolve_project_runs(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        tree = self._tree(tmp_path, monkeypatch, [
+            RecordSpec(uid=uid_for(1), slug="chat", started_at=stamp(1), updated=stamp(1, 12),
+                       status="complete", signed_out=True),
+        ])
+        monkeypatch.delenv("LMER_REPO_HOST", raising=False)
+        monkeypatch.delenv("LMER_REPO_PROJECT", raising=False)
+        assert _main(["sessions", "--project", "widgets"]) == 0
+        out = capsys.readouterr().out
+        assert "Sessions: 1 (1 closed)" in out
+        assert uid_for(1) in out
+
+        assert _main(["sessions", "--project", "unknown-proj"]) == 2
+        assert "unknown-proj" in capsys.readouterr().err
+
+        monkeypatch.chdir(tree.root / "widgets")
+        assert _main(["sessions"]) == 0
+        cwd_out = capsys.readouterr().out
+        assert "Sessions: 1 (1 closed)" in cwd_out
+        assert uid_for(1) in cwd_out
+
 
 # ---------------------------------------------------------------------------
 # `work name`

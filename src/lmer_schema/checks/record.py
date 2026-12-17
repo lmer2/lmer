@@ -138,7 +138,9 @@ Severity choices, and where they come from
 - The session-unit codes are warnings because none of them makes the record
   unreadable, and the staleness code is informational because "in-progress
   with nobody home" is a state a human resolves (`work sessions` lists it),
-  never an error (§3.5, D22). An EMPTY session directory is not a finding at
+  never an error (§3.5, D22). Cleanly signed-out (`session_end`), `seeded`,
+  and `waiting on question` records are not flagged stale either. An EMPTY
+  session directory is not a finding at
   all: a launch pre-creates one as an address before its state file exists,
   and git cannot track an empty directory, so it can never be part of a
   committed record. Skipping it keeps validation a function of the tree
@@ -857,7 +859,47 @@ def _check_state(root, rdir, path, report, *, layout, now, stale_after) -> None:
         _check_staleness(root, rdir, data, report, now=now, stale_after=stale_after)
 
 
+def _session_is_stopped_or_waiting(rdir: Path, data: dict) -> bool:
+    """Whether an ``in-progress`` record is parked on a question, seeded, or
+    cleanly signed out — states that are never reported ``record.session-stale``.
+
+    "Seeded or signed out" is :func:`work_repo.session_record.is_stopped`, the
+    one rule every reader of "is this record live?" shares, so the validator
+    cannot drift from `work sessions` and housekeeping on it. Only the parse is
+    local, and it is strict where the shared reader is tolerant: a missing,
+    torn or malformed ``events.jsonl`` returns ``False``, so an unknown
+    lifecycle still surfaces staleness.
+    """
+    if data.get("stop_reason") == "question":
+        return True
+    events_path = rdir / EVENTS_FILE
+    if not events_path.is_file():
+        return False
+    try:
+        text = events_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    events: list[dict] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            return False
+        events.append(event)
+    # deferred: import cost — work_repo (~35 ms) stays off the lmer-schema import; the direction is work_repo -> lmer_schema
+    from work_repo.session_record import is_stopped
+
+    return is_stopped(data, events)
+
+
 def _check_staleness(root, rdir, data, report, *, now, stale_after) -> None:
+    if _session_is_stopped_or_waiting(rdir, data):
+        return
     updated = _timestamp(data.get("updated"))
     if updated is None:
         # A stamp we cannot read is not a staleness verdict; the file's own

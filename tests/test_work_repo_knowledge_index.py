@@ -118,6 +118,15 @@ def test_an_unknown_org_exits_two(tmp_path, monkeypatch, capsys):
     assert "no knowledge org" in capsys.readouterr().err
 
 
+def test_missing_work_repo_root_exits_one(tmp_path, monkeypatch, capsys):
+    missing = tmp_path / "no-such-work-repo"
+    monkeypatch.setenv("LMER_WORK_REPO_PATH", str(missing))
+    assert knowledge.run_index() == 1
+    err = capsys.readouterr().err
+    assert "work repository not found at" in err
+    assert str(missing) in err
+
+
 def test_check_stays_green_after_the_index_is_committed(tmp_path, monkeypatch):
     """The generated index's git-commit dates must not make `--check` stale
     the moment the index is committed.

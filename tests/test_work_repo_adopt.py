@@ -849,6 +849,13 @@ class TestRefusals:
         assert _git(work, "status", "--porcelain") == ""
         assert commits == []
 
+    def test_missing_work_repo_root_refuses_explicitly(self, tmp_path):
+        missing = tmp_path / "no-such-work-repo"
+        rc, text = _render(missing)
+        assert rc == 1
+        assert "work repository not found at" in text
+        assert str(missing) in text
+
 
 # ---------------------------------------------------------------------------
 # The CLI seam (registration is B.adopt's cli.py task)
