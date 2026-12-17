@@ -80,6 +80,7 @@ gracefully and are listed explicitly:
 | MCP servers (`.mcp.json`)                    | ✅     | ❌⁶   | ❌⁶ | ❌⁶ |
 | Activity signal (working/waiting/idle)       | ✅¹²   | ✅¹²  | ⚠️¹² | ❌  |
 | Status line (`LMER_STATUSLINE`)              | ✅     | ⚠️¹³  | ❌¹³ | ❌  |
+| Ratchet's standing orders after a compaction | ✅¹⁵   | ⚠️¹⁵  | ⚠️¹⁵ | ❌¹⁵ |
 
 1. Non-claude harnesses have no `/start` slash command; the supervisor types a
    plain-text instruction to run `bash /Agents/global/hooks/start.sh` instead
@@ -206,6 +207,14 @@ gracefully and are listed explicitly:
     running turn after the current step. Codex is already steered natively and pi's Enter
     already steers, so both report why there is nothing to press. Table,
     refusals and cost: [SEND-NOW.md](./SEND-NOW.md).
+15. After a compaction, a Ratchet gets its standing orders back. On claude and
+    codex, a `SessionStart` hook with matcher `compact` (`hooks/standing_orders.py`)
+    does it. On pi, a system message from `libexec/pi-standing-orders.js` does it,
+    read again before each run. The pi gate is the environment only, so a pi that a
+    Ratchet starts by hand also gets the block. Neither codex nor pi has been run
+    live: both rest on their source and on tests. agy reports no compaction, so
+    nothing is re-sent there. Details:
+    [PLATFORM-QUICKSTART.md](./PLATFORM-QUICKSTART.md#standing-orders-after-a-compaction).
 
 ## Authentication
 

@@ -67,6 +67,7 @@ ASSISTANT_ROUTES = (
     ("POST", "/api/assistant/handoff"),
     ("GET", "/api/assistant/instructions"),
     ("POST", "/api/assistant/instructions"),
+    ("GET", "/api/assistant/instructions/resend"),
     ("GET", "/api/assistant/instructions/temporary"),
     ("POST", "/api/assistant/instructions/temporary"),
     ("GET", "/api/assistant/peers"),
