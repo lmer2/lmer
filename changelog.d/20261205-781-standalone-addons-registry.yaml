@@ -1,6 +1,0 @@
-changed:
-  - Floating runtime OCI addons (`node`, `claude`, `codex`, `pi`, `agy`, `chromium`, `service`) now resolve from `ghcr.io/lmer2/addons/<name>:latest` (`https://github.com/lmer2/addons`) regardless of `LMER_REGISTRY`, slimming `Containerfile.addons` to the version-coupled `platform` target (#781).
-  - Provision `superpowers@claude-plugins-official` on demand inside `libexec/masterplan-enable.sh` instead of baking it into the public `claude` addon image.
-fixed:
-  - Next-release hosts no longer fail to provision or refresh harness addons when `LMER_REGISTRY` points at GitLab (`#781`).
-  - Failed daily addon refresh attempts now record a 1-hour backoff marker (`~/.lmer/addon-pulls/<name>.fail.ts`) instead of retrying on every launch (`--addon-pull always` retries immediately).

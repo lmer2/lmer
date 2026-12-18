@@ -1,3 +1,0 @@
-changed:
-- "Platform chat uploads accept any file type by default; LMER_PLATFORM_UPLOAD_TYPES can still narrow them to named types."
-- "Stored upload names keep the operator's own extension for unrecognised files, adding .bin only when missing or misleading."

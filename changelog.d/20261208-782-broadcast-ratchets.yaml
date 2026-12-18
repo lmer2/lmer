@@ -1,2 +1,0 @@
-added:
-  - A header button beside rotate-all sends one message to every running Ratchet, arriving as the operator's own chat message, with a delivery receipt per project (#782).

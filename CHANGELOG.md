@@ -4,6 +4,43 @@
 ## Unreleased
 
 
+## 0.16.0
+### Added
+- `work sessions --project <name>` flag and CWD project discovery inside `<work-repo>/<project>/…` for operator shells (#790)
+- A header button beside rotate-all sends one message to every running Ratchet, arriving as the operator's own chat message, with a delivery receipt per project (#782).
+- `lmer-ctl send --now` and `lmer-ctl send-now <session>` deliver a message to a harness busy with a turn instead of leaving it queued until the turn ends: claude's `ctrl+x ctrl+s` is pressed only while claude shows the message queued, and agy's Alt-M submits while agy offers it. Codex and pi report why there is nothing to press. Both need `steer` from the assistant; a refusal is a 409 with the reason (`POST /api/sessions/{id}/send-now`, `now: true` on `POST …/comms`; docs/SEND-NOW.md) (#783).
+- When a message from Ratchet is left queued behind a running turn, an off-thread note on the session's bus says so, and `/healthz` and a session's activity reading carry `queued` (#783).
+- On claude the send-now key moves a running foreground command to the background, and claude's turn can then end while it runs: `/healthz` and a session's activity reading carry `background_shells`, the count claude's footer shows, and a session that reads idle with it above 0 is not finished (#783).
+- A user harness built on claude or agy gets that harness's send-now profile: the one its `harness.json` names in `send_now`, else the one whose binary it runs (#783).
+- New core dependency `pyte` (pure Python, LGPL-3.0): the supervisor's model of what a session's terminal shows, used by send-now (#783).
+- Added a timer button on each task in Ratchet's chat pane that tells Ratchet you are working on it, so it points your time tracking there
+- The PyPI package now carries the platform's web UI: `uv tool install lmer` then `lmer platform run`, with no clone or Node (#798).
+- Ratchet gets temporary standing orders, per project or host-wide, with optional end dates, a chat-pane badge and menu, and `lmer-ctl orders` verbs (#448).
+- After upgrading, rotate running Ratchets (`POST /api/assistant/rotate-all`) so they load the instructions for temporary standing orders (#448).
+- After a compaction, a Ratchet on claude, codex or pi gets its current standing orders back; agy is not covered (#818).
+- Saving the permanent standing orders tells the project's running Ratchet to re-read them, as temporary orders already do (#818).
+- After upgrading, rebuild or pull the new lmer image, then rotate running Ratchets (`POST /api/assistant/rotate-all`) (#818).
+### Fixed
+- Next-release hosts no longer fail to provision or refresh harness addons when `LMER_REGISTRY` points at GitLab (`#781`).
+- Failed daily addon refresh attempts now record a 1-hour backoff marker (`~/.lmer/addon-pulls/<name>.fail.ts`) instead of retrying on every launch (`--addon-pull always` retries immediately).
+- Discover work-repository root from CWD `_lmer.yaml` (stopping at `.git`) when `LMER_WORK_REPO_PATH` and `/work` are absent, and fail explicitly when the resolved work repository does not exist (#790)
+- Keep unsigned `complete`, `archived`, and `stop_reason: question` run records under the configured 90-day retention policy during `work housekeep --archive-stale` instead of archiving them at 14 days (#790)
+- Update `work housekeep` bare `napkin/` info detail so it no longer directs operators to `work migrate --instance` (#790)
+- Include readable historical schema-1 records in mixed `work sessions` schema-2 headers, `state=` tails and `--json` entries, with their state derived by the schema-2 14-day rule rather than the schema-1 claim verdict (#790)
+- Label unsigned `complete` records past the staleness window `closed without sign-out` in `work housekeep` instead of `possibly orphaned` (#790)
+- Skip `record.session-stale` findings for `stop_reason: question`, seeded, and cleanly signed-out (`session_end`) sessions (#790)
+- `WorkGitServer` now releases its connection slot before shutting down and closing a cleanly finished client socket, preventing rapid sequential or concurrent local work-repo git operations from outrunning teardown and hitting spurious `busy` refusals.
+- Exclude `ANTIGRAVITY_SOURCE_METADATA` from the gate test-result cache environment digest (`gate_cache.VOLATILE_ENV_NAMES`) so `gate-commit` and `gate-push` reuse a passing `gate-check` across Antigravity CLI tool invocations.
+- `lmer platform setup-ui` no longer fails when `NODE_ENV=production` is set in the environment (#798).
+### Changed
+- Floating runtime OCI addons (`node`, `claude`, `codex`, `pi`, `agy`, `chromium`, `service`) now resolve from `ghcr.io/lmer2/addons/<name>:latest` (`https://github.com/lmer2/addons`) regardless of `LMER_REGISTRY`, slimming `Containerfile.addons` to the version-coupled `platform` target (#781).
+- Provision `superpowers@claude-plugins-official` on demand inside `libexec/masterplan-enable.sh` instead of baking it into the public `claude` addon image.
+- The agy runner sets agy's `queuedMessages` to `send-immediately` when the host's settings leave it unset, so a message reaches a busy agy session after its current step; an explicit host value is kept (#783).
+- On an install that carries its own web UI, `lmer platform setup-ui` builds nothing, and the packaged UI wins over an older setup-ui copy (#798).
+- Platform chat uploads accept any file type by default; LMER_PLATFORM_UPLOAD_TYPES can still narrow them to named types.
+- Stored upload names keep the operator's own extension for unrecognised files, adding .bin only when missing or misleading.
+
+
 ## 0.15.0
 ### Added
 - Run views and a chip above the assistant's input show whether a live session's harness is working, waiting, idle or unknown.

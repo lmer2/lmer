@@ -1,3 +1,0 @@
-added:
-  - Ratchet gets temporary standing orders, per project or host-wide, with optional end dates, a chat-pane badge and menu, and `lmer-ctl orders` verbs (#448).
-  - After upgrading, rotate running Ratchets (`POST /api/assistant/rotate-all`) so they load the instructions for temporary standing orders (#448).

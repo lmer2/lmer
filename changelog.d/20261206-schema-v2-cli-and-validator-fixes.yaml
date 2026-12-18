@@ -1,9 +1,0 @@
-added:
-  - "`work sessions --project <name>` flag and CWD project discovery inside `<work-repo>/<project>/…` for operator shells (#790)"
-fixed:
-  - "Discover work-repository root from CWD `_lmer.yaml` (stopping at `.git`) when `LMER_WORK_REPO_PATH` and `/work` are absent, and fail explicitly when the resolved work repository does not exist (#790)"
-  - "Keep unsigned `complete`, `archived`, and `stop_reason: question` run records under the configured 90-day retention policy during `work housekeep --archive-stale` instead of archiving them at 14 days (#790)"
-  - "Update `work housekeep` bare `napkin/` info detail so it no longer directs operators to `work migrate --instance` (#790)"
-  - "Include readable historical schema-1 records in mixed `work sessions` schema-2 headers, `state=` tails and `--json` entries, with their state derived by the schema-2 14-day rule rather than the schema-1 claim verdict (#790)"
-  - "Label unsigned `complete` records past the staleness window `closed without sign-out` in `work housekeep` instead of `possibly orphaned` (#790)"
-  - "Skip `record.session-stale` findings for `stop_reason: question`, seeded, and cleanly signed-out (`session_end`) sessions (#790)"
