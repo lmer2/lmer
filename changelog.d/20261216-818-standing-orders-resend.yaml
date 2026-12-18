@@ -1,4 +1,0 @@
-added:
-  - After a compaction, a Ratchet on claude, codex or pi gets its current standing orders back; agy is not covered (#818).
-  - Saving the permanent standing orders tells the project's running Ratchet to re-read them, as temporary orders already do (#818).
-  - After upgrading, rebuild or pull the new lmer image, then rotate running Ratchets (`POST /api/assistant/rotate-all`) (#818).
