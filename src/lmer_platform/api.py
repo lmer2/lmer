@@ -100,6 +100,7 @@ from . import assistant
 from . import assistant_conversation
 from . import assistant_history
 from . import authority
+from . import broadcast
 from . import checkin
 from . import comms
 from . import connectors
@@ -128,6 +129,8 @@ from . import reattach
 from . import relations
 from . import rotate_requests
 from . import run_transition
+from . import temporary_orders
+from . import standing_orders
 from . import schema_report
 from . import session_io
 from . import session_threads
@@ -288,6 +291,7 @@ THREAD_CHECK_RATE_LIMITED = "thread_check_rate_limited"
 #: more than the request's binding calls :func:`_count_action` itself.
 _ACTION_ROUTES = {
     ("POST", "/api/sessions/{session_id}/wind-down"): ("run_wind_down", True),
+    ("POST", "/api/sessions/{session_id}/send-now"): ("send_now", True),
     **{(method, path): ("housekeeping", False) for method, path in (
         ("POST", "/api/sessions/{session_id}/exit"),
         ("POST", "/api/runs/forget"),
@@ -317,6 +321,9 @@ _ACTION_ROUTES = {
         ("POST", "/api/assistant/requests/{request_id}/release"),
         ("POST", "/api/threads/release"),
         ("POST", "/api/assistant/instructions"),
+        ("POST", "/api/assistant/instructions/temporary"),
+        ("PATCH", "/api/assistant/instructions/temporary/{order_id}"),
+        ("DELETE", "/api/assistant/instructions/temporary/{order_id}"),
         ("POST", "/api/assistant/handoff"),
     )},
 }
@@ -911,7 +918,7 @@ def _handoff_reply(state) -> dict:
     }
 
 
-def _instructions_reply(state) -> dict:
+def _instructions_reply(state, assistant_name: str = bus_comms.DEFAULT_ASSISTANT_NAME) -> dict:
     """The body both standing-instruction routes answer with (T87).
 
     Shaped like :func:`_handoff_reply` on purpose — one read/write shape, the
@@ -931,12 +938,23 @@ def _instructions_reply(state) -> dict:
     "it was clean when we stored it" is not a property this end can assume.
     """
     document = state.instructions
-    return {
+    workspace_id = project_scope.current()
+    reply = {
         "instructions": transcripts._scrub(document) if document else None,
         "instructions_at": state.instructions_at,
         "limit": assistant.MAX_INSTRUCTIONS_CHARS,
         "note": None if document else _NO_INSTRUCTIONS_NOTE,
     }
+    # Issue 448: read after the permanent document, which they never count against.
+    # An unreadable store must not cost the permanent document its read.
+    try:
+        reply["temporary"] = temporary_orders.in_force(workspace_id)
+        reply["temporary_text"] = temporary_orders.render(workspace_id, assistant_name)
+    except StoreError as exc:
+        logger.warning("platform_temporary_orders_unreadable error=%s", exc)
+        reply.update(temporary=None, temporary_text=None,
+                     temporary_note=f"temporary standing orders are unreadable: {exc}")
+    return reply
 
 
 #: What both assistant-config routes have to say out loud, every time (issue
@@ -2493,7 +2511,8 @@ def _caller_meta(meta: object, kind: str) -> Optional[dict]:
         return None
     kept = {key: value for key, value in meta.items()
             if key not in (bus_comms.META_AUTHORITY, META_CREDENTIAL, bus_comms.META_QUESTION_SCOPE,
-                           bus_comms.META_PERSON, bus_comms.META_PERSON_AUTHORITY)}
+                           bus_comms.META_PERSON, bus_comms.META_PERSON_AUTHORITY,
+                           bus_comms.META_SEND_NOW)}
     if kind != bus_comms.KIND_QUESTION:
         kept.pop(bus_comms.META_OPERATOR_ONLY, None)
     return kept
@@ -2510,6 +2529,20 @@ def _credential_meta(caller: "Caller", meta: Optional[dict] = None) -> Optional[
         return meta
     stamp = CREDENTIAL_OPERATOR if caller.kind == CALLER_OPERATOR else CREDENTIAL_CONNECTOR
     return {**(meta or {}), META_CREDENTIAL: stamp}
+
+
+def _caller_stamp(
+    caller: "Caller", session_id: str, kind: str, *,
+    author: object = None, meta: object = None, declared: tuple = (),
+) -> dict:
+    """Who a comms post is from, as ``hub.post`` keywords: the one place the
+    chat's ``POST …/comms`` and a broadcast both build it, so they cannot drift."""
+    return {
+        "channel": caller.source_channel,
+        "author": _author_of(caller, author),
+        "meta": _credential_meta(caller, _caller_meta(meta, kind)),
+        **_stamp_fields(caller, session_id, kind, declared),
+    }
 
 
 def _thread_label(caller: "Caller", config: PlatformConfig) -> str:
@@ -2995,6 +3028,15 @@ def create_app(
             headers={"Retry-After": RETRY_AFTER_SECONDS},
         )
 
+    @app.exception_handler(session_io.SendNowRefused)
+    async def send_now_refused(_request, exc):
+        # Raised rather than returned, so the refusal is not counted as the
+        # operator's work (``require_secret`` counts only a handler that returns).
+        return JSONResponse(status_code=409, content={
+            "code": session_io.SEND_NOW_REFUSED, "reason": exc.reason,
+            "detail": f"send-now refused: {exc.reason}",
+        })
+
     @app.exception_handler(TimeRefusal)
     async def time_refusal(_request, exc):
         return JSONResponse(status_code=exc.status, content={"detail": exc.detail})
@@ -3430,6 +3472,10 @@ def create_app(
             "                               itself at its next breakpoint {reason?}:\n"
             "                               a bus record each, never a stop.\n"
             "                               Operator only\n"
+            "  GET  /api/assistant/broadcast  the assistants a broadcast would reach\n"
+            "  POST /api/assistant/broadcast  send {text, workspace_ids} to every\n"
+            "                               running assistant as the operator's own\n"
+            "                               chat message. Operator only\n"
             "  GET  /api/assistant/config   how the NEXT incarnation will be run —\n"
             "                               model/harness/preset/agents/threads, with\n"
             "                               the layer that decided it (env /\n"
@@ -3465,6 +3511,20 @@ def create_app(
             "                               writes after the operator states a\n"
             "                               standing preference in chat. Re-read\n"
             "                               first; this is not a patch\n"
+            "  GET  /api/assistant/instructions/resend  the permanent and\n"
+            "                               temporary orders as one quoted block\n"
+            "                               {text, form: full|pointer, bytes}, for\n"
+            "                               the hook that runs after a compaction\n"
+            "  GET  /api/assistant/instructions/temporary  every temporary\n"
+            "                               order here, in force or not; the ones\n"
+            "                               in force also ride the GET above as\n"
+            "                               temporary and temporary_text\n"
+            "  POST /api/assistant/instructions/temporary  add one {title,\n"
+            "                               text, expires_at?, scope?: project|all}\n"
+            "  PATCH  /api/assistant/instructions/temporary/{id}  {version,\n"
+            "                               title?, text?, expires_at?, scope?};\n"
+            "                               a stale version is 409\n"
+            "  DELETE /api/assistant/instructions/temporary/{id}?version=N\n"
             "  GET  /api/projects          list named workspaces and assistant lifecycle\n"
             "  GET  /api/assistant/peers    peer UL names, live session/generation and thread links\n"
             "  GET  /api/assistant/peers/{peer_id}/instructions  explicit purpose, offset, limit (max 4000)\n"
@@ -4918,6 +4978,27 @@ def create_app(
                 ),
             )
 
+    def _require_send_now(caller: Caller, session_id: str) -> None:
+        """Send-now steers a busy run (#783): the operator may; the assistant needs
+        ``steer`` on a worker, like any steering message; nobody else may."""
+        if caller.kind == CALLER_OPERATOR:
+            return
+        if not caller.is_assistant:
+            raise HTTPException(status_code=403, detail="only the operator and the assistant may send now")
+        entry = read_session(session_id) or {}
+        if entry.get("kind") == ASSISTANT_KIND:
+            return
+        grant = authority.for_session(session_id)
+        if "steer" not in grant:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"session {session_id} does not grant the assistant steer "
+                    f"(it grants {supervisor_scopes.stamp(grant)}), and send-now steers: "
+                    "send it without --now, or take this to the operator"
+                ),
+            )
+
     def _declared_scope(caller: Caller, session_id: str, kind: str, value: object) -> tuple:
         """The scopes a comms post declares (``lmer-ctl send --scope``, #603).
 
@@ -5386,7 +5467,19 @@ def create_app(
         body when given), a project UL's as ``uber-lmer`` to workers or
         ``peer-ul`` to an explicit peer, and a connector's as its bound channel.
         Peer ULs receive messages only.
+
+        ``now`` (``lmer-ctl send --now``, #783) asks the supervisor to deliver the
+        message at once where the harness can; see docs/SEND-NOW.md.
         """
+        now = body.get("now", False)
+        if not isinstance(now, bool):
+            raise HTTPException(status_code=400, detail="'now' must be true or false")
+        if now and (project_api.capture().get("peer") or "generation" in body):
+            raise HTTPException(status_code=400, detail="send-now does not reach a peer project's session")
+        if now and (body.get("kind") or "message") != comms.KIND_MESSAGE:
+            raise HTTPException(status_code=400, detail="only a message can be sent now")
+        if now and body.get("ref") is not None:
+            raise HTTPException(status_code=400, detail="send-now does not take a ref")
         if project_api.capture().get("peer"):
             project_requests.preflight()
             return peers.send(caller, session_id, body, _require_hub())
@@ -5415,6 +5508,8 @@ def create_app(
             )
         _refuse_command_arguments(caller, session_id, kind, text)
         declared = _declared_scope(caller, session_id, kind, body.get("scope"))
+        if now:
+            _require_send_now(caller, session_id)
         options = body.get("options") or []
         attachments = body.get("attachments") or []
         if not isinstance(options, list) or not isinstance(attachments, list):
@@ -5425,17 +5520,23 @@ def create_app(
                 session_id,
                 kind=kind,
                 text=text,
-                channel=caller.source_channel,
-                author=_author_of(caller, body.get("author")),
                 ref=body.get("ref") if isinstance(body.get("ref"), str) else None,
                 in_reply_to=body.get("in_reply_to") if isinstance(body.get("in_reply_to"), str) else None,
                 option=option,
                 options=[str(item) for item in options],
                 attachments=[item for item in attachments if isinstance(item, dict)],
-                meta=_credential_meta(caller, _caller_meta(body.get("meta"), kind)),
-                **_stamp_fields(caller, session_id, kind, declared),
+                send_now=now,
+                **_caller_stamp(caller, session_id, kind, author=body.get("author"), meta=body.get("meta"),
+                                declared=declared),
             )
         except comms.NoBus:
+            if now:
+                project_requests.refused_before_effect()  # the bus answered 404/503: nothing posted
+                raise HTTPException(
+                    status_code=409,
+                    detail=(f"session {session_id}'s image is too old for send-now (it has no message bus); "
+                            "nothing was sent: send it without --now"),
+                )
             if option is not None and kind == comms.KIND_ANSWER:
                 # Nothing on this path holds the question's options — a bus-less
                 # session's question lives in the ask directory, and `in_reply_to`
@@ -5463,7 +5564,47 @@ def create_app(
         except comms.CommsError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
         _note_check(caller, session_id=session_id)
+        if now:
+            # The supervisor stamps the request on the record; one that does not
+            # predates send-now and delivered it as a plain send. "accepted" is
+            # not "pressed": what happened arrives as the note on the bus.
+            stamped = ((result.get("message") or {}).get("meta") or {}).get(bus_comms.META_SEND_NOW) is True
+            result = {**result, "send_now": {"accepted": True} if stamped else {
+                "accepted": False,
+                "reason": f"session {session_id}'s image is too old for send-now; delivered as a plain send",
+            }}
         return {"session": session_id, **result}
+
+    @app.post("/api/sessions/{session_id}/send-now", dependencies=guard)
+    def session_send_now(session_id: str, caller: Caller = Depends(require_secret)):
+        """Deliver the message queued in *session_id*'s harness now (#783).
+
+        409 with ``code: send_now_refused`` and the supervisor's reason when the
+        harness shows nothing queued, is waiting on a dialog, has no such key, or
+        its screen cannot be read. docs/SEND-NOW.md.
+        """
+        if project_api.capture().get("peer"):
+            raise HTTPException(status_code=400, detail="send-now does not reach a peer project's session")
+        project_requests.preflight()
+        _require_send_now(caller, session_id)
+        try:
+            session_io.require_session(session_id)
+        except SessionIOError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        project_requests.effect()
+        try:
+            outcome = session_io.send_now(session_id)
+        except (session_io.SendNowRefused, session_io.SendNowUnsupported, session_io.ControlUnavailable) as exc:
+            # Nothing was pressed (ControlUnavailable is raised before the POST):
+            # the request action ends refused, not uncertain, so a retry gets through.
+            project_requests.refused_before_effect()
+            if isinstance(exc, session_io.SendNowRefused):
+                raise  # answered by the send_now_refused handler
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except SessionIOError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        _note_check(caller, session_id=session_id)
+        return {"session": session_id, **outcome}
 
     def _post_without_a_bus(
         session_id: str, kind: str, text: str, caller: Caller, body: dict,
@@ -7110,6 +7251,11 @@ def create_app(
             body = projects.status(project_scope.current())
         else:
             body = assistant.status().to_dict()
+        try:
+            body["temporary_orders"] = temporary_orders.counts(project_scope.current())
+        except StoreError as exc:
+            logger.warning("platform_temporary_orders_unreadable error=%s", exc)
+            body["temporary_orders"] = None
         return _with_assistant_activity(body)
 
     @app.get("/api/assistant/history/{session_id}", dependencies=guard)
@@ -7290,6 +7436,39 @@ def create_app(
         except rotate_requests.RotateRequestError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def _operator_person_only(caller: Caller, action: str) -> None:
+        # A broadcast carries the operator's authority into every project, so a
+        # call that declares it acts for someone else (the Matrix bridge naming
+        # its sender) is refused too. Identification, not a boundary: whoever
+        # holds the shared secret can leave the header off.
+        _operator_only(caller, action)
+        if not _acts_as_person(caller):
+            raise HTTPException(status_code=403, detail=f"{action} is for the operator in person; "
+                                "a call made on someone else's behalf cannot use it")
+
+    @app.get("/api/assistant/broadcast", dependencies=guard)
+    def assistant_broadcast_targets(caller: Caller = Depends(require_secret)) -> dict:
+        """The assistants a broadcast would address, so the dialog can list them first."""
+        _operator_person_only(caller, "Messaging every assistant")
+        return {"targets": broadcast.targets(), "text_limit": broadcast.MAX_TEXT_CHARS}
+
+    @app.post("/api/assistant/broadcast", dependencies=guard)
+    def assistant_broadcast(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """Send one message to every running assistant the operator ticked (issue 782).
+
+        Each gets it exactly as if the operator had typed it into that project's
+        chat; nothing else in the body reaches the record.
+        """
+        _operator_person_only(caller, "Messaging every assistant")
+        payload = body or {}
+        try:
+            return broadcast.send_all(
+                payload.get("text"), payload.get("workspace_ids"),
+                lambda session_id: _caller_stamp(caller, session_id, comms.KIND_MESSAGE),
+            )
+        except broadcast.BroadcastError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/assistant/handoff", dependencies=guard)
     def assistant_handoff() -> dict:
         """The note the previous incarnation left for this one (§8.3).
@@ -7346,22 +7525,91 @@ def create_app(
         stated a preference, which the taskdef has to be able to tell apart from a
         route this build does not serve.
         """
-        return _instructions_reply(assistant.read_state())
+        return _instructions_reply(assistant.read_state(), config.assistant_name)
+
+    @app.get("/api/assistant/instructions/resend", dependencies=guard)
+    def assistant_instructions_resend() -> dict:
+        """The standing orders as one block for a Ratchet whose context was compacted (issue 818).
+
+        ``{text, form: full|pointer, bytes}``; read by the harness hook and the pi extension.
+        """
+        return standing_orders.resend(assistant.read_state().instructions, project_scope.current(),
+                                      config.assistant_name)
 
     @app.post("/api/assistant/instructions", dependencies=guard)
-    def set_assistant_instructions(body: dict) -> dict:
+    def set_assistant_instructions(body: dict, caller: Caller = Depends(require_secret)) -> dict:
         """Replace the scoped document and return its bounded, scrubbed value.
 
         The operator can edit project settings or direct the assistant in chat.
-        Instructions persist even when the assistant is stopped.
+        Instructions persist even when the assistant is stopped. A change by
+        anyone but the assistant tells the project's running Ratchet (issue 818).
         """
         try:
             # Uncoerced, as with the handoff: a non-string keeps the module's own
             # refusal rather than being stored as ``str()`` of whatever arrived.
-            state = assistant.set_instructions(body.get("instructions"))
+            before, state = assistant.replace_instructions(body.get("instructions"))
         except AssistantError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
-        return _instructions_reply(state)
+        standing_orders.announce_permanent(_writer_kind(caller), project_scope.current(),
+                                           before, state.instructions)
+        return _instructions_reply(state, config.assistant_name)
+
+    def _writer_kind(caller: Caller) -> str:
+        """``assistant``, ``operator`` or ``connector``: who wrote a standing order."""
+        return {CALLER_ASSISTANT: "assistant", CALLER_OPERATOR: "operator"}.get(caller.kind, "connector")
+
+    def _order_author(caller: Caller) -> str:
+        author = _writer_kind(caller)
+        if author == "connector":
+            raise HTTPException(status_code=403, detail="temporary standing orders are changed by the "
+                                "operator or an assistant, not by a connector")
+        return author
+
+    def _order_change(action: str, caller: Caller, run) -> dict:
+        author = _order_author(caller)
+        workspace_id = project_scope.current()
+        try:
+            result = run(workspace_id, author)
+        except temporary_orders.OrderConflict as exc:
+            raise HTTPException(status_code=exc.status, detail={"message": str(exc), "current": exc.current}) from exc
+        except temporary_orders.OrderError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        before, order = result
+        told = temporary_orders.announce(
+            action, order, author=author, workspace_id=workspace_id, before=before,
+            session_id=caller.session_id if author == "assistant" else None,
+            assistant_name=config.assistant_name)
+        return {"order": order, **told}
+
+    @app.get("/api/assistant/instructions/temporary", dependencies=guard)
+    def temporary_orders_list() -> dict:
+        """Every temporary order visible here, in force or not (issue 448)."""
+        workspace_id = project_scope.current()
+        return {
+            "orders": temporary_orders.listing(workspace_id, named=True),
+            "limits": {"title": temporary_orders.MAX_TITLE_CHARS, "text": temporary_orders.MAX_TEXT_CHARS,
+                       "per_scope": temporary_orders.MAX_PER_SCOPE},
+        }
+
+    @app.post("/api/assistant/instructions/temporary", dependencies=guard, status_code=201)
+    def temporary_order_add(body: Optional[dict] = None, caller: Caller = Depends(require_secret)) -> dict:
+        """Add one {title, text, expires_at?, scope?}; scope ``all`` reaches every project."""
+        return _order_change("added", caller,
+                             lambda where, who: (None, temporary_orders.add(where, body or {}, author=who)))
+
+    @app.patch("/api/assistant/instructions/temporary/{order_id}", dependencies=guard)
+    def temporary_order_edit(order_id: str, body: Optional[dict] = None,
+                             caller: Caller = Depends(require_secret)) -> dict:
+        """Change the named fields; ``version`` is required and a stale one is 409."""
+        return _order_change("edited", caller,
+                             lambda where, who: temporary_orders.edit(where, order_id, body or {}, author=who))
+
+    @app.delete("/api/assistant/instructions/temporary/{order_id}", dependencies=guard)
+    def temporary_order_remove(order_id: str, version: Optional[str] = None,
+                               caller: Caller = Depends(require_secret)) -> dict:
+        """Delete one; ``?version=`` is required and a stale one is 409."""
+        return _order_change("removed", caller,
+                             lambda where, _who: (None, temporary_orders.remove(where, order_id, version)))
 
     @app.post("/api/assistant/requests", dependencies=guard)
     def assistant_request(body: dict, caller: Caller = Depends(require_secret)) -> dict:

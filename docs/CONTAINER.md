@@ -548,12 +548,12 @@ Select at launch via `--variant <base|dev|browser>` or `LMER_IMAGE_VARIANT`, and
 
 ### Runtime OCI Overlay Addons (`--addon` / `--no-addon` / `--addon-pull`)
 
-Harnesses and large optional runtimes live in `FROM scratch` OCI images built from `Containerfile.addons` and mounted read-only into `/opt/addons/<name>` (`--mount=type=image,...,rw=false`). `Ctl/container/entrypoint.sh` and `~/.bashrc` automatically wire `/opt/addons/*/bin` onto `PATH` and source `/opt/addons/*/env.sh`.
+Harnesses and large optional runtimes live in standalone `FROM scratch` OCI overlay images published at `ghcr.io/lmer2/addons/<name>:latest` (`https://github.com/lmer2/addons`), mounted read-only into `/opt/addons/<name>` (`--mount=type=image,...,rw=false`). `Containerfile.addons` holds only the version-coupled `platform` target. `Ctl/container/entrypoint.sh` and `~/.bashrc` automatically wire `/opt/addons/*/bin` onto `PATH` and source `/opt/addons/*/env.sh`.
 
 | Addon | Auto-selected when | Dependencies | Contents |
 |-------|--------------------|--------------|----------|
 | `node` | Any node-dependent addon is selected | *(none)* | Node.js 24 LTS runtime |
-| `claude` | Session or `--agents` harness is `claude` | *(none)* | Native Claude Code CLI + preinstalled `superpowers` plugin |
+| `claude` | Session or `--agents` harness is `claude` | *(none)* | Vanilla native Claude Code CLI (no preinstalled plugins) |
 | `codex` | Session or `--agents` harness is `codex` | `node` | OpenAI Codex CLI |
 | `pi` | Session or `--agents` harness is `pi` | `node` | `pi-coding-agent` CLI |
 | `agy` | Session or `--agents` harness is `agy` | *(none)* | Google Antigravity CLI native binary |
@@ -561,10 +561,10 @@ Harnesses and large optional runtimes live in `FROM scratch` OCI images built fr
 | `service` | `--service` or `--service-group` | *(none)* | `podman-remote` client (`podman` symlink) |
 
 Freshness & auto-pull:
-- `LMER_ADDON_PULL` (or `--addon-pull`): `daily` (default — refreshes registry addons older than 24h using cached timestamps under `~/.lmer/addon-pulls/`, falling back with a warning to the cached local image if offline), `missing`, `always`, or `never`.
-- `LMER_ADDON_SOURCE`: `auto` (default — builds missing addons locally when `Containerfile.addons` is present, otherwise pulls from registry), `local`, or `registry`.
+- `LMER_ADDON_PULL` (or `--addon-pull`): `daily` (default — refreshes floating addons older than 24h using cached timestamps under `~/.lmer/addon-pulls/`, falling back with a warning and a 1-hour backoff to the cached local image on failure), `missing`, `always`, or `never`.
+- `LMER_ADDON_SOURCE`: `auto` (default — builds an addon locally when `Containerfile.addons` defines that target, otherwise pulls from `ghcr.io/lmer2/addons/<name>:latest` or the versioned image registry), `local`, or `registry`.
 - `LMER_ADDONS` / `LMER_NO_ADDONS`: comma-separated addons to add or suppress (paired with `--addon` / `--no-addon`).
-- Build overlays explicitly with `lmer build --addon <name|all>` or `lmer build --addons-only --addon all`.
+- Pull standalone addons or build `Containerfile.addons` targets explicitly with `lmer build --addon <name|all>` or `lmer build --addons-only --addon all`.
 
 ## Notes
 

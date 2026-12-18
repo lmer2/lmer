@@ -82,8 +82,8 @@ understanding why sessions survive a platform restart.
 Running the orchestrator platform (control plane + UI) in the minimal `core`
 container image with the `platform` and `service` OCI overlay addons via
 `lmer platform --container`:
-- What each artifact holds (`Containerfile` `--target core` vs `base`, and
-  `Containerfile.addons` `--target platform` + `--target service`)
+- What each artifact holds (`Containerfile` `--target core` vs `base`,
+  `Containerfile.addons` `--target platform`, and `ghcr.io/lmer2/addons/service:latest`)
 - The path-identity invariant (`$HOME/.lmer` mounted at the identical absolute
   path) and exactly what a renamed mount breaks
 - What to mount, including the credential paths that live outside `~/.lmer`
@@ -288,6 +288,19 @@ What a live session's harness is doing: working, waiting, idle or unknown:
 
 **Best for**: Adding activity reporting to a harness, or knowing what the chip
 on the assistant's send row means.
+
+---
+
+### [SEND-NOW.md](./SEND-NOW.md)
+**Send now: delivering a message to a busy harness**
+
+How the operator or Ratchet gets a message into a harness mid-turn:
+- `lmer-ctl send --now` and `lmer-ctl send-now`, their routes and the `steer` scope they need
+- The per-harness table: claude's key, agy's submit key, why codex and pi have nothing to press
+- When lmer refuses to press, the note that reports what happened, and `queued` on `/healthz`
+- What the supervisor's screen model costs
+
+**Best for**: Steering a session that is busy with a long turn, or adding a harness's send-now key.
 
 ---
 

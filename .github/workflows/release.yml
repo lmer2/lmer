@@ -55,6 +55,12 @@ jobs:
       - name: Reproducible timestamps
         run: echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
 
+      # The control UI the wheel carries (issue 798), built with the same
+      # checksum-pinned Node as `lmer platform setup-ui`. Its stamp ties it to
+      # this version; setup.py packages nothing else.
+      - name: Build the control UI
+        run: uv run --frozen --no-dev python ci/build_ui_bundle.py
+
       - name: Build distributions
         run: uv build
 
@@ -80,6 +86,11 @@ jobs:
 
       - name: Check the distributions with the publish action's own twine
         run: python ci/publisher_metadata_gate.py
+
+      # Prints the UI digest the release run compares with the one it scanned
+      # (docs/RELEASE-FLOW.md, leg 2 step 6a).
+      - name: Check the distributions carry the control UI
+        run: python ci/check_dist_ui.py dist/
 
       - name: Upload dist artifact
         uses: actions/upload-artifact@v4

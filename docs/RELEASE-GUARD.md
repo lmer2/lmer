@@ -124,7 +124,9 @@ lmer-release-guard scan-text <file> --config <task.yaml> --out <result.json>
 ```
 
 The same detectors over a text file, for things that are about to become
-public but are not commits, such as a code-scanning dismissal comment.
+public but are not commits, such as a code-scanning dismissal comment, or
+each file of the control UI bundle the wheel carries, which is built at
+release time and never in git (RELEASE-FLOW.md leg 2 step 3a).
 Exit codes are as for `scan`.
 
 ## `prepush`

@@ -306,7 +306,7 @@ def run_dir_link(path, web_url=None) -> Optional[str]:
     if url or not _work_repo_is_local():
         return url
     try:
-        work_repo_path = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work")).resolve()
+        work_repo_path = utils.work_repo_root().resolve()
         target = Path(path).resolve()
         if target != work_repo_path and work_repo_path not in target.parents:
             return None
@@ -345,9 +345,7 @@ def web_url_for(path) -> Optional[str]:
     returns None and callers print the plain path as before. Never raises.
     """
     try:
-        work_repo_path = Path(
-            os.environ.get("LMER_WORK_REPO_PATH", "/work")
-        ).resolve()
+        work_repo_path = utils.work_repo_root().resolve()
         target = Path(path).resolve()
         if not target.exists():
             return None
@@ -1005,7 +1003,7 @@ def commit_work_path(
     rebase is aborted and this call's own changes are taken back
     (:func:`_drop_local_commit`). Any other conflict keeps the commit.
     """
-    root = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work"))
+    root = utils.work_repo_root()
     if not root.exists():
         print(f"❌ Work repository not found at {root}", file=sys.stderr)
         return 1
@@ -1071,7 +1069,7 @@ def _commit_work_path_locked(
         is not a failure — but it leaves a ``commit_deferred`` trace behind
         rather than passing silently as success.
     """
-    work_repo_path = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work"))
+    work_repo_path = utils.work_repo_root()
 
     if not work_repo_path.exists():
         print(f"❌ Work repository not found at {work_repo_path}", file=sys.stderr)
@@ -1948,7 +1946,7 @@ def commit_napkin_if_subdir(commit_message: Optional[str] = None) -> int:
     if not napkin_path_str:
         return 0
     napkin_path = Path(napkin_path_str).resolve()
-    work_repo_path = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work")).resolve()
+    work_repo_path = utils.work_repo_root().resolve()
 
     # Subdir mode only: strictly under the work repo and not a git repo of
     # its own (a nested repo would be unreachable via the work repo's index).
@@ -1985,7 +1983,7 @@ def report_uncommitted_work_items() -> int:
         The number of uncommitted entries found (0 when clean or on error).
     """
     try:
-        work_repo_path = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work"))
+        work_repo_path = utils.work_repo_root()
         if not work_repo_path.exists():
             return 0
         rc, output = run_git_command(
@@ -2037,7 +2035,7 @@ def push_napkin_if_separate(commit_message: Optional[str] = None) -> int:
     if not napkin_path_str:
         return 0
     napkin_path = Path(napkin_path_str).resolve()
-    work_repo_path = Path(os.environ.get("LMER_WORK_REPO_PATH", "/work")).resolve()
+    work_repo_path = utils.work_repo_root().resolve()
 
     # Separate-repo mode only: a git repo that is not the work repo or under it.
     if not (napkin_path / ".git").exists():

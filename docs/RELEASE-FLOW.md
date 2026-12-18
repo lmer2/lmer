@@ -78,6 +78,19 @@ On merge detection:
 3. **Leak rescan** at the merge SHA: the same scan as the gate's, now over
    exactly what a push of the merge SHA publishes, the release merge and
    its message included. A finding stops the run before any push.
+   **3a. UI bundle scan.** A repository whose release build runs
+   `ci/build_ui_bundle.py` publishes, inside its wheel, a built control UI
+   that is never in git. The run builds that bundle itself at the merge SHA,
+   in a throwaway worktree, records its digest, and runs
+   `lmer-release-guard scan-text` over each of its files, the third-party
+   licence notice included (receipts `ui-bundle-build`, `ui-bundle-scan`).
+   The only files skipped are PNGs byte-identical to the same path under
+   `web/public` at the merge SHA, which the rescan covered. A file the
+   scanner could not read fails the step, whatever the other files
+   returned. Hits are triaged like the rescan's; a finding stops the run
+   before any push. A repository without that script skips this and step
+   6a. `leak_scan.public_mirror` does not: the wheel goes to public PyPI
+   either way.
 4. **GitHub CI candidate.** The merge SHA is pushed (behind the pre-push
    guard) to `release-candidate/vX.Y.Z` on the mirror, with a draft PR into
    `main` that is never merged. CI must pass on exactly that SHA, and the
@@ -104,6 +117,36 @@ On merge detection:
    the version (with attestations) and the GitHub Release exists. Red
    means fail loudly with the Actions run URL — and at this point nothing
    has been published internally yet.
+   **6a. The published UI is the scanned UI.** The release workflow's build
+   job builds the UI the same way, and `ci/check_dist_ui.py` there fails the
+   build when the wheel does not carry it. The workflow then waits at
+   `Publish to PyPI` for the `pypi` environment's reviewer. When step 3a ran,
+   the run does not watch the workflow to completion at first: it polls until
+   `Publish to PyPI` is waiting, downloads that run's `dist` artifact, and
+   runs `ci/check_dist_ui.py --expect <3a's digest>` on it (receipt
+   `ui-bundle-digest`). It then asks the operator, as an operator-only
+   question, to approve the environment, giving both digests and either
+   "the UI being published is the one scanned" or, on a mismatch, the result
+   of scanning the wheel's UI as in 3a. Whether to publish is the operator's
+   call, and only after the answer does the run watch the workflow to
+   completion. **Operator: when a release run has step 3a, approve `pypi`
+   only after that question.** An answer not to publish, or a rejected
+   deployment (read from the run's approvals, because `gh` shows a rejection
+   as a failed job), ends the release with `work release abort`: it is never
+   re-dispatched, and since the aborted run is terminal, this launch's
+   follow-up finds it finished and `work release claim` refuses it, so
+   nothing asks again. Only a new release launch, started deliberately,
+   reaches the same publish again. A failed read of the approvals is not a
+   decline: it is reported as a failure, never aborted. After a re-dispatch
+   whose new attempt reaches `Publish to PyPI`, the run waits, checks that
+   attempt's `dist` and asks again; a re-dispatch of only `github-release`
+   reuses the `dist` already checked and approved, so it neither waits nor
+   asks. A workflow that has already concluded when
+   the run gets there did not wait; the run says the check could not run
+   before the upload. The check rests on the bundle building to the same
+   bytes from the same lockfile and pinned Node; two local builds in
+   different directories gave the same digest when it was introduced
+   (issue 798), and a mismatch is never silent.
 7. **Only after GitHub is green**, push the tag to GitLab origin, whose
    tag pipeline publishes the internal package registry and container
    image. Public-before-internal ordering means a GitHub failure leaves no
@@ -224,7 +267,9 @@ SHA and version before acting:
 - **Actions red with refs current → re-dispatch the workflow via the API
   (workflow re-run), keyed on the recorded SHA.** A re-entered Leg 2 must
   be able to converge after a transient failure, not just re-observe the
-  red run.
+  red run. A red `Publish to PyPI` whose deployment the operator
+  rejected (the run's approvals say so) is a decline, not a failure: the
+  release is aborted, never re-dispatched (step 6a).
 - Leg 1 is idempotent against an aborted predecessor: if a prior run
   bumped the version on `prep-release` and was then abandoned, the next
   run's ctl dry-run detects the bump and roll already in place, skips

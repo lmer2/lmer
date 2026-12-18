@@ -3437,6 +3437,9 @@ class TestFastApiApp:
             "last_output_at": None, "idle_seconds": None,
             "work": {"state": "unknown", "waiting_on": None, "seconds": None,
                      "source": None, "reason": "not-reported", "valid_for": None},
+            # No screen model behind this app: whether a message is queued is unknown (#783).
+            "queued": None,
+            "background_shells": None,
         }
 
     # ``POST /resize``: the no-host-TTY path for browser-rendered TUIs.

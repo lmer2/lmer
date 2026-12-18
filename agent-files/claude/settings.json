@@ -286,6 +286,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Agents/global/hooks/standing_orders.py",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Notification": [

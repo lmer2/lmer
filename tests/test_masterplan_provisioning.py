@@ -522,6 +522,9 @@ def test_runner_provisions_plugin_when_masterplan_enabled(tmp_path):
     assert "plugin marketplace add /work/mirrors/masterplan" in joined
     assert "plugin install masterplan@rasatpetabit-masterplan" in joined
     assert "plugin enable masterplan" in joined
+    sup_idx = calls.index("plugin install superpowers@claude-plugins-official")
+    mp_idx = calls.index("plugin install masterplan@rasatpetabit-masterplan")
+    assert calls.index("plugin marketplace add https://github.com/anthropics/claude-plugins-official") < sup_idx < mp_idx
 
 
 def test_runner_skips_plugin_when_masterplan_disabled(tmp_path):
@@ -560,6 +563,9 @@ def test_runner_provisions_plugin_when_taskdef_declares(tmp_path):
     assert "plugin marketplace add /work/mirrors/masterplan" in joined
     assert "plugin install masterplan@rasatpetabit-masterplan" in joined
     assert "plugin enable masterplan" in joined
+    sup_idx = calls.index("plugin install superpowers@claude-plugins-official")
+    mp_idx = calls.index("plugin install masterplan@rasatpetabit-masterplan")
+    assert calls.index("plugin marketplace add https://github.com/anthropics/claude-plugins-official") < sup_idx < mp_idx
 
 
 # ── RO-symlink materialization (the second commit's live branch) ──────
@@ -605,37 +611,18 @@ def test_runner_materializes_readonly_symlink_settings(tmp_path):
     assert "Bash(git status:*)" in settings_file.read_text()
 
 
-# ── Containerfile bake guard (critical: must not shadow global settings) ──
+# ── Image bake guard (standalone claude stays vanilla; superpowers on-demand) ──
 
 
 ADDONS_CONTAINERFILE = Path(__file__).parent.parent / "Containerfile.addons"
 
 
-def test_containerfile_removes_baked_settings_json():
-    """Guard: the superpowers bake in Containerfile.addons must remove ~/.claude/settings.json.
-
-    `claude plugin marketplace add`/`install` persist state into
-    ~/.claude/settings.json. If that regular file survives into the image, the
-    runtime settings-link guards (`[ ! -e settings.json ]` in entrypoint.sh and
-    claude-runner.sh) silently skip linking the global settings for EVERY
-    session, dropping the permissions allowlist, hooks, and statusLine. The bake
-    must end by removing it so the runtime symlink is created instead.
-    """
-    source = ADDONS_CONTAINERFILE.read_text()
-    assert "claude plugin install superpowers@claude-plugins-official" in source
-    assert re.search(
-        r"rm\s+-f\s+/home/developer/\.claude/settings\.json", source
-    ), "Containerfile.addons must rm the baked ~/.claude/settings.json after the plugin bake"
-
-
-def test_containerfile_does_not_leave_disable_all_as_persistence():
-    """With settings.json removed, `plugin disable --all` is redundant.
-
-    Leaving it would re-create the shadowing settings.json (enabledPlugins),
-    reintroducing the bug the rm fixes.
-    """
-    source = ADDONS_CONTAINERFILE.read_text()
-    assert "plugin disable --all" not in source
+def test_containerfiles_do_not_bake_superpowers():
+    """Neither Containerfile nor Containerfile.addons bakes superpowers or plugins."""
+    for path in (CONTAINERFILE, ADDONS_CONTAINERFILE):
+        lower = path.read_text(encoding="utf-8").lower()
+        assert "superpowers" not in lower, f"{path.name} must not bake superpowers"
+        assert "claude plugin" not in lower, f"{path.name} must not invoke claude plugin"
 
 
 # ── masterplan-enable.sh (shared provisioning script) ──────────────────
@@ -708,8 +695,13 @@ def test_enable_forced_provisions_and_persists_env(tmp_path):
     assert bundle.endswith("/runs/default/masterplan")
     assert "/git.example.com/group/proj/" in bundle
     joined = "\n".join(calls)
+    assert "plugin marketplace add https://github.com/anthropics/claude-plugins-official" in joined
+    assert "plugin install superpowers@claude-plugins-official" in joined
     assert "plugin install masterplan@rasatpetabit-masterplan" in joined
     assert "plugin enable masterplan" in joined
+    assert calls.index("plugin install superpowers@claude-plugins-official") < calls.index(
+        "plugin install masterplan@rasatpetabit-masterplan"
+    )
     dropin = tmp_path / ".bashrc.d" / "masterplan-env.sh"
     assert dropin.exists()
     assert f'export MASTERPLAN_RUNS_DIR="{bundle}"' in dropin.read_text()

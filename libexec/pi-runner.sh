@@ -62,6 +62,8 @@ EXTRA_ARGS=""
 # script (harness_exec), and the extension does nothing when it names none
 # (docs/SESSION-ACTIVITY.md).
 EXTRA_ARGS="$EXTRA_ARGS -e $(dirname "$0")/pi-activity.js"
+# Standing orders after a compaction (issue 818); does nothing outside a Ratchet.
+EXTRA_ARGS="$EXTRA_ARGS -e $(dirname "$0")/pi-standing-orders.js"
 
 # LMER_LLM_NAME → pi --model (accepts a pattern, an id, or provider/id, with
 # an optional :thinking suffix; passed verbatim, pi validates)

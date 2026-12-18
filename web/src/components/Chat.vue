@@ -296,18 +296,10 @@ let attachmentId = 0
 const picker = ref(null)
 const dragging = ref(false)
 
-// What the OS file dialog is *hinted* with, and deliberately the widest set lmer
-// can ever accept rather than this host's configured list. A superset can only
-// offer a file the daemon then refuses — with a sentence naming what it takes,
-// which is shown in this pane — while a client-side copy of the allowlist that
-// drifted narrow would *hide* an allowed file from the picker, on a phone, with
-// nothing to explain why. The daemon is the only place the policy lives
-// (lmer_platform.uploads.KNOWN_TYPES); this is a hint, and
-// tests/test_platform_web_uploads.py pins it as a superset of that table.
-const ACCEPT = [
-  'image/png', 'image/jpeg', 'image/gif', 'image/webp',
-  'application/pdf', 'text/plain',
-].join(',')
+// The OS file dialog offers every file: by default the daemon takes any type
+// (issue 737), and a host narrowed to fewer refuses with a sentence naming what it
+// takes, shown in this pane. A client-side copy of that list would drift and
+// hide an allowed file from the picker, on a phone, with nothing to explain why.
 
 // A bound rather than a policy: a folder dropped by accident is hundreds of
 // files, and uploading them one request at a time is not what the operator meant.
@@ -1966,7 +1958,6 @@ defineExpose({ total: shown, canLoadEarlier, loadEarlier, composerOpen: computed
             ref="picker"
             type="file"
             multiple
-            :accept="ACCEPT"
             class="d-none"
             aria-hidden="true"
             tabindex="-1"

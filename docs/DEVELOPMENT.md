@@ -66,6 +66,70 @@ model and error paths are in [RELEASE-FLOW.md](./RELEASE-FLOW.md). The
 one-time repository and PyPI setup is in
 [RELEASE-PROD-SETUP.md](./RELEASE-PROD-SETUP.md).
 
+### The control UI in release distributions
+
+Release wheels and sdists carry the platform's built web UI, so a PyPI install
+runs the platform with no clone and no Node (issue 798). Three pieces, all run
+by CI (GitLab `build-package`, the GitHub release workflow's `build` job):
+
+- `uv run --frozen --no-dev python ci/build_ui_bundle.py`, before `uv build`.
+  It fetches the same checksum-pinned Node as `lmer platform setup-ui` into a
+  temporary directory, builds a temporary copy of `web/`, and installs the
+  result into `ui-bundle/` (git- and docker-ignored) with a stamp,
+  `lmer-ui-bundle.json`, holding the project version, the bundle digest and
+  the digest of the `web/` sources it was built from (everything but
+  `node_modules/`, `dist/` and the test suite's `.test-deps.lock`). npm and
+  vite see only an allow-listed environment (PATH, HOME, proxy and CA
+  variables) with `NODE_ENV=production`, so the caller's environment cannot
+  change the bytes. It needs nodejs.org and the npm registry reachable. It never
+  touches `~/.lmer`, `web/node_modules` or `web/dist`.
+- `setup.py` packages `ui-bundle/` into the wheel as `lmer_resources/ui/`
+  only when the stamp is for the version being built, the files match the
+  stamp's digest, and, where `web/` is present, the stamp's sources digest
+  is this tree's `web/`. It clears the build directory's previous copy first,
+  so a reused `build/lib` cannot keep an old UI. The sdist command applies
+  the same check and leaves a refused bundle out; `MANIFEST.in` grafts an
+  accepted one in, so a wheel built from the sdist (which has no `web/`)
+  needs no Node. A checkout, editable or developer install therefore never
+  carries a UI that was not built from exactly its own tree, and with none it
+  uses `setup-ui` as before.
+- `python ci/check_dist_ui.py dist/`, after `uv build`, fails when the wheel
+  or the sdist lacks the UI, its licence notice or a stamp matching its
+  version and digest, or when the two carry different UIs. `--expect
+  <digest>` also fails on any other digest. It prints the digest; the release
+  run compares it with the UI it leak-scanned
+  ([RELEASE-FLOW.md](./RELEASE-FLOW.md) leg 2, steps 3a and 6a).
+  `python ci/build_ui_bundle.py --print-digest <dir>` prints a bundle's
+  digest without building.
+
+Running the first and then `uv build` on an unchanged tree gives the wheel CI
+would publish; two builds of one tree give the same digest. Change or pull
+`web/` after that and the bundle is refused until you run the build again.
+
+**Licences.** `web/bundled-packages.js`, a vite plugin that does nothing
+unless `LMER_UI_PACKAGES_OUT` names a file, records which npm packages end up
+in the bundle. The build writes `THIRD-PARTY-LICENSES.txt` into the bundle
+from that list: per package its version, the licence it is used under, its
+source repository and its own licence and NOTICE files. Helpers the build
+tools inject (vite's preload helper and modulepreload polyfill, the commonjs
+helpers vite bundles, plugin-vue's export helper) are credited to vite and
+`@vitejs/plugin-vue`. It fails on a package whose licence is not in
+`ci/ui-licence-allowlist.json`, that ships no licence file (a NOTICE is
+copied but does not count; a licence or NOTICE file named like code, `.js`,
+`.mjs`, `.cjs` or `.wasm`, is not read), on an injected module it cannot
+credit, on any web worker (a `?worker`, `?sharedworker` or `?worker_file`
+import, inline or not: vite bundles workers in a build the hook does not run
+in), and on emitted code it did not see as a chunk. That file holds the
+accepted licences; the elections for dual-licensed packages (dompurify as
+Apache-2.0; elkjs as EPL-2.0 with its upstream tags as the source and the
+copyright lines minification strips); and overrides for a package that
+declares no licence. Elections and overrides are keyed by name and version,
+and an election names the expression it was made for, so a bump, or another
+package declaring the same expression, fails until it is looked at. A web dependency that brings in
+anything else is a reviewed change to that file. The package's own licence
+metadata stays Apache-2.0: it describes lmer's code, and the notice ships
+inside the package.
+
 ## Structured records: stdlib dataclasses; pydantic only at the FastAPI wire boundary
 
 **Decision (2026-07-15):** internal structured records use stdlib

@@ -392,7 +392,7 @@ __all__ = [
     "RESPAWN_BACKOFF_CAP_SECONDS", "MAX_RESPAWN_ATTEMPTS", "SETTLED_SECONDS",
     "state_path", "env_file_path", "taskdef_dir", "read_state", "status",
     "start", "stop", "rotate", "ensure_running", "set_handoff",
-    "set_instructions", "notify", "take_pending", "mark_nudged",
+    "set_instructions", "replace_instructions", "notify", "take_pending", "mark_nudged",
     "clamp_future_nudged_at",
     "register_supervisor", "resume_supervision",
 ]
@@ -2689,6 +2689,13 @@ def set_instructions(text: str) -> AssistantState:
     doing what it was told to stop. Removing the last rule is done by writing a
     document that says so.
     """
+    return replace_instructions(text)[1]
+
+
+@serialized
+def replace_instructions(text: str) -> tuple:
+    """:func:`set_instructions`, also returning the document it replaced, read under the
+    same lock: issue 818 compares the two to decide whether anything changed."""
     document = _scrubbed_text(
         text, field="instructions", limit=MAX_INSTRUCTIONS_CHARS
     )
@@ -2697,7 +2704,7 @@ def set_instructions(text: str) -> AssistantState:
         _write_state(replace(
             state, instructions=document, instructions_at=utc_now_iso()
         ))
-        return read_state()
+        return state.instructions, read_state()
 
 
 @serialized

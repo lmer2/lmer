@@ -74,11 +74,15 @@ def test_setup_build_py_copies_resources_and_preserves_permissions(tmp_path, mon
 
     fake_build_py_mod.build_py = _FakeBuildPy
     fake_command.build_py = fake_build_py_mod
+    fake_sdist_mod = types.ModuleType("setuptools.command.sdist")
+    fake_sdist_mod.sdist = type("_FakeSdist", (), {})
+    fake_command.sdist = fake_sdist_mod
     fake_setuptools.command = fake_command
 
     monkeypatch.setitem(sys.modules, "setuptools", fake_setuptools)
     monkeypatch.setitem(sys.modules, "setuptools.command", fake_command)
     monkeypatch.setitem(sys.modules, "setuptools.command.build_py", fake_build_py_mod)
+    monkeypatch.setitem(sys.modules, "setuptools.command.sdist", fake_sdist_mod)
 
     spec = importlib.util.spec_from_file_location("lmer_setup_test", REPO_ROOT / "setup.py")
     assert spec is not None and spec.loader is not None

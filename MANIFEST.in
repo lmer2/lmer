@@ -11,7 +11,9 @@ recursive-include agent-files *
 recursive-include hooks *
 recursive-include libexec *
 recursive-include lmer-docs *
+graft ui-bundle
 global-exclude __pycache__ *.pyc *.pyo .DS_Store
 prune .venv
 prune container-home
 prune work
+include ci/check_dist_ui.py

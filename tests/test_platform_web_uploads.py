@@ -188,19 +188,15 @@ def test_a_dropped_folder_cannot_become_a_hundred_uploads():
 
 # --- what the picker offers ---------------------------------------------------
 
-def test_the_accept_hint_covers_every_type_the_daemon_can_take():
-    """A hint, and a superset: narrower and an allowed file is missing from the
-    picker on a phone, with nothing to explain why."""
+def test_the_picker_offers_every_file():
+    """The daemon takes any type by default (#737) and a narrowed host refuses
+    with a sentence; an ``accept`` filter here would hide an allowed file from
+    the picker on a phone, with nothing to explain why."""
     source = _chat_source()
-    declaration = source[source.index("const ACCEPT = ["):]
-    declaration = declaration[:declaration.index("].join")]
-    for kind in uploads.KNOWN_TYPES.values():
-        # The charset the text type carries is a response header's business, not
-        # an accept token's.
-        media_type = kind.content_type.split(";")[0]
-        assert media_type in declaration, (
-            f"{kind.name} is accepted by the daemon and hidden by the picker"
-        )
+    picker = source[source.index('ref="picker"'):]
+    picker = picker[:picker.index(">")]
+    assert "accept" not in picker
+    assert "const ACCEPT" not in source
 
 
 def test_the_client_holds_no_second_copy_of_the_policy():

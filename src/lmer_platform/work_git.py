@@ -188,6 +188,17 @@ class _Service:
             if len(self.stderr) < 4096:
                 self.stderr += chunk
 
+    def kill_group(self) -> None:
+        """Kill every process in the service's process group.
+
+        Called only while the service's leader is unreaped, so its pid, the
+        group id, cannot have been reused.
+        """
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
     def end(self) -> None:
         """End the connection and every process of the service.
 
@@ -199,10 +210,7 @@ class _Service:
             self.conn.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        try:
-            os.killpg(self.proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        self.kill_group()
 
 
 class WorkGitServer:
@@ -320,8 +328,9 @@ class WorkGitServer:
             worker.start()
 
     def _serve(self, conn: socket.socket) -> None:
+        started = [False]
         try:
-            with conn:
+            try:
                 header = _read_header(conn)
                 with self._lock:
                     self._unserved.discard(conn)
@@ -331,17 +340,30 @@ class WorkGitServer:
                     _refuse(conn, BAD_HEADER_MESSAGE)
                     return
                 conn.settimeout(None)
-                self._run(service, conn)
-        except Exception:
-            logger.exception("platform_work_git_connection_failed")
+                self._run(service, conn, started)
+            except Exception:
+                logger.exception("platform_work_git_connection_failed")
+            finally:
+                # Release the slot while the connection is still open, after _run
+                # has ended and reaped the service's process group: the client
+                # only sees EOF once its slot is already free, so sequential
+                # operations cannot pile up past MAX_CONNECTIONS.
+                self._slots.release()
+                with self._lock:
+                    self._unserved.discard(conn)
+                    self._workers.discard(threading.current_thread())
         finally:
-            # Only now: _run returns once the service's processes are gone.
-            self._slots.release()
-            with self._lock:
-                self._unserved.discard(conn)
-                self._workers.discard(threading.current_thread())
+            if started[0]:
+                # Reaches any detached process that still holds a dup of the
+                # socket (e.g. a hook's setsid job) so the client gets EOF,
+                # strictly after the slot is released above.
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            conn.close()
 
-    def _run(self, service_name: str, conn: socket.socket) -> None:
+    def _run(self, service_name: str, conn: socket.socket, started: Optional[list] = None) -> None:
         with self._lock:
             if self._stopping:
                 return
@@ -363,6 +385,8 @@ class WorkGitServer:
                 proc = None
                 failure = exc
             else:
+                if started is not None:
+                    started[0] = True
                 service = _Service(proc, conn)
                 self._services[proc.pid] = service
         if proc is None:
@@ -371,6 +395,7 @@ class WorkGitServer:
             return
         deadline = time.monotonic() + CONNECTION_MAX_SECONDS
         timed_out = False
+        exited = False
         try:
             while not _exited(proc.pid):
                 if time.monotonic() >= deadline:
@@ -381,14 +406,21 @@ class WorkGitServer:
                     break
                 service.read_stderr()
                 time.sleep(_EXIT_POLL_SECONDS)
+            else:
+                exited = True
         finally:
-            # Also on a clean exit: a process the service left behind would
-            # keep the session's connection after its slot is freed.
-            service.end()
+            if exited:
+                service.kill_group()
+            else:
+                # On timeout or unexpected error, shut down the socket at once
+                # so processes blocked reading from conn unwind immediately.
+                service.end()
             gone_by = time.monotonic() + GROUP_EXIT_SECONDS
-            while _group_running(proc.pid) and time.monotonic() < gone_by:
+            lingering = _group_running(proc.pid)
+            while lingering and time.monotonic() < gone_by:
                 time.sleep(_EXIT_POLL_SECONDS)
-            if _group_running(proc.pid):
+                lingering = _group_running(proc.pid)
+            if lingering:
                 logger.warning("platform_work_git_group_lingering service=%s pgid=%d", service_name, proc.pid)
             # Waited for outside the lock, as a leader stuck past SIGKILL would
             # otherwise hold stop(), every new service and the accept loop; it

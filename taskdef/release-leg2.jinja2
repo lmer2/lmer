@@ -151,6 +151,61 @@ converges.
       `work commit`, end the session. Nothing is rewritten without the
       operator's decision.
 
+#### The UI bundle the wheel carries — receipt `ui-bundle-scan`
+
+A repository whose release build runs `ci/build_ui_bundle.py` (lmer's
+control UI, docs/RELEASE-FLOW.md leg 2 step 3a) publishes files in its wheel
+that are never in git, so the scan above did not see them. Scan them here,
+before anything is pushed.
+
+- [ ] `git cat-file -e <merge-sha>:ci/build_ui_bundle.py` fails → `work
+      log` that there is no UI bundle to scan; skip this and the digest
+      check in step 5. Nothing else skips it: the wheel goes to public PyPI
+      whatever `leak_scan.public_mirror` says.
+- [ ] Build it at the merge SHA in a throwaway worktree:
+      `git worktree add --detach <scratch dir>/ui-src <merge-sha>`, then in
+      that worktree
+      `work verify ui-bundle-build -- uv run --frozen --no-dev python ci/build_ui_bundle.py --out <scratch dir>/ui-bundle`.
+      It prints the bundle digest; record it:
+      `work log "UI bundle digest at <merge-sha>: <digest>"`.
+- [ ] Scan every file in it. A PNG is skipped only when it is byte-identical
+      to the same path under `web/public` at the merge SHA, which the scan
+      above covered. Write this script to `<scratch dir>/scan-ui-bundle.sh`,
+      filling in the four values:
+
+      ```bash
+      bundle='<scratch dir>/ui-bundle'
+      public='<scratch dir>/ui-src/web/public'
+      out='<scratch dir>/ui-scan'
+      config='<resolved task.yaml>'
+      [[ -d $bundle ]] || { echo "no bundle at $bundle" >&2; exit 1; }
+      rc=0 scanned=0 skipped=0
+      while IFS= read -r -d '' f; do
+        rel=${f#"$bundle"/}
+        if [[ $rel == *.png ]] && python3 -c 'import sys; a, b = sys.argv[1:]; sys.exit(open(a, "rb").read() != open(b, "rb").read())' "$f" "$public/$rel" 2>/dev/null; then
+          skipped=$((skipped + 1)); continue
+        fi
+        mkdir -p "$(dirname "$out/$rel")"
+        lmer-release-guard scan-text "$f" --config "$config" --out "$out/$rel.json"
+        r=$?
+        scanned=$((scanned + 1))
+        if ((r == 1)); then rc=1; elif ((r != 0 && rc == 0)); then rc=$r; fi
+      done < <(find "$bundle" -type f -print0)
+      echo "scanned $scanned files, skipped $skipped PNGs identical to web/public"
+      exit $rc
+      ```
+
+      Then `work verify ui-bundle-scan -- bash '<scratch dir>/scan-ui-bundle.sh'`.
+      Exit codes and triage are those of the scan above: exit 1 is a hard
+      stop (any file the scanner could not scan makes it 1), exit 2 a
+      finding, and every hit in the result files under `<scratch
+      dir>/ui-scan/` (named by the file's path in the bundle) is cleared or
+      is a finding. The licence notice carries authors' names; clear them
+      against the exceptions file like any other identity. Add a "UI bundle
+      at `<merge-sha>`" section to `leak-scan.md` and persist it again.
+- [ ] Any finding → STOP exactly as above, before anything is pushed.
+- [ ] `git worktree remove --force <scratch dir>/ui-src`.
+
 ### Step 2b — `leg2-ci-candidate` — GitHub CI on the exact merge SHA
 
 **No tag, local or remote, until GitHub CI has passed on exactly the
@@ -399,10 +454,55 @@ by workflow and head SHA — the recorded SHA, never "the latest run":
 - [ ] Already green for that SHA → skip the poll; make sure the receipts
       below exist (their URLs must name the run that actually uploaded) and
       move on.
-- [ ] Otherwise poll the run to completion:
+- [ ] Step 2a recorded no UI bundle digest → poll the run to completion:
       `( export GH_TOKEN="${LMER_RELEASE_GITHUB_TOKEN}"; export GH_REPO="<release.github_target>"; export GH_PROMPT_DISABLED=1; gh run watch <run-id> )`,
       or a loop on
       `( export GH_TOKEN="${LMER_RELEASE_GITHUB_TOKEN}"; export GH_REPO="<release.github_target>"; export GH_PROMPT_DISABLED=1; gh run view <run-id> )`.
+      The operator approves the `pypi` environment in GitHub as before.
+- [ ] Step 2a recorded a UI bundle digest → the check below must run
+      before the upload, so do NOT watch the run to completion yet. Poll
+      `( export GH_TOKEN="${LMER_RELEASE_GITHUB_TOKEN}"; export GH_REPO="<release.github_target>"; export GH_PROMPT_DISABLED=1; gh run view <run-id> --json status,jobs )`
+      until the **Publish to PyPI** job is `waiting` (for the `pypi`
+      environment's reviewer). If the run has concluded instead, it did not
+      wait: take the already-green or red path in this step, and say in
+      the run log and to the operator that the digest check could not run
+      before the upload. The one exception is a re-dispatch that did not
+      re-run **Publish to PyPI** (only `github-release` failed): that job
+      ran on an earlier attempt, after this check passed and the operator
+      approved, so it never waits again. Take the green or red path with
+      no new check or ask, and do not report the check as not run.
+- [ ] While it waits, check that the wheel about to be published carries
+      the UI step 2a scanned:
+      `( export GH_TOKEN="${LMER_RELEASE_GITHUB_TOKEN}"; export GH_REPO="<release.github_target>"; export GH_PROMPT_DISABLED=1; gh run download <run-id> --name dist --dir <scratch dir>/published-dist )`,
+      `git show <merge-sha>:ci/check_dist_ui.py > <scratch dir>/check_dist_ui.py`,
+      then
+      `work verify ui-bundle-digest -- python3 '<scratch dir>/check_dist_ui.py' '<scratch dir>/published-dist' --expect <recorded digest>`.
+      Mismatch → unzip the wheel's `lmer_resources/ui/` into
+      `<scratch dir>/published-ui` and scan it as step 2a does.
+- [ ] Then ask the operator to approve the environment, with the result:
+      `lmer-signal ask --operator-only` with the Actions run URL, the
+      recorded digest and the wheel's, and either "the UI being published
+      is the one scanned in step 2a" or, on a mismatch, that scan's result.
+      Whether to publish is the operator's call. Never approve the
+      environment yourself. Record the question and wait for the answer;
+      the operator approves `pypi` in GitHub only after this message.
+- [ ] The answer is not to publish (or the operator rejects the `pypi`
+      deployment in GitHub, which turns **Publish to PyPI** red) → STOP:
+      `work log` the answer with the run URL and both digests, then end
+      the release with
+      `work release abort --reason "declined: the operator chose not to publish <version> to PyPI (<Actions run URL>)"`,
+      report it, and end the session. The abort is what makes the decline
+      hold: it marks this release run terminal, so this launch's scheduled
+      follow-up resolves the finished run and `work release claim` refuses
+      it, and nothing asks again or re-runs the publish. A new release
+      launch started later rolls the aborted run aside, seeds a fresh one,
+      reuses the bumped version and reaches the same publish: that is a
+      deliberate new attempt, the operator's to start. This is never the
+      re-dispatch path below: do not re-run, approve or reject anything.
+      The tag and GitHub `main` stay as they are; what happens to the
+      release is the operator's call.
+- [ ] Otherwise, once the operator has approved, poll the run to completion:
+      `( export GH_TOKEN="${LMER_RELEASE_GITHUB_TOKEN}"; export GH_REPO="<release.github_target>"; export GH_PROMPT_DISABLED=1; gh run watch <run-id> )`.
 - [ ] Green → PyPI has the version (with attestations) and the GitHub
       Release exists. Record which run actually published:
       `work release record receipt actions-run --url <Actions run URL>`
@@ -411,8 +511,22 @@ by workflow and head SHA — the recorded SHA, never "the latest run":
       UPLOADED, not merely the last green one — a failed-jobs-only re-run
       leaves `publish-pypi` untouched, so a later green run may have
       uploaded nothing.
-- [ ] Red, with refs current → re-dispatch the FAILED JOBS ONLY via the
-      API, keyed on the recorded SHA:
+- [ ] Red at **Publish to PyPI** → before anything else, read whether the
+      operator rejected the deployment, which watching or viewing the run
+      shows as an ordinary failure:
+      `( export GH_TOKEN="${LMER_RELEASE_GITHUB_TOKEN}"; export GH_REPO="<release.github_target>"; export GH_PROMPT_DISABLED=1; gh api 'repos/{owner}/{repo}/actions/runs/<run-id>/approvals' --jq '[.[] | select(.state == "rejected")] | length' )`.
+      Decide on the call's exit status and output together:
+      - it succeeded and printed a number above `0` → the decline STOP
+        above, never a re-dispatch;
+      - it succeeded and printed `0` → not a rejection; go on below;
+      - anything else (a non-zero exit, empty or non-numeric output: a
+        network error, a 5xx, a rate limit) → the approvals are unknown,
+        which is neither a decline nor a failed job: the fail-loudly path
+        below, with "could not read the approvals" in the detail. Never
+        `work release abort` and never a re-dispatch on a read that failed.
+- [ ] Red, with refs current (and not a publish the operator declined or
+      rejected: that is the STOP above) → re-dispatch the FAILED JOBS ONLY
+      via the API, keyed on the recorded SHA:
       `( export GH_TOKEN="${LMER_RELEASE_GITHUB_TOKEN}"; export GH_REPO="<release.github_target>"; export GH_PROMPT_DISABLED=1; gh run rerun <run-id> --failed )`.
       The `--failed` is not optional. `release.yml` sets no
       `skip-existing`, so re-running a `publish-pypi` that already
@@ -425,8 +539,13 @@ by workflow and head SHA — the recorded SHA, never "the latest run":
       original run's `dist` artifact (which is why that job's download
       step passes `github-token` and `run-id`). NEVER re-tag to
       retrigger — the tag is immutable: never deleted, never re-pointed,
-      never re-signed. Then poll again. A run that cannot be re-run is the
-      fail-loudly path below.
+      never re-signed. Then poll again from the start of this step. With a
+      step 2a digest and a re-run that includes **Publish to PyPI**, that
+      means: wait until it is `waiting` again, remove
+      `<scratch dir>/published-dist`, download the new attempt's `dist`,
+      check it against the step 2a digest, and ask the operator again. The
+      earlier answer approved the earlier attempt's `dist` only. A run that
+      cannot be re-run is the fail-loudly path below.
 - [ ] Red at **Publish to PyPI**, with PyPI reporting the version already
       exists → this is NOT an agent decision, and re-running cannot clear
       it. PyPI's refusal to accept a version it already holds IS the
@@ -542,6 +661,7 @@ target to the recorded merge SHA before acting:
 | GitHub `main` already at the merge SHA | Skip the push; ensure the receipt exists |
 | GitHub tag ref already at the merge SHA | Skip the push; ensure the receipt exists |
 | Actions run green for the recorded SHA | Skip the poll; receipts must name the run that uploaded |
+| Actions run red at Publish to PyPI with a rejected deployment (the run's approvals endpoint) | The decline STOP: `work release abort` — never a re-dispatch |
 | Actions run red, refs current | Re-dispatch the FAILED JOBS ONLY via the API (`gh run rerun <run-id> --failed`), keyed on the recorded SHA — never re-tag, never a full re-run |
 | GitLab tag already at the merge SHA | Skip the push; ensure the receipt exists |
 | GitLab tag pushed, no `dep-refresh` receipt | Run step 7 — it is idempotent: an existing open `dep-refresh-<X.Y.Z>` MR is ADOPTED (record its URL as the receipt), never a second one |

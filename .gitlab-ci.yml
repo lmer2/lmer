@@ -366,6 +366,9 @@ build-package:
   before_script:
     - pip install uv
   script:
+    # The control UI the wheel carries (issue 798): pinned Node from nodejs.org,
+    # pinned deps from the npm registry, so this job needs both reachable.
+    - uv run --frozen --no-dev python ci/build_ui_bundle.py
     - uv build
     - ls -la dist/
     # Pre-tag home for the build-constraint gate. The release workflow runs
@@ -378,6 +381,7 @@ build-package:
     # to fetch the publish action's pinned requirements, which would make every
     # MR pipeline depend on GitHub being reachable).
     - python ci/check_build_constraint.py
+    - python ci/check_dist_ui.py dist/
   artifacts:
     paths:
       - dist/*.whl
@@ -426,10 +430,10 @@ build-core-container:
 
 # GitLab Container Registry stores project artifacts under ${CI_REGISTRY_IMAGE}/...
 # (unlike GHCR's sibling `lmer-addon-platform` repository, which mirrors the runtime's
-# default registry_addon_image() naming alongside `service`). This job validates
-# the `platform` addon build in CI and publishes to `${CI_REGISTRY_IMAGE}/addons/platform`;
-# pulling from GitLab requires `LMER_ADDON_REGISTRY=${CI_REGISTRY_IMAGE}/addons` (with
-# `service` built locally or pulled from GHCR), while GHCR serves default installs.
+# default registry_addon_image() naming). This job validates the `platform` addon
+# build in CI and publishes to `${CI_REGISTRY_IMAGE}/addons/platform`; floating addons
+# (`service`, `claude`, `node`, etc.) come from `ghcr.io/lmer2/addons/<name>:latest`
+# while `platform` comes from `${CI_REGISTRY_IMAGE}/addons/platform` on next-release.
 build-platform-addon:
   extends: .build-platform-addon
   stage: build

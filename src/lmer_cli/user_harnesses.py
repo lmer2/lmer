@@ -51,6 +51,7 @@ from typing import Dict, Optional, Tuple
 
 from .harness import (
     HARNESSES,
+    SEND_NOW_BASES,
     CredentialMount,
     ExecProfile,
     GENERIC_START_COMMAND,
@@ -120,6 +121,7 @@ _KNOWN_KEYS = frozenset(
         "model_hints",
         "extra_env",
         "session_dir",
+        "send_now",
     }
 )
 
@@ -339,6 +341,21 @@ def _parse_session_dir(raw, name: str) -> Optional[str]:
     return raw
 
 
+def _parse_send_now(raw, name: str) -> Optional[str]:
+    """The optional ``send_now``: a built-in harness whose send-now profile this
+    one uses (issue #783, docs/SEND-NOW.md). A bad value is warned about and
+    ignored, so the harness still loads, without send-now."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw not in SEND_NOW_BASES:
+        _warn(
+            f"User harness {name!r}: send_now must name a built-in harness with a "
+            f"send-now key ({', '.join(SEND_NOW_BASES)}) — ignored"
+        )
+        return None
+    return raw
+
+
 def _parse_manifest(name: str, harness_dir: Path, manifest: dict) -> Optional[Harness]:
     """Build a :class:`Harness` from one validated manifest, or ``None``."""
     schema = manifest.get("schema")
@@ -423,6 +440,7 @@ def _parse_manifest(name: str, harness_dir: Path, manifest: dict) -> Optional[Ha
         session_dir=_parse_session_dir(manifest.get("session_dir"), name),
         source_dir=str(harness_dir),
         model_hints=hints,
+        send_now=_parse_send_now(manifest.get("send_now"), name),
     )
 
 

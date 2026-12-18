@@ -24,7 +24,12 @@ import json
 import subprocess
 from typing import Mapping, Optional, Sequence
 
-from lmer_cli.addons import ADDON_REGISTRY_ENV, ADDONS, local_addon_image
+from lmer_cli.addons import (
+    ADDON_REGISTRY_ENV,
+    ADDONS,
+    DEFAULT_ADDON_REGISTRY,
+    local_addon_image,
+)
 from lmer_cli.build import DEFAULT_IMAGE, DEFAULT_REGISTRY, image_exists, next_release_sha
 
 __all__ = [
@@ -116,10 +121,11 @@ def addon_sources(
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Per-addon ``(tags, remote_refs)`` for a next-release launch.
 
-    Version-coupled addons are pinned to *sha* on the GitLab registry; floating
-    ones keep their tag and come from GHCR, because the GitLab pipeline does
-    not publish them. ``LMER_ADDON_REGISTRY``, when set, is the source for every
-    addon, as it is outside the channel.
+    Version-coupled addons (``platform``) are pinned to *sha* on the GitLab
+    registry; floating ones keep their tag and come from
+    ``ghcr.io/lmer2/addons/<name>:latest``, because the GitLab pipeline does
+    not publish them. ``LMER_ADDON_REGISTRY``, when set, overrides the source
+    for every addon, as it is outside the channel.
     """
     addon_registry = (env.get(ADDON_REGISTRY_ENV) or "").strip().rstrip("/")
     tags: dict[str, str] = {}
@@ -132,7 +138,7 @@ def addon_sources(
         elif spec.versioned:
             remote = f"{registry}/{GITLAB_ADDONS_PATH}/{name}:{tag}"
         else:
-            remote = f"{DEFAULT_REGISTRY}-addon-{name}:{tag}"
+            remote = f"{DEFAULT_ADDON_REGISTRY}/{name}:{tag}"
         tags[name] = tag
         remote_refs[name] = remote
     return tags, remote_refs

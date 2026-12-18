@@ -207,7 +207,8 @@ __all__ = [
     "session_log_path", "container_log_path", "canonical_log", "named_log", "quiet_health",
     "require_session", "session_is_live", "read_log",
     "read_log_at", "follow_log", "control_endpoint", "send_input", "apply_resize",
-    "probe_health", "read_control_output", "session_activity",
+    "probe_health", "read_control_output", "session_activity", "send_now",
+    "SendNowRefused", "SendNowUnsupported", "SEND_NOW_REFUSED",
     "session_output_state",
     "control_plane_answers", "control_plane_refused", "ACTIVITY_TIMEOUT_SECONDS",
 ]
@@ -262,6 +263,12 @@ MAX_LIVE_TICKETS = 128
 #: worker (or the event loop's thread pool) indefinitely.
 CONTROL_TIMEOUT_SECONDS = 5.0
 
+#: A send-now press waits for the screen to settle and then up to five seconds
+#: for the queued line to go (lmer_cli.send_now), so it outlasts a plain write.
+SEND_NOW_TIMEOUT_SECONDS = 15.0
+#: The code a refused send-now answers with, from the supervisor and the API.
+SEND_NOW_REFUSED = "send_now_refused"
+
 #: Budget for the idle read (:func:`session_activity`), and much shorter than
 #: :data:`CONTROL_TIMEOUT_SECONDS` because of who is waiting: this one runs while
 #: a fleet payload is being assembled — the browser's poll, ``lmer platform
@@ -307,6 +314,22 @@ class ControlUnavailable(SessionIOError):
     the scrollback is still readable, and the reason (exited, crashed, spawned
     without a control plane) tells them whether waiting or respawning is the fix.
     """
+
+    status = 409
+
+
+class SendNowRefused(SessionIOError):
+    """The session's supervisor would not press send-now; *reason* says why (#783)."""
+
+    status = 409
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class SendNowUnsupported(SessionIOError):
+    """The session's image predates send-now, or keeps no screen model to judge it by."""
 
     status = 409
 
@@ -1294,6 +1317,30 @@ def control_plane_refused(session_id: str) -> bool:
         return False
 
 
+def send_now(session_id: str) -> dict:
+    """Ask *session_id*'s supervisor to deliver its queued message now (#783).
+
+    Returns the supervisor's outcome (``pressed``, ``released``). Raises
+    :class:`SendNowRefused` with the supervisor's reason when it would not press,
+    and :class:`SendNowUnsupported` for an image that predates the route.
+    """
+    endpoint = control_endpoint(session_id)
+    reply = _post(endpoint, "/send-now", {}, timeout=SEND_NOW_TIMEOUT_SECONDS)
+    logger.info("platform_session_send_now session=%s status=%s pressed=%s",
+                session_id, reply.status, reply.payload.get("pressed"))
+    if reply.ok:
+        return reply.payload
+    if reply.status == 409 and reply.payload.get("code") == SEND_NOW_REFUSED:
+        raise SendNowRefused(str(reply.payload.get("reason") or "refused")[:_DETAIL_LIMIT])
+    if reply.status == 404:
+        raise SendNowUnsupported(
+            f"session {session_id}'s image is too old for send-now: its supervisor has no /send-now route"
+        )
+    if reply.status == 503:
+        raise SendNowUnsupported(f"session {session_id} cannot send now ({reply.detail})")
+    raise ControlPlaneError(f"session {session_id} did not take send-now ({reply.detail})")
+
+
 def session_activity(session_id: str) -> Optional[dict]:
     """How long *session_id*'s harness has been quiet, or ``None`` if unknowable.
 
@@ -1345,10 +1392,17 @@ def _activity_of(payload: Optional[dict]) -> Optional[dict]:
     if isinstance(idle, bool) or not isinstance(idle, (int, float)) or idle < 0:
         return None
     last_output_at = payload.get("last_output_at")
+    queued = payload.get("queued")
+    shells = payload.get("background_shells")
     return {
         "last_output_at": last_output_at if isinstance(last_output_at, str) else None,
         "idle_seconds": idle,
         "work": _work_of(payload.get("work")),
+        # Whether a message shows queued in the harness (#783); null where unknown.
+        "queued": queued if isinstance(queued, bool) else None,
+        # Shells the harness shows running in the background (#783): a turn that
+        # ended with one running is not finished. Null where unknown.
+        "background_shells": shells if type(shells) is int and shells >= 0 else None,
     }
 
 

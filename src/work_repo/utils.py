@@ -780,9 +780,36 @@ class WorkRepoLayout:
         return self.form == SCHEMA_FORM
 
 
+_DEFAULT_WORK_REPO_ROOT = Path("/work")
+
+
+def _discover_work_repo_root(start: Optional[Path] = None) -> Optional[Path]:
+    """Walk up from *start* (default CWD) for ``_lmer.yaml``, stopping at ``.git``."""
+    try:
+        current = (start or Path.cwd()).resolve()
+    except OSError:
+        return None
+    for candidate in (current, *current.parents):
+        manifest = candidate / MANIFEST_NAME
+        if manifest.is_file() or manifest.is_symlink():
+            return candidate
+        if (candidate / ".git").exists():
+            return None
+    return None
+
+
 def work_repo_root() -> Path:
-    """The work repo root: ``LMER_WORK_REPO_PATH``, ``/work`` when unset."""
-    return Path(os.environ.get("LMER_WORK_REPO_PATH", "/work"))
+    """The work repo root: ``LMER_WORK_REPO_PATH``, else ``/work``, else CWD ``_lmer.yaml`` discovery."""
+    configured = os.environ.get("LMER_WORK_REPO_PATH")
+    if configured:
+        return Path(configured)
+    default = _DEFAULT_WORK_REPO_ROOT
+    if default.exists():
+        return default
+    discovered = _discover_work_repo_root()
+    if discovered is not None:
+        return discovered
+    return default
 
 
 def work_repo_layout() -> WorkRepoLayout:

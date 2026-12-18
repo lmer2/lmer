@@ -1196,6 +1196,14 @@ def run_rel_path(slug: Optional[str] = None) -> Optional[str]:
     return rels[0] if rels else None
 
 
+def area_rel_name(base: Path, path: Path) -> str:
+    """*path* named relative to the run area *base* the caller already holds
+    (:func:`_area_rel_name`) — for a reader listing a run area that is not
+    this session's own (`work sessions --project`), where
+    :func:`run_area_rel_name` would resolve against the wrong area."""
+    return _area_rel_name(base, path)
+
+
 def run_area_rel_name(rdir: Path) -> Optional[str]:
     """*rdir* named the way the movers name the dir they moved: run-area
     relative (`<slug>/<sid>` in schema form, the bare dir name in a legacy
@@ -1872,6 +1880,13 @@ def list_sessions(
     (:func:`session_record.display_state`, the 14-day
     :data:`session_record.STALE_AFTER_SECONDS` window). Every row carries
     the record's `stop_reason`.
+
+    In a MIXED listing — schema-1 records left beside schema-2 ones in the
+    same run area — each readable schema-1 row also carries `state`, derived
+    by the same rule from its own `status`, `stop_reason`, `updated` and
+    sign-out, so one header can count every row in one vocabulary. Its
+    `orphaned` claim verdict is untouched and plays no part in that word. A
+    schema-1-only listing gains no `state`.
     """
     if base is None:
         base = runs_base()
@@ -1879,6 +1894,7 @@ def list_sessions(
         return []
     now = now or utc_now_iso()
     rows = []
+    schema_one: list[tuple[dict, dict, Path]] = []
     for rdir in iter_record_dirs(base):
         state = _read_sibling_state(rdir)
         is_session = rdir.parent != base
@@ -1927,7 +1943,19 @@ def list_sessions(
                     now=now,
                     seeded=row["seeded"],
                 )
+            else:
+                schema_one.append((row, state, rdir))
         rows.append(row)
+    if any("signed_out" in row for row in rows):
+        for row, state, rdir in schema_one:
+            row["state"] = display_state(
+                readable=True,
+                status=state.get("status"),
+                stop_reason=state.get("stop_reason"),
+                signed_out=signed_out(read_events(rdir, last_n=0)),
+                updated=state.get("updated"),
+                now=now,
+            )
     if any("session" in row for row in rows):
         rows.sort(key=lambda row: (str(row["slug"] or ""), sort_key(row["path"])))
     return rows

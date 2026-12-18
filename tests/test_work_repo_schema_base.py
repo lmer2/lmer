@@ -154,12 +154,60 @@ class TestLegacyByteIdentical:
         assert task_info_dir() == base / "develop" / "info"
         assert task_target_dir() == base / "develop" / "issue-353"
 
-    def test_work_repo_path_still_defaults_to_work(self, monkeypatch):
+    def test_work_repo_path_still_defaults_to_work(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
         monkeypatch.delenv("LMER_WORK_REPO_PATH", raising=False)
+        monkeypatch.setattr(utils, "_DEFAULT_WORK_REPO_ROOT", tmp_path / "absent-work")
         monkeypatch.setenv("LMER_REPO_HOST", "git.example.com")
         monkeypatch.setenv("LMER_REPO_PROJECT", "group/proj")
-        assert work_repo_root() == Path("/work")
-        assert _work_repo_base() == Path("/work/git.example.com/group/proj")
+        assert work_repo_root() == tmp_path / "absent-work"
+        assert _work_repo_base() == tmp_path / "absent-work/git.example.com/group/proj"
+
+    def test_work_repo_root_discovers_manifest_from_cwd_and_nested_subdir(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("LMER_WORK_REPO_PATH", raising=False)
+        monkeypatch.setattr(utils, "_DEFAULT_WORK_REPO_ROOT", tmp_path / "no-work")
+        repo = tmp_path / "my-work-repo"
+        sub = repo / "proj" / "_runs" / "chat"
+        sub.mkdir(parents=True)
+        (repo / "_lmer.yaml").write_text("schema: 2\nname: example\n", encoding="utf-8")
+
+        monkeypatch.chdir(repo)
+        assert work_repo_root() == repo.resolve()
+
+        monkeypatch.chdir(sub)
+        assert work_repo_root() == repo.resolve()
+
+    def test_work_repo_root_stops_at_nested_git_boundary(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("LMER_WORK_REPO_PATH", raising=False)
+        default_root = tmp_path / "no-work"
+        monkeypatch.setattr(utils, "_DEFAULT_WORK_REPO_ROOT", default_root)
+        outer = tmp_path / "outer"
+        outer.mkdir()
+        (outer / "_lmer.yaml").write_text("schema: 2\nname: example\n", encoding="utf-8")
+        nested_git = outer / "code-repo"
+        (nested_git / ".git").mkdir(parents=True)
+        inner = nested_git / "src"
+        inner.mkdir()
+
+        monkeypatch.chdir(inner)
+        assert work_repo_root() == default_root
+
+    def test_work_repo_root_prefers_env_then_default_dir_then_cwd(self, monkeypatch, tmp_path):
+        default_root = tmp_path / "container-work"
+        default_root.mkdir()
+        monkeypatch.setattr(utils, "_DEFAULT_WORK_REPO_ROOT", default_root)
+
+        cwd_repo = tmp_path / "cwd-work"
+        cwd_repo.mkdir()
+        (cwd_repo / "_lmer.yaml").write_text("schema: 2\nname: example\n", encoding="utf-8")
+        monkeypatch.chdir(cwd_repo)
+
+        monkeypatch.delenv("LMER_WORK_REPO_PATH", raising=False)
+        assert work_repo_root() == default_root
+
+        env_repo = tmp_path / "env-work"
+        monkeypatch.setenv("LMER_WORK_REPO_PATH", str(env_repo))
+        assert work_repo_root() == env_repo
 
     def test_repo_url_alone_is_still_no_run_context(self, monkeypatch, tmp_path):
         """Identity is the PATH in a legacy tree: a repo URL resolves nothing."""

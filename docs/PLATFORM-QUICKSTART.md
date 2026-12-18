@@ -10,7 +10,22 @@ minutes. The full reference for a container deploy is
 
 ## Install and first run
 
-From a checkout of this repository:
+```bash
+uv tool install lmer
+lmer platform run
+```
+
+The package from PyPI carries the web UI, built at release time from the same
+commit as the daemon, so nothing else is needed: no clone, no Node, no
+`setup-ui`. To update:
+
+```bash
+uv tool upgrade lmer
+# then restart `lmer platform run`
+```
+
+**From a checkout (development).** A checkout install carries no prebuilt UI;
+`setup-ui` builds one from `web/`:
 
 ```bash
 git pull
@@ -23,6 +38,19 @@ lmer platform run
 directory (`~/.lmer/platform/`), so `lmer platform run` afterwards works from
 any directory. Re-run it after every update — `npm run build` alone does not
 refresh what the daemon serves.
+
+**Which UI is served.** The first of these that holds an `index.html` wins,
+and the daemon's startup line names it (`Control UI: <dir> (from <source>)`):
+
+1. `LMER_PLATFORM_UI_DIST`, an explicit directory (the platform container
+   image sets it) — source `environment`;
+2. the UI inside the installed package — source `package`;
+3. `~/.lmer/platform/ui`, from `setup-ui` — source `setup-ui`;
+4. `web/dist` in a checkout — source `checkout`.
+
+So after `uv tool upgrade lmer`, a UI an earlier `setup-ui` left in the state
+directory is not served in place of the new one. On an install that carries
+its own UI, `setup-ui` builds nothing and says so.
 
 **Restart the daemon after an update, too.** The daemon reads the UI bundle from
 disk on every page load, but its routes are fixed when it starts. A daemon left
@@ -214,7 +242,8 @@ consult relevant prior exchanges when context is missing.
   remains available across rotations, reloads, and daemon restarts.
   The drawer's one compact toolbar, on a neutral surface a shade darker than the
   pane, holds the Slack and matrix icons, restart, stop, project settings,
-  standing orders (opens project settings with **Standing instructions**
+  standing orders (a menu of [temporary standing orders](#temporary-standing-orders),
+  whose last entry opens project settings with **Standing instructions**
   expanded), the count of loaded messages, earlier messages, and close. Hover, tap
   or focus the robot icon for the incarnation's generation and how long ago it
   started; a tap elsewhere puts it away. The
@@ -1069,6 +1098,125 @@ reason is one line of at most 500 characters, and a reason holding a character
 that does not print (a control, a format character such as a bidi override, a
 lone surrogate) is refused, the same rule as a private send's purpose.
 
+### Sending one message to every Ratchet
+
+The app bar's message button, beside the rotate button (issue 782), sends one
+message to every running project assistant. On a phone it is **Send a message
+to every Ratchet** under Platform settings, in the Assistants section.
+
+The dialog lists every project. Each project whose Ratchet is running has a
+checkbox, ticked by default; a project whose Ratchet is not running (stopped,
+starting, rotating, failed) is listed as not running and is skipped. Nothing is
+queued for later and nothing is stored as a standing order. After sending, the
+dialog shows each project as delivered, not selected, not running, not reached
+(the session has no message bus), not sent (nothing can be on its bus: the bus
+refused it, or the session could not be reached at all) or may not have arrived
+(the request went out and the answer was not a clean refusal, so the record may
+be stored: check that project's chat before sending again). Replies come back in
+each project's own chat. The text clears once the receipts are back, and the
+dialog keeps no text, selection or receipts after it closes. A message over the
+limit is refused rather than cut; the limit is the bus's own rule, counted in
+characters after the bus trims the text and writes control characters out.
+
+Each Ratchet receives the text exactly as if you had typed it into that
+project's chat: the same record, tag (`[platform · operator]`) and authority,
+shown in that project's chat history and mirrored to its connected Slack and
+Matrix threads like any typed message. It is not a peer message and carries no
+broadcast marker.
+
+`POST /api/assistant/broadcast {text, workspace_ids}` posts it; `GET` on the
+same path lists who it would reach and the text limit (the bus's 16384
+characters for a message). `workspace_ids` is required and names the ticked projects
+(`""` is the single assistant when projects are off); an empty or missing list
+is a 400, so a client that loses its list sends nothing rather than everything. The body sets the
+text and the selection only: channel, author and credential come from the
+caller. Both routes are for the operator in person — an assistant or connector
+credential gets a 403, and so does an operator-credential call that names
+another principal with `X-Lmer-Principal` (the Matrix bridge acting for a
+sender). That header is identification, not a boundary: the shared secret is
+the credential. One `assistant_broadcast_sent` event records each project's outcome
+and the text's length, never the text.
+
+### Temporary standing orders
+
+Rules with an end, such as "until the weekly limit resets, dev runs use astra", sit beside the permanent standing orders as short, titled **temporary orders** (issue #448). Each Ratchet reads the orders in force right after its permanent document. They never count against that document's 4000 characters. While in force, a temporary order overrides any permanent order it contradicts; when it ends, the permanent order applies again.
+
+After upgrading to a version with temporary orders, rotate running Ratchets (`POST /api/assistant/rotate-all`): a running Ratchet picks up the instructions for them only at its next start.
+
+- **In the pane.** The standing-orders button in Ratchet's toolbar carries an orange badge with the number of orders in force; with none in force it looks as it always did. The button opens a menu with:
+  - one line per order, with its end date, and **all projects** for a host-wide order;
+  - an **Inactive** group;
+  - **+ Add temporary order**;
+  - **Permanent standing orders…**, which opens project settings.
+
+  Each order's line opens **View**, **Edit** (**Reactivate** when inactive), **Sync to all Ratchets** and **Delete**.
+- **In chat.** Tell Ratchet the rule. It confirms a title and the wording with you in one line, then stores it. Ratchet stores an order only on the operator's word, never on a request from someone else in a thread. A change Ratchet makes shows in its pane as an *lmer platform* line. A change you make reaches Ratchet as a `standing_orders_changed` digest.
+- **All projects.** A host-wide order is one record. To make one, switch **All projects** on in the dialog, or use **Sync to all Ratchets** on a project order to move it there.
+  - Editing or deleting it from any project changes it everywhere.
+  - It records who set it and who last changed it, and for a Ratchet, from which project. View, `lmer-ctl orders list` and each Ratchet's `temporary_text` show it.
+  - Every running Ratchet gets a digest.
+  - A stopped Ratchet, or a project created later, reads the current list at its next start.
+- **End dates.** End dates are optional. A bare date means the end of that day, UTC. Past it, the order is **inactive**:
+  - it stays stored and listed, but is no longer served to any Ratchet;
+  - each running Ratchet it applied to gets one digest saying so.
+
+  To reactivate it, give it a new date, or none. Nothing is ever deleted automatically.
+- **Limits.** Titles are 1–80 characters and text 1–1000, with at most 20 orders per project and 20 for all projects. A refusal names the field.
+- **Conflicts.** Every edit and delete names the `version` it read. A stale version is refused with 409, so two writers never silently overwrite each other. The edit dialog then offers a reload; Sync and Delete ask you to open the menu again. An edit that changes no value is refused with 400.
+
+Routes (each is scoped to a project, like the rest of `/api/assistant/*`):
+
+| Route | Does |
+|---|---|
+| `GET /api/assistant/instructions` | also answers `temporary` (orders in force) and `temporary_text` (the block Ratchet reads: a heading, then per order a `### "title"  (platform note)` line and its text with every line quoted by `> `) |
+| `GET /api/assistant/instructions/temporary` | every order visible here, each with `active` |
+| `POST /api/assistant/instructions/temporary` | `{title, text, expires_at?, scope?}`, where `scope` is `project` or `all` |
+| `PATCH /api/assistant/instructions/temporary/{id}` | `{version, title?, text?, expires_at?, scope?}` |
+| `DELETE /api/assistant/instructions/temporary/{id}?version=N` | delete one |
+
+Other surfaces:
+- `GET /api/assistant` carries `temporary_orders: {active, inactive}` for the badge.
+- `lmer-ctl orders list|add|edit|rm` mirror the routes; `orders get|set` remain the permanent document.
+- The store is `temporary_orders.json` in the platform directory.
+- Every stored change appends a `temporary_order_*` event carrying the title and the text's length, not the text. Telling the running Ratchets is best effort: if it fails, the reply and the event carry `announce_error`, and the pane says no Ratchet was told.
+- An entry in `temporary_orders.json` that a hand edit left malformed is skipped and logged, and kept on disk. A whole file that no longer parses is different: the platform's store renames it to `temporary_orders.json.bad-*` and starts afresh, so no orders are served until you restore it from that copy.
+
+### Standing orders after a compaction
+
+A Ratchet reads its standing orders when it starts. When its harness compacts its context, the summary keeps only part of them. So after each compaction the platform hands the orders back as they are at that moment, permanent and temporary, with nothing for you to do (issue #818). A change to the permanent document reaches a running Ratchet as well.
+
+After upgrading, rebuild or pull the new lmer image, then rotate running Ratchets (`POST /api/assistant/rotate-all`). The hook, its claude and codex wiring and the pi extension are baked into the image, so a rotation on the old image starts a Ratchet without them, and nothing says so.
+
+- **What Ratchet gets.** One block, headed `## Standing orders, re-sent after a compaction (platform)`. It carries no time, so the same orders always give the same text. It contains the permanent document with every line quoted by `> `, followed by the temporary orders in their usual form. No line you wrote can pass for a heading, a platform line or a sender tag. Ratchet's instructions say the block replaces whatever its summary kept.
+- **When.** Only after a compaction. A new start, `/clear` and a resume send nothing: the start already reads the orders.
+- **Too long, or no answer.** When the block would be longer than 8,000 bytes (UTF-8; codex keeps hook text up to about 10,000 bytes), or the platform cannot be reached, Ratchet gets one line instead:
+  `[lmer platform] Your context was compacted. Re-read your standing orders now: lmer-ctl orders get`
+- **Quiet.** The block lands in the model's context as system text. It is not a chat message and nothing is typed into the terminal.
+- **Ratchets only.** Worker runs and fan-out children get nothing. On claude and codex, neither does a harness Ratchet runs itself, because the hook checks the process tree. On pi the check is the environment only: a pi that Ratchet starts by hand through `pi-runner.sh` inherits that environment and would get the block after its own compaction.
+
+| Harness | After a compaction |
+|---|---|
+| claude | `hooks/standing_orders.py` on `SessionStart` with matcher `compact` (`agent-files/claude/settings.json`); its `additionalContext` becomes system context |
+| codex | the same hook, `[[hooks.SessionStart]]` with matcher `compact` in `agent-files/codex/requirements.toml` (codex rust-v0.133.0 or later); its `additionalContext` becomes developer-role context. The hook writes JSON because codex reads stdout that starts with `[` as JSON |
+| pi | `libexec/pi-standing-orders.js`, loaded by `pi-runner.sh`: on `session_compact` it reads the block and adds it as a system message to every later request until a new session; a later compaction replaces it. It reads the block again before each run, so a change reaches the next run; within one run, the copy read at its start is sent. The message changes only when the text does, so the provider keeps caching the conversation behind it. Cost per request after a compaction: the block as input (at most 8,000 bytes, about 2,000 tokens, cached while unchanged); per run, one local read of at most 5 s |
+| agy | **not re-sent**: agy reports no compaction. Ratchet's instructions tell it to re-read the orders itself (`lmer-ctl orders get`) when it finds its context was summarized |
+
+The hook prints only when the session is a Ratchet's and the process is that session's own harness:
+- `LMER_SESSION_KIND=assistant`, no `LMER_FANOUT_CHILD`, and the platform URL and credential are set;
+- on claude, the hook's parent is the supervisor's own child, or a shell it ran (the activity hook's check);
+- on codex, past any shells, the first process is the supervisor's child, or the child of a `node` the supervisor started. The supervisor runs `codex app-server` through the npm wrapper, and the hooks run in that process. A harness Ratchet runs itself has Ratchet's harness as its parent, so it gets nothing.
+
+Neither codex nor pi has yet been run against a live harness here: the codex chain and the pi extension rest on their source and on tests.
+
+**A change to the permanent document.** When you save it, from the pane or with `lmer-ctl orders set` and the operator credential, the project's running Ratchet gets a `standing_orders_changed` digest, the kind temporary orders use: "The operator changed the permanent standing orders; re-read GET /api/assistant/instructions."
+- Ratchet's own writes send no digest, and neither does saving the same text. A write by a connector credential is told as "A platform connector changed…".
+- Every stored change appends a `permanent_orders_changed` event with the author and the text's length, not the text.
+- Telling Ratchet is best effort: the document is stored either way. When listing the running Ratchets fails, the event carries `announce_error`. When spooling to one Ratchet fails, the platform log records it (`platform_standing_orders_digest_failed`), the event leaves that project out of `digests`, and `announce_error` stays empty, as for temporary orders.
+
+| Route | Does |
+|---|---|
+| `GET /api/assistant/instructions/resend` | `{text, form: full\|pointer, bytes}`: the block, or the pointer line over 8,000 UTF-8 bytes; `bytes` is the full block's size in UTF-8 bytes, the unit of that limit |
+
 ### Ratchet's task list
 
 Ratchet files things that need you but block nothing as **tasks**. Examples: an MR that is reviewed, green and ready to merge, a re-test, a credential to add, a switch you own. Each project's Ratchet keeps its own list.
@@ -1230,12 +1378,21 @@ the message, and the message names the path the agent will find it at.
   credentials included. It stays on this host unless a run deliberately commits
   it — and the work repo is shared with every developer using lmer, which the
   prompt fragment tells the agent in as many words.
-- **What is accepted** is `png`, `jpeg` and `txt` by default, up to 8 MiB per
-  file, both configurable (`LMER_PLATFORM_UPLOAD_TYPES`,
+- **What is accepted** is any file up to 8 MiB by default: screenshots, logs,
+  zips, tarballs. Both are configurable (`LMER_PLATFORM_UPLOAD_TYPES`,
   `LMER_PLATFORM_UPLOAD_MAX_BYTES`, or the matching `config.json` keys; see
-  [docs/LMER-CLI.md](./LMER-CLI.md)). The type is decided by the file's **bytes**,
-  not its name: a PNG called `notes.txt` is stored as a PNG, and an allowlist
-  cannot be got past by renaming a file.
+  [docs/LMER-CLI.md](./LMER-CLI.md)); the type list can narrow uploads to named
+  types. The type is decided by the file's **bytes**, not its name: a PNG called
+  `notes.txt` is stored as a PNG, and a narrowed list cannot be got past by
+  renaming a file. Only images are shown inline; everything else is served back
+  as a download.
+- **How a file is named.** The stored name is a timestamp, then your filename
+  with every character outside letters, digits, `.`, `_` and `-` replaced, so the
+  agent can type the path at a shell. The extension has to be true of the bytes:
+  an image, PDF or text file gets its own extension if the name lacks it
+  (`notes.txt` holding a PNG becomes `notes.txt.png`, `notes.md` becomes
+  `notes.md.txt`); any other file keeps yours (`backup.tar.gz`) and gets `.bin`
+  only when there is none or it claims a type the bytes are not.
 - **A session started before this shipped cannot be handed a file.** Its
   container has no such mount and nothing can add one, so the upload is refused
   with a sentence naming the restart rather than stored where nothing reads it.

@@ -9,17 +9,19 @@ archive member cannot escape the state dir, an interrupted run leaves nothing th
 looks like a working toolchain, and nothing is ever installed system-wide.
 """
 
+import argparse
 import hashlib
 import io
 import json
 import os
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
 import pytest
 
-from lmer_platform import store, ui_build
+from lmer_platform import daemon, store, ui_build
 from tests.conftest import strip_lmer_env
 
 
@@ -275,7 +277,7 @@ def test_build_runs_npm_ci_then_vite_build(platform_root, tmp_path, monkeypatch)
     monkeypatch.setattr(ui_build.subprocess, "run", fake_run)
     dist = ui_build.build_ui(ui_build.NodeToolchain(root=platform_root / "node"))
 
-    assert steps == [["ci"], ["run", "build"]]
+    assert steps == [["ci", "--include=dev"], ["run", "build"]]
     assert dist == web / "dist"
 
 
@@ -778,3 +780,144 @@ def test_the_setting_is_not_a_platform_config_field(platform_root):
 
     assert not hasattr(config_mod.PlatformConfig(), "ui_dist")
     assert ui_build.ENV_UI_DIST not in config_mod.__dict__.values()
+
+
+# The UI a release wheel carries (issue 798). A fake ``lmer_resources`` package
+# goes on sys.path, so the lookup under test is the real importlib one.
+
+@pytest.fixture
+def packaged_ui(tmp_path, monkeypatch):
+    """Install a fake ``lmer_resources`` whose ``ui/`` holds a bundle; returns that dir."""
+    root = tmp_path / "site"
+    package = root / "lmer_resources"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(root))
+    monkeypatch.delitem(sys.modules, "lmer_resources", raising=False)
+    ui = package / "ui"
+    built_bundle(tmp_path / "wheel-build").rename(ui)
+    yield ui
+    sys.modules.pop("lmer_resources", None)
+
+
+def test_without_a_packaged_ui_there_is_none(monkeypatch):
+    monkeypatch.delitem(sys.modules, "lmer_resources", raising=False)
+    assert ui_build.packaged_ui_dir() is None
+
+
+def test_a_packaged_ui_is_found(packaged_ui):
+    assert ui_build.packaged_ui_dir() == packaged_ui
+
+
+def test_a_packaged_ui_dir_without_an_index_is_not_one(packaged_ui):
+    (packaged_ui / "index.html").unlink()
+    assert ui_build.packaged_ui_dir() is None
+
+
+def test_the_packaged_ui_beats_a_setup_ui_copy(platform_root, packaged_ui, tmp_path):
+    """After ``uv tool upgrade``, an old setup-ui copy must not shadow the new UI."""
+    ui_build.install_ui(built_bundle(tmp_path / "old-setup-ui"))
+
+    assert ui_build.served_ui() == (packaged_ui, ui_build.UI_SOURCE_PACKAGE)
+    assert (ui_build.installed_ui_dir() / "index.html").is_file(), "nothing is deleted"
+
+
+def test_the_environment_beats_the_packaged_ui(platform_root, packaged_ui, tmp_path,
+                                               monkeypatch):
+    dist = built_bundle(tmp_path / "baked")
+    monkeypatch.setenv(ui_build.ENV_UI_DIST, str(dist))
+
+    assert ui_build.served_ui() == (dist, ui_build.UI_SOURCE_ENVIRONMENT)
+
+
+def test_the_packaged_ui_beats_a_checkout_build(platform_root, packaged_ui, tmp_path,
+                                                monkeypatch):
+    web = tmp_path / "web"
+    built_bundle(web)
+    monkeypatch.setattr(ui_build, "web_source_dir", lambda: web)
+
+    assert ui_build.dist_dir() == packaged_ui
+
+
+def test_each_candidate_names_its_source(platform_root, packaged_ui, tmp_path,
+                                         monkeypatch):
+    """Removing each winner in turn walks the whole order, labels included."""
+    web = tmp_path / "web"
+    built_bundle(web)
+    monkeypatch.setattr(ui_build, "web_source_dir", lambda: web)
+    ui_build.install_ui(built_bundle(tmp_path / "setup-ui"))
+    baked = built_bundle(tmp_path / "baked")
+    monkeypatch.setenv(ui_build.ENV_UI_DIST, str(baked))
+
+    seen = [ui_build.served_ui()]
+    monkeypatch.delenv(ui_build.ENV_UI_DIST)
+    seen.append(ui_build.served_ui())
+    (packaged_ui / "index.html").unlink()
+    seen.append(ui_build.served_ui())
+    (ui_build.installed_ui_dir() / "index.html").unlink()
+    seen.append(ui_build.served_ui())
+    monkeypatch.setattr(ui_build, "web_source_dir", lambda: None)
+    seen.append(ui_build.served_ui())
+
+    assert seen == [
+        (baked, ui_build.UI_SOURCE_ENVIRONMENT),
+        (packaged_ui, ui_build.UI_SOURCE_PACKAGE),
+        (ui_build.installed_ui_dir(), ui_build.UI_SOURCE_SETUP_UI),
+        (web / "dist", ui_build.UI_SOURCE_CHECKOUT),
+        (None, None),
+    ]
+
+
+def test_setup_ui_is_not_needed_with_a_packaged_ui(platform_root, packaged_ui,
+                                                   monkeypatch, capsys):
+    def must_not_build(**_kw):
+        raise AssertionError("setup-ui built although the package carries a UI")
+
+    monkeypatch.setattr(daemon, "setup_ui", must_not_build)
+    assert daemon._cmd_setup_ui(argparse.Namespace(force_node=False)) == 0
+    out = capsys.readouterr().out
+    assert f"This lmer carries its own control UI ({packaged_ui}); setup-ui is not needed." in out
+    assert f"set {ui_build.ENV_UI_DIST} to its directory" in out
+
+
+def test_setup_ui_still_builds_without_a_packaged_ui(platform_root, monkeypatch, capsys):
+    monkeypatch.delitem(sys.modules, "lmer_resources", raising=False)
+    calls = []
+    monkeypatch.setattr(daemon, "setup_ui",
+                        lambda **kw: calls.append(kw) or ui_build.installed_ui_dir())
+    assert daemon._cmd_setup_ui(argparse.Namespace(force_node=False)) == 0
+    assert calls == [{"force_node": False}]
+
+
+def test_the_startup_line_names_the_packaged_ui(platform_root, packaged_ui):
+    assert daemon.ui_startup_line() == f"🖼  Control UI: {packaged_ui} (from package)"
+
+
+def test_the_startup_line_says_when_there_is_no_ui(platform_root, monkeypatch):
+    monkeypatch.delitem(sys.modules, "lmer_resources", raising=False)
+    monkeypatch.setattr(ui_build, "web_source_dir", lambda: None)
+    assert daemon.ui_startup_line().startswith(
+        "🖼  Control UI not built — serving the JSON API only.")
+
+
+def test_a_given_environment_replaces_the_inherited_one(platform_root, tmp_path,
+                                                        monkeypatch):
+    """ci/build_ui_bundle.py passes its own environment; nothing else leaks in."""
+    seen = []
+    monkeypatch.setattr(ui_build.subprocess, "run",
+                        lambda command, **kw: seen.append(kw["env"])
+                        or subprocess.CompletedProcess(command, 0, "", ""))
+    monkeypatch.setenv("NODE_ENV", "development")
+    monkeypatch.setenv("VITE_LEAK", "1")
+    web = tmp_path / "web"
+    built_bundle(web)
+    (web / "package-lock.json").write_text("{}", encoding="utf-8")
+    toolchain = ui_build.NodeToolchain(root=tmp_path / "node")
+
+    ui_build.build_ui(toolchain, web=web, env={"PATH": "/usr/bin", "NODE_ENV": "production"})
+
+    assert len(seen) == 2
+    for env in seen:
+        assert env["NODE_ENV"] == "production"
+        assert "VITE_LEAK" not in env
+        assert env["PATH"].endswith(f"{os.pathsep}/usr/bin")

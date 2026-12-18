@@ -184,6 +184,13 @@ def run_index(*, check: bool = False, org: Optional[str] = None,
     an unknown ``--org``."""
     out = out or print
     root = work_repo_root()
+    if not root.is_dir():
+        print(
+            f"❌ work repository not found at {root}; run from a work-repo "
+            "checkout or set LMER_WORK_REPO_PATH",
+            file=sys.stderr,
+        )
+        return 1
     try:
         org_dirs = _orgs(root, org)
     except KnowledgeError:

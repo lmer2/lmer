@@ -144,7 +144,7 @@ flowchart TD
     D -->|spawns, watches,<br/>answers| S1[Session]
     D --> S2[Session]
     D --> S3[Session]
-    D <-->|digests · standing orders| UL[Ratchet<br/>supervising assistant]
+    D <-->|digests · standing orders<br/>permanent and temporary| UL[Ratchet<br/>supervising assistant]
     D -->|reads run state| Work[(Work repo)]
 ```
 
@@ -163,6 +163,10 @@ How a running session reaches you:
   has stopped, and nudges Ratchet once when it goes quiet.
 - **Uploads** — a screenshot or log you attach in chat lands in the
   container as a file the agent can read.
+- **Standing orders** — rules you told Ratchet, read by every incarnation: one
+  permanent document per project, plus short temporary orders with an optional
+  end date, for one project or all of them. The chat pane's standing-orders
+  button counts the ones in force.
 
 The Slack listener connects one Slack thread to one chat session. The Matrix
 bridge **(early)** announces runs that need a human and lets allow-listed

@@ -52,8 +52,9 @@ __all__ = [
     "Message", "QuestionState", "MessageLog", "TerminalTracker",
     "AskDirProjection", "message_id", "parse_message_ref", "option_index",
     "option_conflict", "RESERVED_META_KEYS", "relay_payload", "relay_label", "one_turn",
+    "human_message_text",
     "utc_now_iso", "SUPERVISOR_AUTHORITY_LEVELS", "AUTHORITY_NONE",
-    "META_AUTHORITY", "META_PERSON", "META_PERSON_AUTHORITY", "META_OPERATOR_ONLY", "META_QUESTION_SCOPE", "ASSISTANT_CHANNELS", "CHANNEL_PEER_UL",
+    "META_AUTHORITY", "META_SEND_NOW", "META_PERSON", "META_PERSON_AUTHORITY", "META_OPERATOR_ONLY", "META_QUESTION_SCOPE", "ASSISTANT_CHANNELS", "CHANNEL_PEER_UL",
     "NOTIFICATION_CONNECTOR_HEALTH", "NOTIFICATION_CONNECTOR_STATUS", "META_CONNECTOR_STATE",
     "CONNECTOR_FAILING", "CONNECTOR_RECOVERED",
 ]
@@ -64,7 +65,7 @@ SCHEMA_VERSION = 1
 #: dropped rather than stored, and ``docs/COMMS.md`` §1 lists exactly these.
 RESERVED_META_KEYS = (
     "late", "answered_by", "delivered", "session_origin", "option", "off_thread",
-    "authority",
+    "authority", "send_now",
 )
 
 #: The #594 levels, weakest first: what a daemon that predates scopes sends.
@@ -74,6 +75,11 @@ AUTHORITY_NONE = scopes.NONE
 #: The stamp, which only the daemon's grant produces, on the assistant's own
 #: records: ``answer+confirm`` or ``none``.
 META_AUTHORITY = "authority"
+#: On a message the platform relayed with ``lmer-ctl send --now`` (#783): the
+#: supervisor delivers it at once where the harness can. Stamped only from the
+#: daemon's ``send_now`` field, so its presence also tells the daemon the image
+#: understood the request.
+META_SEND_NOW = "send_now"
 #: Who a Slack or Matrix post is from and what their grant gives them in the
 #: run's project (#754). Only a connector's record keeps them; the bus drops them
 #: from any other channel, so a post cannot claim a person or a stamp.
@@ -562,6 +568,12 @@ def _clean_text(value: object, kind: str, *, allow_empty: bool = False, refuse_c
     return cleaned
 
 
+def human_message_text(value: object) -> str:
+    """*value* as the bus stores a person's ``message``, or :class:`CommsError`:
+    the bus's own rule, for a caller that must know before it posts."""
+    return _clean_text(value, KIND_MESSAGE)
+
+
 def option_index(value: object) -> Optional[int]:
     """A posted ``option`` as a 1-based index, or ``None``. Shape only: the
     range belongs to whoever holds the question's own options."""
@@ -849,6 +861,7 @@ class MessageLog:
         authority: Optional[str] = None,
         grant: Optional[Sequence[str]] = None,
         scope: Optional[Sequence[str]] = None,
+        send_now: bool = False,
     ) -> tuple[Message, str]:
         """Validate, arbitrate, persist and publish one record.
 
@@ -868,6 +881,8 @@ class MessageLog:
 
         *off_thread* (supervisor only) keeps a question off the chat threads;
         an answer or close to it inherits the flag.
+
+        *send_now* (daemon only, #783) stamps :data:`META_SEND_NOW` on a message.
 
         *grant* and *scope* (daemon only, #603) are the scopes the session
         grants the assistant and the ones its message declares. A message is
@@ -905,6 +920,8 @@ class MessageLog:
             extra.pop(reserved, None)
         if off_thread:
             extra[META_OFF_THREAD] = True
+        if send_now and kind == KIND_MESSAGE:
+            extra[META_SEND_NOW] = True
         _keep_person_stamp(extra, source.channel)
         stamped = self._declared_stamp(kind, source, authority, grant, scope)
         if stamped is not None:

@@ -35,11 +35,11 @@ nothing (or an unset `LMER_LLM_NAME`) falls back to `claude`. The CLI
 announces an autoselection (`🤖 Harness: codex (auto-selected from
 LMER_LLM_NAME=…)`).
 
-Built-in harness CLIs are packaged as **runtime OCI overlay images** (`Containerfile.addons`: `claude`, `codex`, `pi`, `agy`) mounted read-only at `/opt/addons/<name>` (`--mount=type=image`) rather than baked into the base image, so switching harnesses requires no base image rebuild and fast-moving CLIs can be refreshed independently via `--addon-pull` or `lmer build`:
+Built-in harness CLIs are packaged as standalone **runtime OCI overlay images** (`ghcr.io/lmer2/addons/<name>:latest` from `https://github.com/lmer2/addons`: `claude`, `codex`, `pi`, `agy`) mounted read-only at `/opt/addons/<name>` (`--mount=type=image`) rather than baked into the base image, so switching harnesses requires no base image rebuild and fast-moving CLIs refresh independently via `--addon-pull` or `lmer build`:
 
 ```bash
-lmer build --update-harness codex        # rebuilds the codex addon overlay with cache busting
-lmer build --addons-only --addon all     # rebuild all runtime addon overlays
+lmer build --update-harness codex        # re-pulls the codex addon overlay (or busts the build cache of a local Containerfile.addons target)
+lmer build --addons-only --addon all     # pull floating addons and rebuild any local Containerfile.addons targets
 lmer build --update-claude               # legacy alias for --update-harness claude
 ```
 
@@ -80,6 +80,7 @@ gracefully and are listed explicitly:
 | MCP servers (`.mcp.json`)                    | ✅     | ❌⁶   | ❌⁶ | ❌⁶ |
 | Activity signal (working/waiting/idle)       | ✅¹²   | ✅¹²  | ⚠️¹² | ❌  |
 | Status line (`LMER_STATUSLINE`)              | ✅     | ⚠️¹³  | ❌¹³ | ❌  |
+| Ratchet's standing orders after a compaction | ✅¹⁵   | ⚠️¹⁵  | ⚠️¹⁵ | ❌¹⁵ |
 
 1. Non-claude harnesses have no `/start` slash command; the supervisor types a
    plain-text instruction to run `bash /Agents/global/hooks/start.sh` instead
@@ -198,6 +199,22 @@ gracefully and are listed explicitly:
     have a Codex item onto it at launch; `repo`, `task`, `cost`, `duration`
     and `lines` cannot be shown. Details under `LMER_STATUSLINE` in
     [LMER-CLI.md](./LMER-CLI.md). pi has no lmer status line yet (#122).
+14. A message sent while a harness is busy waits for the turn to end, except
+    where the harness can take it sooner. `lmer-ctl send-now` presses claude's
+    `ctrl+x ctrl+s` while claude shows a message queued, and `send --now`
+    submits with agy's Alt-M while agy offers it. lmer sets agy to send
+    immediately by default, so any message to a busy agy session joins its
+    running turn after the current step. Codex is already steered natively and pi's Enter
+    already steers, so both report why there is nothing to press. Table,
+    refusals and cost: [SEND-NOW.md](./SEND-NOW.md).
+15. After a compaction, a Ratchet gets its standing orders back. On claude and
+    codex, a `SessionStart` hook with matcher `compact` (`hooks/standing_orders.py`)
+    does it. On pi, a system message from `libexec/pi-standing-orders.js` does it,
+    read again before each run. The pi gate is the environment only, so a pi that a
+    Ratchet starts by hand also gets the block. Neither codex nor pi has been run
+    live: both rest on their source and on tests. agy reports no compaction, so
+    nothing is re-sent there. Details:
+    [PLATFORM-QUICKSTART.md](./PLATFORM-QUICKSTART.md#standing-orders-after-a-compaction).
 
 ## Authentication
 
@@ -811,6 +828,13 @@ below. A value outside those bounds means the harness runs with no transcript
 on the host, and the reason appears only in the platform daemon's log. What the
 mount does and does not buy the chat view is
 [Transcript visibility](#transcript-visibility-orchestrator-chat-view).
+
+`send_now` is optional and names the built-in harness, `claude` or `agy`, whose
+send-now profile this harness uses ([SEND-NOW.md](./SEND-NOW.md)). Without it, a
+harness whose `binary` is `claude` or `agy` uses that one's; any other gets none,
+and `lmer-ctl send-now` answers `no send-now is known for <name>`. Set it when
+`binary` is a wrapper around one of them. Any other value is warned about and
+ignored; the harness still loads.
 
 **Every user-harness mount below the container home** — both
 `credential_mounts` and `session_dir` — is **delivered via a staged mount plus

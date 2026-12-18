@@ -57,3 +57,6 @@ third-party-docs/
 
 # Local-only holding area (untracked scratch, reference clones)
 /LOCAL/
+
+# Control UI built for release distributions (ci/build_ui_bundle.py)
+ui-bundle/

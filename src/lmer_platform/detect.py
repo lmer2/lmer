@@ -345,7 +345,7 @@ from .store import (
 from .provenance import PLATFORM_PREFIX
 from .transcripts import _scrub
 from .workrepo import resolve_run_dir
-from . import project_context, projects
+from . import project_context, projects, temporary_orders
 
 logger = logging.getLogger("lmer_platform.detect")
 
@@ -1600,6 +1600,16 @@ class Detector:
             self._absorb("private", exc)
         else:
             self._clear("private")
+
+        # Temporary standing orders that passed their date (issue 448): host-wide,
+        # and before the fleet read, which a lapse does not depend on.
+        if not project_context.current():
+            try:
+                temporary_orders.announce_expired()
+            except Exception as exc:  # noqa: BLE001 - one failed stage must not stop detection
+                self._absorb("temporary_orders", exc)
+            else:
+                self._clear("temporary_orders")
 
         try:
             self._pending_teardowns.update(teardown.sweep(self.config.stuck_teardown_seconds))

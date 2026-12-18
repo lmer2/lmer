@@ -7,11 +7,11 @@ import {
   mdiCogOutline,
   mdiPlayCircleOutline,
   mdiRestart,
-  mdiScriptTextOutline,
   mdiStopCircleOutline,
   mdiUnfoldMoreHorizontal,
 } from '@mdi/js'
 import ThreadLinks from './ThreadLinks.vue'
+import TemporaryOrders from './TemporaryOrders.vue'
 import ActivityChip from './ActivityChip.vue'
 import Chat from './Chat.vue'
 import RatchetFace from './RatchetFace.vue'
@@ -39,9 +39,11 @@ const props = defineProps({
   sitrep: { type: String, default: '' },
   // Bumped by the bar's task chip to expand the strip.
   tasksExpand: { type: Number, default: 0 },
+  // The operator's time tracking runs (the app has a time status).
+  timeTracking: { type: Boolean, default: false },
 })
 
-// `settings` carries the section to open: 'orders' for the standing-orders button.
+// `settings` carries the section to open: 'orders' for the standing-orders menu's permanent entry.
 const emit = defineEmits(['close', 'settings', 'questions', 'replying', 'open-questions'])
 const POLL_MS = 10000
 
@@ -227,14 +229,13 @@ onBeforeUnmount(() => {
         title="project settings"
         @click="emit('settings')"
       />
-      <v-btn
-        :icon="mdiScriptTextOutline"
-        variant="text"
-        size="small"
-        density="comfortable"
-        aria-label="standing orders"
-        title="standing orders — opens project settings"
-        @click="emit('settings', 'orders')"
+      <TemporaryOrders
+        :workspace-id="workspace.id"
+        :count="status?.temporary_orders?.active || 0"
+        :unreadable="!!status && status.temporary_orders === null"
+        :now="now"
+        @permanent="emit('settings', 'orders')"
+        @changed="load"
       />
       <v-spacer />
       <v-btn
@@ -307,7 +308,9 @@ onBeforeUnmount(() => {
     <div class="uber-body pa-3">
       <OperatorTasks :workspace-id="workspace.id" :count="status?.operator_tasks || 0"
         :unreadable="status?.operator_tasks === null" :tick="pollTick"
-        :sitrep="sitrep" :expand="tasksExpand" :now="now" />
+        :sitrep="sitrep" :expand="tasksExpand" :now="now"
+        :time-tracking="timeTracking" :session-id="running ? sessionId : ''" :ratchet-ready="running && !rotating && !restarting"
+        :restarting="rotating || restarting" />
       <!-- What Ratchet offers to be read (issue 702); opens in the one viewer (issue 769). -->
       <DocumentStrip v-if="sessionId" :session-id="sessionId" :owner="assistantName" :now="now" />
       <!-- A block between the alerts and the flex body: v-alert is `flex: 1 1`, so as

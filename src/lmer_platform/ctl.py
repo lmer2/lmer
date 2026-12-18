@@ -73,6 +73,10 @@ The assistant's own state::
     me                              GET  /api/assistant
     orders get                      GET  /api/assistant/instructions
     orders set TEXT                 POST /api/assistant/instructions
+    orders list                     GET  /api/assistant/instructions/temporary
+    orders add TEXT --title T       POST /api/assistant/instructions/temporary
+    orders edit ID --version N      PATCH /api/assistant/instructions/temporary/{id}
+    orders rm ID --version N        DELETE /api/assistant/instructions/temporary/{id}
     handoff get                     GET  /api/assistant/handoff
     handoff set TEXT                POST /api/assistant/handoff
     pending take                    POST /api/assistant/pending
@@ -515,6 +519,11 @@ def _reference_of(spec: str) -> dict:
 def _call_send(args) -> Call:
     """Send on the bus; the server assigns worker or peer UL provenance."""
     text = _text(args.text)
+    if getattr(args, "now", False):
+        if args.no_newline:
+            raise CtlError("--now delivers a message at once; raw keystrokes (--no-newline) are not one")
+        if args.ref is not None or args.generation is not None:
+            raise CtlError("--now does not reach a peer project's session (--ref, --generation)")
     if args.no_newline:
         if getattr(args, "scope", None) is not None:
             raise CtlError("--scope stamps a message; raw keystrokes (--no-newline) carry none")
@@ -532,8 +541,13 @@ def _call_send(args) -> Call:
     return Call(
         "POST",
         f"/api/sessions/{args.session}/comms",
-        body={"kind": "message", "text": text, **_given(args, ("ref", "generation", "scope"))},
+        body={"kind": "message", "text": text, **_given(args, ("ref", "generation", "scope")),
+              **({"now": True} if getattr(args, "now", False) else {})},
     )
+
+
+def _call_send_now(args) -> Call:
+    return Call("POST", f"/api/sessions/{args.session}/send-now")
 
 
 def _call_peers(args) -> Call:
@@ -796,6 +810,27 @@ def _call_orders_set(args) -> Call:
         "POST", "/api/assistant/instructions",
         body={"instructions": _text(args.text)},
     )
+
+
+def _call_orders_temporary(args) -> Call:
+    route = "/api/assistant/instructions/temporary"
+    if args.subcommand == "list":
+        return Call("GET", route)
+    if args.subcommand == "rm":
+        return Call("DELETE", f"{route}/{quote(args.id, safe='')}", params={"version": args.version})
+    body = {}
+    if args.subcommand == "edit":
+        body["version"] = args.version
+    for key in ("title", "expires_at", "scope"):
+        if getattr(args, key, None) is not None:
+            body[key] = getattr(args, key)
+    if getattr(args, "no_until", False):
+        body["expires_at"] = None
+    if args.text is not None:
+        body["text"] = _text(args.text)
+    if args.subcommand == "add":
+        return Call("POST", route, body=body)
+    return Call("PATCH", f"{route}/{quote(args.id, safe='')}", body=body)
 
 
 def _call_handoff_get(args) -> Call:
@@ -1236,7 +1271,28 @@ def create_parser() -> argparse.ArgumentParser:
             "— not a message, nothing else sees it."
         ),
     )
+    send.add_argument(
+        "--now",
+        action="store_true",
+        help=(
+            "Deliver it at once where the harness can, instead of after the running turn. "
+            "The reply's send_now.accepted says only that the supervisor took the request; "
+            "a note on the bus says whether anything was pressed (docs/SEND-NOW.md). "
+            "Needs steer from the assistant."
+        ),
+    )
     send.set_defaults(call=_call_send)
+
+    send_now = sub.add_parser(
+        "send-now",
+        help=(
+            "Deliver the message queued in a busy session's harness now, if its screen shows one "
+            "queued; otherwise a 409 says why not. Needs steer from the assistant "
+            "(POST /api/sessions/{id}/send-now; docs/SEND-NOW.md)."
+        ),
+    )
+    send_now.add_argument("session", help="Session id.")
+    send_now.set_defaults(call=_call_send_now)
 
     peers = sub.add_parser("peers", help="Project UL metadata, explicit standing-order reads and native send receipts.")
     peer_verbs = peers.add_subparsers(dest="peer_action")
@@ -1519,9 +1575,9 @@ def create_parser() -> argparse.ArgumentParser:
 
     _add_runs(sub)
     _add_time(sub)
-    _add_pair(
+    orders = _add_pair(
         sub, "orders",
-        "The operator's standing orders (/api/assistant/instructions).",
+        "Standing orders: the permanent document (get|set) and temporary orders (list|add|edit|rm).",
         _call_orders_get, _call_orders_set,
         set_help=(
             "Replace the whole document — there is no append, so re-read it "
@@ -1529,6 +1585,7 @@ def create_parser() -> argparse.ArgumentParser:
         ),
         set_label="The whole document.",
     )
+    _add_temporary_orders(orders)
     _add_pair(
         sub, "handoff",
         "The note one incarnation leaves the next (/api/assistant/handoff).",
@@ -1616,7 +1673,7 @@ def create_parser() -> argparse.ArgumentParser:
 
 def _add_pair(
     sub, name: str, help_text: str, getter, setter, *, set_help: str, set_label: str
-) -> None:
+):
     """A ``get``/``set`` pair, spelled as the two routes it is.
 
     Not one command that posts when a flag is present: which of two routes to call
@@ -1630,6 +1687,42 @@ def _add_pair(
     write = pair.add_parser("set", help=set_help)
     _add_text(write, set_label)
     write.set_defaults(call=setter)
+    return pair
+
+
+def _add_temporary_orders(verbs) -> None:
+    """``orders list|add|edit|rm``: temporary orders, beside the permanent ``get|set`` (issue 448)."""
+    listed = verbs.add_parser("list", help="Every temporary order here, in force or not "
+                                           "(GET /api/assistant/instructions/temporary).")
+    listed.set_defaults(call=_call_orders_temporary)
+    add = verbs.add_parser("add", help="Add a temporary order (POST /api/assistant/instructions/temporary). "
+                                       "Confirm its title and wording with the operator first.")
+    add.add_argument("--title", required=True, help="A few words, at most 80 characters.")
+    _add_text(add, "The rule, at most 1000 characters.")
+    edit = verbs.add_parser("edit", help="Change one (PATCH /api/assistant/instructions/temporary/{id}); "
+                                         "a stale --version is refused, so re-read with list first.")
+    edit.add_argument("id", help="The order's id, from orders list.")
+    edit.add_argument("--title", help="A new title.")
+    _add_text(edit, "New text for the rule.", optional=True)
+    for verb in (add, edit):
+        until = verb.add_mutually_exclusive_group()
+        until.add_argument("--until", dest="expires_at", help="When it stops applying: an ISO-8601 time "
+                                                              "with a timezone, or a date (end of that day, UTC).")
+        if verb is edit:
+            until.add_argument("--no-until", action="store_true", help="Clear the date; an inactive order "
+                                                                       "comes back into force.")
+        reach = verb.add_mutually_exclusive_group()
+        reach.add_argument("--all-projects", action="store_const", const="all", dest="scope",
+                           help="For every project's assistant on this host.")
+        if verb is edit:
+            reach.add_argument("--this-project", action="store_const", const="project", dest="scope",
+                               help="Back to this project only.")
+        verb.set_defaults(call=_call_orders_temporary)
+    remove = verbs.add_parser("rm", help="Delete one (DELETE /api/assistant/instructions/temporary/{id}).")
+    remove.add_argument("id", help="The order's id, from orders list.")
+    for verb in (edit, remove):
+        verb.add_argument("--version", type=int, required=True, help="The version orders list showed.")
+    remove.set_defaults(call=_call_orders_temporary)
 
 
 def _add_runs(sub) -> None:

@@ -21,7 +21,7 @@ vi.mock('../src/api.js', async importOriginal => ({
   fetchPlatformSettings: vi.fn(), fetchConversationRequests: vi.fn(), parkConversationRequest: vi.fn(),
   setAssistantInstructions: vi.fn(), updateProject: vi.fn(), archiveProject: vi.fn(), setPlatformSettings: vi.fn(),
   fetchSessionMessages: vi.fn(), sendSessionInput: vi.fn(), uploadSessionFile: vi.fn(),
-  fetchChannelRoutes: vi.fn(), setProjectChannels: vi.fn(),
+  fetchChannelRoutes: vi.fn(), setProjectChannels: vi.fn(), fetchTemporaryOrders: vi.fn(),
 }))
 
 const projects = [
@@ -32,6 +32,14 @@ const run = (workspace, slug) => ({ host: 'forge.test', project: 'same/repositor
   label: slug, workspace_id: workspace.id, workspace_name: workspace.name, workspace_color: workspace.color,
   state: 'waiting_on_you', attention: { reason: 'question' }, live: false })
 const page = (session) => ({ session, messages: [], live: true, from: 0, cursor: 0, total: 0, sessions: [], note: null })
+// The standing-orders button opens the temporary-orders menu (issue 448); its last
+// entry opens the permanent document in Project settings.
+async function openPermanentOrders(pane) {
+  await pane.get('[aria-label="standing orders"]').trigger('click')
+  await flushPromises()
+  ;[...document.querySelectorAll('.order-permanent')].pop().click()
+  await flushPromises()
+}
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -42,6 +50,7 @@ beforeEach(() => {
   api.fetchProjects.mockResolvedValue({ projects })
   api.fetchAssistantConfig.mockResolvedValue({})
   api.fetchAssistantInstructions.mockResolvedValue({ instructions: null })
+  api.fetchTemporaryOrders.mockResolvedValue({ orders: [] })
   api.fetchAssistant.mockImplementation(id => Promise.resolve({ running: false,
     lifecycle: id === 'beta' ? 'waiting' : 'stopped', queue_position: id === 'beta' ? 1 : null }))
   api.fetchSessionMessages.mockImplementation(id => Promise.resolve(page(id)))
@@ -951,7 +960,7 @@ it('puts every Ratchet control on one toolbar, with no overflow menu and no intr
   expect(wrapper.text()).not.toContain('You are talking to')
   expect(wrapper.text()).not.toContain('belong to this project')
   await toolbar.get('[aria-label="project settings"]').trigger('click')
-  await toolbar.get('[aria-label="standing orders"]').trigger('click')
+  await openPermanentOrders(toolbar)
   expect(wrapper.emitted('settings')).toEqual([[], ['orders']])
   await toolbar.get('[aria-label="stop Ratchet"]').trigger('click')
   await flushPromises()
@@ -988,7 +997,7 @@ it('opens project settings on the standing instructions from Ratchet\'s toolbar'
   await wrapper.get('.project-assistant[aria-label^="Chat with Alpha"]').trigger('click')
   await flushPromises()
   const pane = wrapper.findAllComponents(AssistantChat).find(candidate => candidate.get('.uber-toolbar').isVisible())
-  await pane.get('[aria-label="standing orders"]').trigger('click')
+  await openPermanentOrders(pane)
   await flushPromises()
   const settings = wrapper.getComponent(ProjectSettings)
   expect(settings.props('project').id).toBe('alpha')
@@ -1023,16 +1032,16 @@ it('re-reads the standing orders on every tap and keeps an unsaved edit', async 
   await flushPromises()
   const pane = wrapper.findAllComponents(AssistantChat).find(candidate => candidate.get('.uber-toolbar').isVisible())
   const orders = () => wrapper.getComponent(ProjectSettings).get('.project-orders textarea')
-  await pane.get('[aria-label="standing orders"]').trigger('click')
+  await openPermanentOrders(pane)
   await flushPromises()
   expect(orders().element.value).toBe('Always rebase')
   api.fetchAssistantInstructions.mockResolvedValue({ instructions: 'Always rebase, never squash', limit: 4000 })
-  await pane.get('[aria-label="standing orders"]').trigger('click')
+  await openPermanentOrders(pane)
   await flushPromises()
   expect(orders().element.value).toBe('Always rebase, never squash')
   await orders().setValue('My own wording')
   api.fetchAssistantInstructions.mockResolvedValue({ instructions: 'Newest from the chat', limit: 4000 })
-  await pane.get('[aria-label="standing orders"]').trigger('click')
+  await openPermanentOrders(pane)
   await flushPromises()
   expect(orders().element.value).toBe('My own wording')
   wrapper.unmount()
@@ -1045,7 +1054,7 @@ it('opens only the tapped project\'s standing orders, not the next project\'s se
   await wrapper.get('.project-assistant[aria-label^="Chat with Alpha"]').trigger('click')
   await flushPromises()
   const alpha = wrapper.findAllComponents(AssistantChat).find(candidate => candidate.get('.uber-toolbar').isVisible())
-  await alpha.get('[aria-label="standing orders"]').trigger('click')
+  await openPermanentOrders(alpha)
   await flushPromises()
   await wrapper.get('.project-assistant[aria-label^="Chat with Beta"]').trigger('click')
   await flushPromises()
@@ -1067,7 +1076,10 @@ const openAlphaPane = async () => {
   await wrapper.get('.project-assistant[aria-label^="Chat with Alpha"]').trigger('click')
   await flushPromises()
   const pane = wrapper.findAllComponents(AssistantChat).find(candidate => candidate.get('.uber-toolbar').isVisible())
-  const tap = async (label = 'standing orders') => { await pane.get(`[aria-label="${label}"]`).trigger('click'); await flushPromises() }
+  const tap = async (label = 'standing orders') => {
+    if (label === 'standing orders') return openPermanentOrders(pane)
+    await pane.get(`[aria-label="${label}"]`).trigger('click'); await flushPromises()
+  }
   const orders = () => wrapper.getComponent(ProjectSettings).get('.project-orders textarea')
   return { wrapper, tap, orders }
 }
